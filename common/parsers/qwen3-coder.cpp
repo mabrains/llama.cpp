@@ -65,7 +65,12 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
         // The template strips the newline before </think>, so leave it out of the reasoning
         auto think_end   = (p.literal("\n") + p.token("</think>")) | p.token("</think>");
         auto think_body  = p.until(think_end | p.token("<tool_call>"));
-        auto think_close = think_end | p.peek(p.token("<tool_call>"));
+        // JSON cannot follow tool-call lookahead, which GBNF would erase: with a response format the think block
+        // only ends at </think>
+        auto think_close = think_end;
+        if (!has_response_format) {
+            think_close = think_end | p.peek(p.token("<tool_call>"));
+        }
 
         auto reasoning_extracted = p.optional(p.token("<think>") + p.space() + p.reasoning(think_body) + think_close);
         auto reasoning_skipped   = p.optional(p.token("<think>") + p.space() + think_body + think_close);

@@ -12966,6 +12966,10 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
             }
         case GGML_OP_GATED_DELTA_NET:
             {
+                // Prism rows-indexed state read and raw gates are not implemented here (the upstream replay is)
+                if (ggml_gdn_has_rows(op) || ggml_gdn_has_raw_gates(op)) {
+                    return false;
+                }
                 // Match the Vulkan backend: only F32 -> F32, S_v in {16, 32, 64, 128}.
                 if (op->src[0]->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
                     return false;

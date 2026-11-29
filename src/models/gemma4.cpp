@@ -436,6 +436,7 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
 
         // residual connection
         cur = ggml_add(ctx0, cur, attn_out);
+        cb(cur, "ffn_res", il);
 
         // per-layer embedding
         if (inp_per_layer) {

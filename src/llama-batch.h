@@ -236,6 +236,10 @@ private:
     std::vector<float>          state_vec;    // owned state embeddings built from llama_batch_ext, llama_batch has no slot for them
     std::vector<int32_t>        embd_row_vec; // owned embd rows built from llama_batch_ext, llama_batch has no slot for them
     std::vector<int32_t>        state_row_vec; // owned state rows built from llama_batch_ext, llama_batch has no slot for them
+
+    // LLAMA_MTP_PREFILL_LEAN: ubatch data blocks no ubatch references any more, reused so that large embd rows are
+    // not reallocated (and page-faulted in) for every ubatch
+    std::vector<std::shared_ptr<llama_ubatch::data_t>> udata_pool;
     std::vector<llama_seq_id>   seq_id_data;  // flat storage for seq_id pointers below
 
     std::vector<llama_pos>      pos;

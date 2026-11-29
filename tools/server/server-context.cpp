@@ -29,6 +29,8 @@
 #include <cinttypes>
 #include <deque>
 #include <exception>
+#include <iterator>
+#include <map>
 #include <memory>
 #include <filesystem>
 #include <random>
@@ -299,6 +301,7 @@ struct server_slot {
 
     // speculative decoding
     common_speculative * spec;
+    int32_t spec_depth_max = 0; // no drafting once the sequence is longer than this (0 = always draft)
 
     llama_tokens spec_draft;
 
@@ -461,6 +464,7 @@ struct server_slot {
 
         // note: callback_on_reset() must have run before this, see release()
         stats = {};
+        stats.speculative = can_speculate();
         n_accepted_per_pos.clear();
 
         n_predict_max = -1;
@@ -595,6 +599,12 @@ struct server_slot {
         GGML_ASSERT(task);
 
         if (!can_speculate()) {
+            return 0;
+        }
+
+        // deep in the context the draft passes and the multi-column verify cost more than the
+        // accepted tokens save (see --spec-draft-depth-max); decode one token per step from here
+        if (spec_depth_max > 0 && prompt.n_tokens() > spec_depth_max) {
             return 0;
         }
 
@@ -1229,6 +1239,7 @@ private:
         const bool is_resume = sleeping;
 
         params_base = params;
+
         const auto output_limits = server_output_limits(params_base);
         params_base.n_outputs_max = output_limits.total;
         params_base.n_outputs_max_per_seq = output_limits.per_seq;
@@ -1529,9 +1540,35 @@ private:
             ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
         }
 
+        std::vector<common_speculative_type> spec_types_requested;
+        std::copy_if(params_base.speculative.types.begin(), params_base.speculative.types.end(),
+                std::back_inserter(spec_types_requested),
+                [](common_speculative_type t) { return t != COMMON_SPECULATIVE_TYPE_NONE; });
+
         if (spec) {
-            SRV_TRC("%s", "speculative decoding context initialized\n");
+            const auto spec_types_active = common_speculative_get_types(spec.get());
+            SRV_INF("speculative decoding enabled: %s\n",
+                    common_speculative_type_name_str(spec_types_active).c_str());
+
+            std::vector<common_speculative_type> spec_types_skipped;
+            for (const auto t : spec_types_requested) {
+                if (std::find(spec_types_active.begin(), spec_types_active.end(), t) == spec_types_active.end()) {
+                    spec_types_skipped.push_back(t);
+                }
+            }
+            if (!spec_types_skipped.empty()) {
+                SRV_WRN("speculative types requested but not initialized (e.g. no draft model): %s\n",
+                        common_speculative_type_name_str(spec_types_skipped).c_str());
+            }
         } else {
+            if (!spec_types_requested.empty()) {
+                SRV_WRN("speculative decoding (%s) was requested but is disabled: %s\n",
+                        common_speculative_type_name_str(spec_types_requested).c_str(),
+                        ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_NO
+                            ? "the target context cannot remove tokens from a sequence"
+                            : "no speculative implementation could be initialized");
+            }
+
             spec_init.reset();
             ctx_dft   = nullptr;
             model_dft = nullptr;
@@ -1550,7 +1587,10 @@ private:
             slot.ctx_dft = ctx_dft;
             slot.mem.init(ctx_tgt, ctx_dft);
             slot.spec    = spec.get();
+            slot.spec_depth_max = params_base.speculative.draft.n_depth_max;
             slot.n_ctx   = n_ctx_slot();
+
+            slot.stats.speculative = slot.can_speculate();
 
             slot.mctx                   = mctx;
             slot.prompt.tokens.has_mtmd = mctx != nullptr;
@@ -1637,7 +1677,7 @@ private:
 
         if (params_base.n_ctx_checkpoints > 0) {
             SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d\n",
-                    params_base.n_ctx_checkpoints, params_base.checkpoint_min_step);
+                    params_base.n_ctx_checkpoints, checkpoint_min_spacing());
         } else {
             SRV_TRC("%s", "context checkpoints disabled\n");
         }
@@ -1758,7 +1798,10 @@ private:
                 /* reasoning_budget_msg  */ params_base.sampling.reasoning_budget_message,
                 /* media_path            */ params_base.media_path,
                 /* media_allow_private   */ params_base.media_allow_private_urls,
-                /* force_pure_content    */ params_base.force_pure_content_parser
+                /* force_pure_content    */ params_base.force_pure_content_parser,
+                /* reasoning_effort_allow    */ params_base.reasoning_effort_allow,
+                /* reasoning_effort_fallback */ params_base.reasoning_effort_fallback,
+                /* reasoning_max_tok_floor   */ params_base.reasoning_max_tokens_floor
             };
 
             {
@@ -2279,18 +2322,9 @@ private:
                 });
             }
         } else {
-            std::vector<llama_token_data> cur = get_token_probabilities(ctx_tgt, idx, n_probs_request);
-            const size_t max_probs = cur.size();
-            const size_t n_probs = std::min(max_probs, n_probs_request);
-
-            // set probability for sampled token
-            for (size_t i = 0; i < max_probs; i++) {
-                // set probability for sampled token
-                if (cur[i].id == result.tok) {
-                    result.prob = cur[i].p;
-                    break;
-                }
-            }
+            // also sets the probability for the sampled token
+            std::vector<llama_token_data> cur = get_token_probabilities(ctx_tgt, idx, n_probs_request, result.tok, &result.prob);
+            const size_t n_probs = std::min(cur.size(), n_probs_request);
 
             // set probability for top n_probs tokens
             result.probs.reserve(n_probs);
@@ -2692,6 +2726,13 @@ private:
         return true;
     }
 
+    // --checkpoint-every-nt N places checkpoints N tokens apart, so it also lowers the minimum spacing: the checks
+    // use "more than spacing", so N - 1 keeps checkpoints exactly N apart (creation and eviction)
+    int32_t checkpoint_min_spacing() const {
+        const int32_t every_nt = params_base.checkpoint_every_nt;
+        return every_nt > 0 ? std::min(params_base.checkpoint_min_step, every_nt - 1) : params_base.checkpoint_min_step;
+    }
+
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task->id;
@@ -2704,7 +2745,7 @@ private:
                 slot.prompt.checkpoints.size() + 1 >= (size_t) params_base.n_ctx_checkpoints &&
                 it != slot.prompt.checkpoints.end(); ) {
             const auto & cur = **it;
-            if (cur.id_task != id_task && last >= 0 && cur.n_tokens <= last + params_base.checkpoint_min_step) {
+            if (cur.id_task != id_task && last >= 0 && cur.n_tokens <= last + checkpoint_min_spacing()) {
                 SLT_TRC(slot, "erasing context checkpoint too close to an earlier one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                         cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
@@ -4466,7 +4507,7 @@ private:
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
 
-                            if (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) {
+                            if (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + checkpoint_min_spacing()) {
                                 break;
                             }
                         }
@@ -4523,8 +4564,11 @@ private:
                         slot.init_sampler();
                     } else {
                         // skip ordinary mid-prompt checkpoints, unless the batch starts a user
-                        // message or we are near the end of the prompt
-                        if (!is_user_start && !near_prompt_end) {
+                        // message, we are near the end of the prompt, or --checkpoint-every-nt is due
+                        const bool every_nt_due = params_base.checkpoint_every_nt > 0 &&
+                            n_tokens_start >= (slot.prompt.checkpoints.empty() ? 0 : slot.prompt.checkpoints.back()->n_tokens) +
+                                              params_base.checkpoint_every_nt;
+                        if (!is_user_start && !near_prompt_end && !every_nt_due) {
                             do_checkpoint = false;
                         }
                     }
@@ -4545,7 +4589,7 @@ private:
                     do_checkpoint = do_checkpoint && (
                             slot.prompt.checkpoints.empty() ||
                             is_last_user_message || near_prompt_end ||
-                            n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
+                            n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + checkpoint_min_spacing());
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
@@ -4659,8 +4703,13 @@ private:
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
+        static const bool prefill_lean = [] { const char * e = getenv("LLAMA_MTP_PREFILL_LEAN"); return e && atoi(e) != 0; }();
         queue_tasks.yield_to_queue([&]() {
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            // the MTP head's held prompt batch runs while this target batch computes (before the wait for outputs)
+            if (ret == 0 && spec && prefill_lean && !common_speculative_flush_lean(spec.get(), batch.view)) {
+                SRV_ERR("%s", "failed to process speculative batch (lean flush)\n");
+            }
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }
@@ -4722,7 +4771,54 @@ private:
         // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
-        if (spec) {
+        // past --spec-draft-depth-max a slot does not draft, so its draft context has no use for
+        // these rows: skip the hook (and the draft-model decode it implies) when every token of this
+        // view sits beyond the cutoff. Positions, not the slot's token count, decide it, so the early
+        // ubatches of a long prompt still reach the draft context and stay reusable as a prefix.
+        bool spec_process = spec != nullptr;
+        if (spec_process && params_base.speculative.draft.n_depth_max > 0) {
+            spec_process = false;
+            for (int32_t i = 0; i < batch.view.size() && !spec_process; ++i) {
+                spec_process = batch.view.tokens[i].pos[0] <= params_base.speculative.draft.n_depth_max;
+            }
+        }
+
+        // with one slot and no window, common_speculative_init sizes the draft context for depth-max: a view that
+        // reaches it starts at or below the cutoff and holds at most n_batch tokens
+        if (spec_process && params_base.speculative.draft.n_depth_max > 0 && params_base.speculative.draft.n_window == 0 &&
+                params_base.n_parallel == 1) {
+            GGML_ASSERT(batch.view.tokens.back().pos[0] < params_base.speculative.draft.n_depth_max + params_base.n_batch);
+        }
+
+        // --spec-draft-window: before feeding this view to the draft context, drop the rows of each sequence in the
+        // view that are older than the window, measured from that sequence's first position in the view. Sequences
+        // that are not in the view keep their rows. The draft context is sized for the window
+        // (common_speculative_init), so freed cells are reused and its attention span stays short.
+        if (spec_process && ctx_dft && params_base.speculative.draft.n_window > 0) {
+            std::map<llama_seq_id, llama_pos> seq_pos_min;
+            const auto add_pos = [&](llama_seq_id sid, llama_pos pos) {
+                auto it = seq_pos_min.find(sid);
+                if (it == seq_pos_min.end()) {
+                    seq_pos_min.emplace(sid, pos);
+                } else {
+                    it->second = std::min(it->second, pos);
+                }
+            };
+            for (const auto & tok : batch.view.tokens) {
+                add_pos(tok.seq_id, tok.pos[0]);
+                for (const llama_seq_id sid : tok.seq_ids_extra) {
+                    add_pos(sid, tok.pos[0]);
+                }
+            }
+            for (const auto & [sid, pos_min] : seq_pos_min) {
+                const llama_pos hi = pos_min - params_base.speculative.draft.n_window;
+                if (hi > 0) {
+                    llama_memory_seq_rm(llama_get_memory(ctx_dft), sid, 0, hi);
+                }
+            }
+        }
+
+        if (spec_process) {
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
                 ok = common_speculative_process(spec.get(), batch.view);

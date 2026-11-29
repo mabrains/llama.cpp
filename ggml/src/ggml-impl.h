@@ -201,6 +201,25 @@ static void ggml_set_op_params_f32(struct ggml_tensor * tensor, uint32_t i, floa
     ((float *)(tensor->op_params))[i] = value;
 }
 
+// GGML_OP_GATED_DELTA_NET source/param slots (merge of upstream and Prism):
+// - upstream pending-token replay (ggml_gated_delta_net_ext with pend_*):
+//     src[6] = pend_k, src[7] = pend_v, src[8] = pend_gb, src[9] = n_rep (I32); op_params[1] = n_pend, op_params[2] = keep
+// - Prism rows mode (ggml_gated_delta_net_rows): src[6] = per-seq state row ids (I32), src[5] = 2D state cache view
+// - Prism raw gates (ggml_gated_delta_net_set_raw_gates): op_params[1] = 1, src[7] = dt_bias, src[8] = a
+// The Prism modes never set src[9] and cannot be combined with the replay, so src[9] tells the two layouts apart.
+// Use these helpers instead of testing src[6] / op_params[1] directly.
+static inline bool ggml_gdn_is_replay(const struct ggml_tensor * t) {
+    return t->src[9] != NULL;
+}
+
+static inline bool ggml_gdn_has_rows(const struct ggml_tensor * t) {
+    return t->src[9] == NULL && t->src[6] != NULL;
+}
+
+static inline bool ggml_gdn_has_raw_gates(const struct ggml_tensor * t) {
+    return t->src[9] == NULL && ggml_get_op_params_i32(t, 1) != 0;
+}
+
 struct ggml_map_custom1_op_params {
     ggml_custom1_op_t  fun;
     int                n_tasks;

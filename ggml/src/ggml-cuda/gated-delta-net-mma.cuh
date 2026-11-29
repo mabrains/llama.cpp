@@ -34,4 +34,8 @@ struct ggml_cuda_gdn_mma_args {
 
 // true when ggml_cuda_gdn_mma_launch would run the chunked kernel for these args
 bool ggml_cuda_gdn_mma_supported(int device, const ggml_cuda_gdn_mma_args & args);
+
+// false: the device never takes the chunked kernel (checked before any temporaries are allocated)
+bool ggml_cuda_gdn_mma_device_supported(int device);
+
 bool ggml_cuda_gdn_mma_launch(int device, const ggml_cuda_gdn_mma_args & args, cudaStream_t stream);

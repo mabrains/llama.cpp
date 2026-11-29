@@ -1,5 +1,7 @@
 #include "models.h"
 
+#include <cmath>
+
 #include "llama-impl.h"
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -59,6 +61,34 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
 
     hparams.n_embd_inp_enc_impl = (uint32_t) target_layer_ids.size() * hparams.n_embd;
 
+    // AngelSpec DFly fuses the target context once per DRAFT layer, so the encoder emits
+    // [n_embd, n_layer] per token instead of a single [n_embd] row. Detected from the fusion
+    // tensor rather than a KV so a DFly export cannot load as plain DFlash.
+    if (ml.get_tensor_meta("layer_fusion")) {
+        // the fused decoder injection builds the per-layer contexts from the raw target features
+        // in-graph; only the standalone encoder graph emits them, one n_embd_out()-wide row per token
+        hparams.n_embd_out_impl = hparams.n_layer() * hparams.n_embd;
+        LLAMA_LOG_INFO("%s: DFly per-layer context fusion (n_layer = %u, n_embd_out = %u)\n",
+                __func__, hparams.n_layer(), hparams.n_embd_out());
+    }
+
+    // dspark GIDD log-SNR conditioning (drafters trained with the GIDD bundle);
+    // absent on every other drafter, so it must default off
+    ml.get_key(LLM_KV_LOG_SNR_CONDITIONING, hparams.dspark_log_snr_conditioning, false);
+    if (hparams.dspark_log_snr_conditioning) {
+        // required once the flag is set: defaulting either bound to 0 collapses
+        // (max - min) in the featurizer and fills the input with NaNs instead of
+        // failing to load
+        ml.get_key(LLM_KV_MIN_LOG_SNR, hparams.dspark_min_log_snr, true);
+        ml.get_key(LLM_KV_MAX_LOG_SNR, hparams.dspark_max_log_snr, true);
+        if (!std::isfinite(hparams.dspark_min_log_snr) || !std::isfinite(hparams.dspark_max_log_snr)) {
+            throw std::runtime_error("dspark log-SNR conditioning: min/max_log_snr must be finite");
+        }
+        if (!(hparams.dspark_max_log_snr > hparams.dspark_min_log_snr)) {
+            throw std::runtime_error("dspark log-SNR conditioning: max_log_snr must be greater than min_log_snr");
+        }
+    }
+
     std::string layers;
     const char * sep = "";
     for (const auto id : target_layer_ids) {
@@ -105,6 +135,54 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
         LLAMA_LOG_INFO("%s: DFlash using d2t mapping (draft_vocab_size = %lld)\n", __func__, (long long) n_vocab_draft);
     }
 
+    // AngelSpec DFly: per-draft-layer context fusion + TreeFlash predecessor correction.
+    // Detected from the fusion tensor, and checked before the Markov head below so a
+    // checkpoint carrying both is reported as such rather than as a missing tensor.
+    const bool is_dfly = ml->get_tensor_meta("layer_fusion") != nullptr;
+
+    if (is_dfly && d2t) {
+        throw std::runtime_error("dflash: DFly with a reduced draft vocabulary (d2t) is not supported. "
+                                 "The reference chain runs the full target head");
+    }
+
+    // the DFly context fusion and correction chain are implemented for the plain DFlash head on the base backbone
+    if (is_dfly && (variant != VARIANT_DFLASH || backbone != BACKBONE_BASE)) {
+        throw std::runtime_error("dflash: DFly layer_fusion is only supported for plain DFlash drafts on the base backbone");
+    }
+
+    // A predecessor correction without the per-layer fusion is a third lineage (DSpark plus
+    // correction, tap_fusion none). It is not supported here, and the correction weights are
+    // only created on the DFly path, so letting it through means an opaque
+    // "wrong number of tensors" from done_getting_tensors rather than a reason.
+    if (!is_dfly && ml->get_tensor_meta("hidden_correction.down.weight")) {
+        throw std::runtime_error("dflash: checkpoint carries hidden_correction weights but no layer_fusion. "
+                                 "That lineage (DSpark plus predecessor correction) is not supported; "
+                                 "loading it as plain DSpark would drop the trained correction");
+    }
+
+    // DSpark = DFlash + a semi-autoregressive Markov head and Confidence head
+    // reject a declared confidence head when its required Markov head is missing
+    // older exports write <arch>.confidence_head, the upstream converter writes <arch>.has_confidence_head
+    {
+        bool kv_confidence_head = false;
+        bool has_kv_confidence_head = ml->get_key(LLM_KV_CONFIDENCE_HEAD, kv_confidence_head, false);
+        if (!has_kv_confidence_head) {
+            has_kv_confidence_head = ml->get_key(std::string(llm_arch_name(arch)) + ".has_confidence_head", kv_confidence_head, false);
+        }
+
+        const bool has_markov_meta = ml->get_tensor_meta("markov_w1.weight") != nullptr;
+
+        if (has_kv_confidence_head && kv_confidence_head && !has_markov_meta) {
+            throw std::runtime_error("dflash: metadata declares a confidence head, but markov_w1.weight is missing. "
+                                     "The export is incomplete; it would load as plain DFlash and read drafts one row late");
+        }
+
+        if (has_markov_meta && is_dfly) {
+            throw std::runtime_error("dflash: checkpoint has both a DFly layer_fusion and a DSpark markov_w1. "
+                                     "The two draft chains are mutually exclusive; the export is wrong");
+        }
+    }
+
     switch (variant) {
         case VARIANT_DSPARK:   load_tensors_dspark(n_vocab_draft); break;
         case VARIANT_DFLASH2:  load_tensors_dflash2();             break;
@@ -112,11 +190,58 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
         case VARIANT_DFLASH:                                       break;
     }
 
+    // dspark GIDD log-SNR conditioning (LogSnrEmbed): unlike the markov head, this
+    // is built into the decoder graph and changes the draft embedding every forward
+    // pass, so when the GGUF says it is on the weights are REQUIRED. A missing
+    // tensor here is a broken conversion, not something to degrade past silently.
+    if (hparams.dspark_log_snr_conditioning) {
+        // only the base backbone adds the term (graph_base::build_layers); the hyper-connection
+        // and MLA backbones would silently drop a trained input
+        if (backbone != BACKBONE_BASE) {
+            throw std::runtime_error("dspark log-SNR conditioning is only implemented for the base DFlash backbone");
+        }
+        const int64_t n_freq = 128; // matches LogSnrEmbed.NUM_FREQ_FEATURES
+        dspark_log_snr_fc1_w = create_tensor(tn(LLM_TENSOR_DSPARK_LOG_SNR_FC1, "weight"), { n_freq, n_embd }, 0);
+        dspark_log_snr_fc1_b = create_tensor(tn(LLM_TENSOR_DSPARK_LOG_SNR_FC1, "bias"),   { n_embd },         0);
+        dspark_log_snr_fc2_w = create_tensor(tn(LLM_TENSOR_DSPARK_LOG_SNR_FC2, "weight"), { n_embd, n_embd }, 0);
+        dspark_log_snr_fc2_b = create_tensor(tn(LLM_TENSOR_DSPARK_LOG_SNR_FC2, "bias"),   { n_embd },         0);
+        LLAMA_LOG_INFO("%s: DFlash with DSpark log-SNR conditioning (min %.3f, max %.3f)\n",
+                __func__, (double) hparams.dspark_min_log_snr, (double) hparams.dspark_max_log_snr);
+    }
+
     // drafts with per-layer context K/V (ctx_mix) have no shared fc
     const int fc_flags = ml->get_tensor_meta("blk.0.ctx_mix.weight") ? TENSOR_NOT_REQUIRED : 0;
 
     fc              = create_tensor(tn(LLM_TENSOR_FC,              "weight"), { n_embd_inp, n_embd }, fc_flags);
-    output_norm_enc = create_tensor(tn(LLM_TENSOR_ENC_OUTPUT_NORM, "weight"), { n_embd }, fc_flags); // encoder hidden_norm (after fc)
+
+    // DFly replaces the encoder's single hidden_norm with a post-fusion context_norm, so
+    // exactly one of the two is present.
+    if (is_dfly) {
+        const int64_t n_ctx_feat = (int64_t) target_layer_ids.size();
+
+        dfly_layer_fusion = create_tensor(tn(LLM_TENSOR_DFLY_LAYER_FUSION), { n_ctx_feat, n_layer }, 0);
+        dfly_ctx_norm     = create_tensor(tn(LLM_TENSOR_DFLY_CTX_NORM,     "weight"), { n_embd },             0);
+
+        // TreeFlash predecessor correction. Optional in the reference
+        // (enable_hidden_correction), so absence is a valid checkpoint, but a partial
+        // set is a broken export rather than something to degrade past.
+        const struct ggml_tensor * hc_meta = ml->get_tensor_meta("hidden_correction.down.weight");
+        if (hc_meta) {
+            const int64_t n_ff_hc = hc_meta->ne[0];
+
+            dfly_hc_hidden_norm = create_tensor(tn(LLM_TENSOR_DFLY_HC_HIDDEN_NORM, "weight"), { n_embd },              0);
+            dfly_hc_embed_norm  = create_tensor(tn(LLM_TENSOR_DFLY_HC_EMBED_NORM,  "weight"), { n_embd },              0);
+            dfly_hc_gate        = create_tensor(tn(LLM_TENSOR_DFLY_HC_GATE,        "weight"), { 2*n_embd, n_ff_hc },   0);
+            dfly_hc_up          = create_tensor(tn(LLM_TENSOR_DFLY_HC_UP,          "weight"), { 2*n_embd, n_ff_hc },   0);
+            dfly_hc_down        = create_tensor(tn(LLM_TENSOR_DFLY_HC_DOWN,        "weight"), { n_ff_hc,  n_embd },    0);
+
+            LLAMA_LOG_INFO("%s: DFly predecessor correction (n_ff = %lld)\n", __func__, (long long) n_ff_hc);
+        } else {
+            LLAMA_LOG_INFO("%s: DFly without predecessor correction\n", __func__);
+        }
+    } else {
+        output_norm_enc = create_tensor(tn(LLM_TENSOR_ENC_OUTPUT_NORM, "weight"), { n_embd }, fc_flags); // encoder hidden_norm (after fc)
+    }
     output_norm     = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,    "weight"), { n_embd }, 0); // decoder final norm
 
     // optional: norm of the anchor embedding
@@ -204,16 +329,60 @@ ggml_tensor * llama_model_dflash::graph<true>::build_inp_embd_enc() const {
     return cur;
 }
 
+// DFlash encoder: fuse the raw target features [n_embd_enc, n_tokens] into the draft context
+// plain DFlash/DSpark: one shared [n_embd, n_tokens] context
+// DFly: one context per draft layer, flattened layer-major within each token [n_embd*n_layer, n_tokens]
+static ggml_tensor * build_dflash_context(llm_graph_context & g, const llama_model & model, ggml_tensor * inp) {
+    ggml_context * ctx0 = g.ctx0;
+    const int64_t n_embd   = g.n_embd;
+    const int64_t n_tokens = inp->ne[1];
+
+    ggml_tensor * cur = g.build_lora_mm(model.fc, inp);
+    g.cb(cur, "fc_out", -1);
+
+    if (model.dfly_layer_fusion) {
+        // DFly: the shared projection is only the base context. Each draft layer adds its own
+        // softmax-weighted mix of the raw per-target-layer features, so the encoder emits one
+        // context per draft layer. Reference: Qwen3DFlyModel.project_target_hidden.
+        const int64_t n_feat = model.dfly_layer_fusion->ne[0];
+        const int64_t n_lyr  = model.dfly_layer_fusion->ne[1];
+
+        GGML_ASSERT(n_feat*n_embd == (int64_t) g.hparams.n_embd_inp_enc());
+        GGML_ASSERT(n_lyr == g.n_layer);
+
+        // softmax over each draft layer's n_feat mixing logits (torch: softmax(dim=-1) on [L, T])
+        ggml_tensor * probs = ggml_soft_max(ctx0, model.dfly_layer_fusion); // [n_feat, n_layer]
+
+        // [n_feat*n_embd, n_tokens] -> [n_feat, n_embd, n_tokens]: put the contracted axis first
+        ggml_tensor * feats = ggml_cont(ctx0, ggml_permute(ctx0,
+                    ggml_reshape_3d(ctx0, inp, n_embd, n_feat, n_tokens), 1, 0, 2, 3));
+
+        ggml_tensor * resid = ggml_mul_mat(ctx0, probs,
+                    ggml_reshape_2d(ctx0, feats, n_feat, n_embd*n_tokens)); // [n_layer, n_embd*n_tokens]
+
+        resid = ggml_cont(ctx0, ggml_permute(ctx0,
+                    ggml_reshape_3d(ctx0, resid, n_lyr, n_embd, n_tokens), 1, 0, 2, 3)); // [n_embd, n_layer, n_tokens]
+
+        // broadcast the base context across draft layers
+        cur = ggml_add(ctx0, resid, ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens));
+        cur = g.build_norm(cur, model.dfly_ctx_norm, NULL, LLM_NORM_RMS, -1);
+
+        cur = ggml_reshape_2d(ctx0, cur, n_embd*n_lyr, n_tokens);
+        g.cb(cur, "dfly_ctx_out", -1);
+    } else {
+        cur = g.build_norm(cur, model.output_norm_enc, NULL, LLM_NORM_RMS, -1);
+        g.cb(cur, "enc_norm_out", -1);
+    }
+
+    return cur;
+}
+
 // DFlash Encoder: processes target model features through feature fusion layer
 template <>
 llama_model_dflash::graph<true>::graph(const llm_graph_params & params) : llm_graph_context(params) {
-    ggml_tensor * cur = build_inp_embd_enc();
+    ggml_tensor * inp = build_inp_embd_enc();
 
-    cur = build_lora_mm(model.fc, cur);
-    cb(cur, "fc_out", -1);
-
-    cur = build_norm(cur, model.output_norm_enc, NULL, LLM_NORM_RMS, -1);
-    cb(cur, "enc_norm_out", -1);
+    ggml_tensor * cur = build_dflash_context(*this, model, inp);
 
     ggml_set_output(cur);
     res->t_h_nextn = cur;
@@ -249,8 +418,8 @@ ggml_tensor * llama_model_dflash::build_inject_inp(llm_graph_context & g, const 
 
     g.res->add_input(std::move(inp));
 
-    ggml_tensor * inp_g = g.build_lora_mm(model.fc, inp_target);
-    return g.build_norm(inp_g, model.output_norm_enc, nullptr, LLM_NORM_RMS, -1);
+    // DFly: one context per draft layer (only on the base backbone, see load_arch_tensors)
+    return build_dflash_context(g, model, inp_target);
 }
 
 // tok_embd from the target model (shared via ctx_other) when the draft has none
@@ -356,12 +525,23 @@ ggml_tensor * llama_model_dflash::graph_base::build_inject() {
     ggml_tensor * inp_g = build_inject_inp(*this, model);
     cb(inp_g, "inp_g_embeddings", -1);
 
+    const bool is_dfly = model.dfly_layer_fusion != nullptr;
+
     for (int il = 0; il < n_layer; ++il) {
         const auto & layer = model.layers[il];
 
-        ggml_tensor * Kcur = build_lora_mm(layer.wk, inp_g);
+        // plain DFlash injects one shared context into every layer; DFly slices out this
+        // layer's own fused context (layer-major within each token)
+        ggml_tensor * ctx_il = inp_g;
+        if (is_dfly) {
+            ctx_il = ggml_cont(ctx0, ggml_view_2d(ctx0, inp_g, n_embd, n_tokens,
+                        inp_g->nb[1], (size_t) il*n_embd*inp_g->nb[0]));
+            cb(ctx_il, "dfly_ctx_layer", il);
+        }
+
+        ggml_tensor * Kcur = build_lora_mm(layer.wk, ctx_il);
         const bool shared_kv = layer.wv == nullptr;
-        ggml_tensor * Vcur = shared_kv ? Kcur : build_lora_mm(layer.wv, inp_g);
+        ggml_tensor * Vcur = shared_kv ? Kcur : build_lora_mm(layer.wv, ctx_il);
 
         Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
         Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
@@ -377,7 +557,10 @@ ggml_tensor * llama_model_dflash::graph_base::build_inject() {
         store_inject_kv(Kcur, Vcur, il);
     }
 
-    res->t_embd = inp_g;
+    // a DFly context is n_layer rows wide per token, not an embedding
+    if (!is_dfly) {
+        res->t_embd = inp_g;
+    }
 
     ggml_build_forward_expand(gf, inp_g);
 
@@ -443,9 +626,10 @@ ggml_tensor * llama_model_dflash::graph_base::build_inp_tokens() {
 ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tokens) {
     const float kq_scale = hparams.f_attention_scale != 0.0f ? hparams.f_attention_scale : 1.0f/sqrtf(float(n_embd_head));
 
+    // a Hadamard-latent target table gets its inverse transform (the draft borrows it through ctx_other)
     ggml_tensor * inpL = model.dspark_mask_embd
         ? build_dspark_inp_block(*this, model, inp_tokens)
-        : ggml_get_rows(ctx0, get_tok_embd(*this, model), inp_tokens);
+        : build_embd_rows(get_tok_embd(*this, model), inp_tokens);
     if (model.tok_norm && !model.dspark_mask_embd) {
         inpL = build_norm(inpL, model.tok_norm, nullptr, LLM_NORM_RMS, -1);
     }
@@ -453,6 +637,66 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
         inpL = ggml_scale(ctx0, inpL, hparams.f_embedding_scale);
     }
     cb(inpL, "inp_noise_embd", -1);
+
+    // the DFly chain conditions position 1 on the block anchor's embedding; reuse the rows
+    // gathered here instead of re-fetching by id, so the chain never indexes the embedding
+    // table with the caller's id_last (which is -1 before the first commit, and which a
+    // build-time check cannot catch once graphs start being reused across batches)
+    inp_embd_raw = inpL;
+
+    // dspark GIDD log-SNR conditioning (LogSnrEmbed): added to the draft noise
+    // embedding before the layer loop, matching the training reference. The
+    // per-position log-SNR is the fixed round-1 inference convention: each block's
+    // anchor (row 0; the ubatch is block-major, as the DSpark markov head also
+    // relies on) at max_log_snr, every masked position at min_log_snr.
+    if (hparams.dspark_log_snr_conditioning) {
+        GGML_ASSERT(model.dspark_log_snr_fc1_w && model.dspark_log_snr_fc2_w &&
+                    model.dspark_log_snr_fc1_b && model.dspark_log_snr_fc2_b);
+
+        const int64_t n_blocks = ubatch.n_seqs_unq;
+        GGML_ASSERT(n_blocks > 0 && n_tokens % n_blocks == 0 && "log-SNR conditioning requires equal-size blocks");
+        const int64_t block_drafts = n_tokens / n_blocks;
+
+        const int64_t n_freq  = 128;
+        const int64_t half    = n_freq / 2;
+        const float   min_snr = hparams.dspark_min_log_snr;
+        const float   max_snr = hparams.dspark_max_log_snr;
+
+        // host-side port of LogSnrEmbed.forward's featurization fused with the
+        // anchor/mask pattern above. A pure function of the values below, all known
+        // here, so precomputing keeps it auditable against the python reference
+        // instead of chaining ggml_arange/sin/cos in-graph.
+        std::vector<float> feat((size_t) (n_freq * n_tokens));
+        for (int64_t pos = 0; pos < n_tokens; ++pos) {
+            const float log_snr = (pos % block_drafts == 0) ? max_snr : min_snr;
+            const float tt      = (log_snr - min_snr) / (max_snr - min_snr) * 1000.0f;
+            for (int64_t i = 0; i < half; ++i) {
+                const float freq  = expf(-logf(10000.0f) * (float) i / (float) half);
+                const float angle = tt * freq;
+                feat[(size_t) (pos * n_freq + i)]        = sinf(angle);
+                feat[(size_t) (pos * n_freq + half + i)] = cosf(angle);
+            }
+        }
+
+        auto logsnr_input = std::make_unique<llm_graph_input_dspark_logsnr>(std::move(feat));
+        logsnr_input->feat = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_freq, n_tokens);
+        ggml_set_input(logsnr_input->feat);
+        ggml_set_name(logsnr_input->feat, "dspark_log_snr_feat");
+        ggml_tensor * snr_feat = logsnr_input->feat;
+        res->add_input(std::move(logsnr_input));
+
+        ggml_tensor * snr_hidden = build_lora_mm(model.dspark_log_snr_fc1_w, snr_feat);
+        snr_hidden = ggml_add(ctx0, snr_hidden, model.dspark_log_snr_fc1_b);
+        snr_hidden = ggml_silu(ctx0, snr_hidden);
+        cb(snr_hidden, "dspark_log_snr_fc1", -1);
+
+        ggml_tensor * snr_embed = build_lora_mm(model.dspark_log_snr_fc2_w, snr_hidden);
+        snr_embed = ggml_add(ctx0, snr_embed, model.dspark_log_snr_fc2_b);
+        cb(snr_embed, "dspark_log_snr_fc2", -1);
+
+        inpL = ggml_add(ctx0, inpL, snr_embed);
+        cb(inpL, "dspark_draft_embd_snr", -1);
+    }
 
     for (int il = 0; il < n_layer; ++il) {
         const auto & layer = model.layers[il];
@@ -599,6 +843,126 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
     return cur;
 }
 
+// DFly (AngelSpec): TreeFlash predecessor correction chained across a block.
+//
+// Position i's logits come from the draft hidden state at row i corrected by the embedding
+// of the token drafted at row i-1, then projected through the target head. Slot 0 of each
+// block is the committed anchor, not a prediction slot, so the chain seeds from the anchor
+// TOKEN and runs i = 1..block_drafts-1 -- the same row convention the DFlash reader in
+// common/speculative.cpp uses (rows 1..n-1), which is why a DFly drafter must NOT report a
+// DSpark Markov head.
+//
+// Reference: _DflyDraftSampler.__call__ + DFlyHiddenStatesCorrection.forward.
+static void build_dfly_correction_head(llm_graph_context & g, const llama_model & model,
+        ggml_tensor * inp_embd_raw) {
+    ggml_context * ctx0 = g.ctx0;
+    auto         & res  = g.res;
+
+    GGML_ASSERT(model.dfly_hc_hidden_norm && model.dfly_hc_embed_norm &&
+                model.dfly_hc_gate && model.dfly_hc_up && model.dfly_hc_down &&
+                "DFly predecessor-correction weights not loaded");
+    GGML_ASSERT(inp_embd_raw != nullptr);
+
+    ggml_tensor * hidden = res->t_embd;   // [n_embd, n_tokens], after the decoder's final norm
+    ggml_tensor * base   = res->t_logits; // [n_vocab, n_tokens], uncorrected
+
+    const int64_t n_embd  = hidden->ne[0];
+    const int64_t n_tok   = base->ne[1];
+    const int64_t n_vocab = base->ne[0];
+
+    const int64_t block_size = g.hparams.dflash_block_size;
+    GGML_ASSERT(block_size > 0 && "DFly draft requires 'dflash.block_size' in GGUF metadata");
+
+    const int64_t n_blocks = g.ubatch.n_seqs_unq;
+    GGML_ASSERT(n_blocks > 0 && n_tok % n_blocks == 0 && "DFly head requires equal-size blocks");
+    const int64_t block_drafts = n_tok / n_blocks;
+    if (block_drafts > block_size) {
+        return;
+    }
+
+    // Only a noise block carries a chain. The draft context also decodes ordinary staging
+    // batches, whose slot 0 is the caller's id_last -- LLAMA_TOKEN_NULL until the first token
+    // is committed, which would index the embedding table with row -1. A block is
+    // [id_last, MASK, ...] per sequence, so check that shape before building anything.
+    if (g.ubatch.token == nullptr) {
+        return;
+    }
+
+    const llama_token mask_id = model.vocab.token_mask();
+
+    for (int64_t b = 0; b < n_blocks; ++b) {
+        const llama_token anchor = g.ubatch.token[b*block_drafts];
+        if (anchor < 0 || anchor >= (llama_token) model.vocab.n_tokens()) {
+            return;
+        }
+        for (int64_t i = 1; i < block_drafts; ++i) {
+            if (g.ubatch.token[b*block_drafts + i] != mask_id) {
+                return;
+            }
+        }
+    }
+
+    // the target's head and embeddings when the draft ships none (shared via ctx_other)
+    ggml_tensor * output   = llama_model_dflash::get_lm_head(g, model);
+    ggml_tensor * tok_embd = llama_model_dflash::get_tok_embd(g, model);
+
+    const size_t hidden_stride = (size_t) block_drafts * hidden->nb[1];
+    const size_t base_stride   = (size_t) block_drafts * base->nb[1];
+
+    // position 1 conditions on the block anchor: take its embedding from the rows already
+    // gathered by the decoder. prev stays null until the chain produces its first token.
+    ggml_tensor * prev      = nullptr;
+    ggml_tensor * prev_embd = ggml_cont(ctx0, ggml_view_2d(ctx0, inp_embd_raw, n_embd, n_blocks,
+                (size_t) block_drafts * inp_embd_raw->nb[1], 0));
+
+    // the anchor slot is not predicted: pass its uncorrected logits through so the output
+    // keeps one row per ubatch token
+    ggml_tensor * cat = ggml_cont(ctx0, ggml_view_2d(ctx0, base, n_vocab, n_blocks, base_stride, 0));
+
+    for (int64_t i = 1; i < block_drafts; ++i) {
+        // predecessor correction: delta = down(silu(gate(z)) * up(z)),
+        //                         z = [rms(h_i); rms(embd(prev))]
+        if (prev) {
+            // chained positions condition on the previously drafted token: an argmax, always in range
+            prev_embd = g.build_embd_rows(tok_embd, prev); // [n_embd, n_blocks]
+        }
+
+        ggml_tensor * h_i = ggml_cont(ctx0, ggml_view_2d(ctx0, hidden, n_embd, n_blocks,
+                    hidden_stride, i*hidden->nb[1]));
+
+        ggml_tensor * z = ggml_concat(ctx0,
+                g.build_norm(h_i,       model.dfly_hc_hidden_norm, NULL, LLM_NORM_RMS, -1),
+                g.build_norm(prev_embd, model.dfly_hc_embed_norm,  NULL, LLM_NORM_RMS, -1), 0);
+
+        ggml_tensor * delta = g.build_ffn(z,
+                model.dfly_hc_up,   NULL,
+                model.dfly_hc_gate, NULL,
+                model.dfly_hc_down, NULL,
+                NULL, LLM_FFN_SILU, LLM_FFN_PAR, -1);
+
+        ggml_tensor * col = g.build_lora_mm(output, ggml_add(ctx0, h_i, delta));
+        // a padded lm head (e.g. shared from the target): keep the rows of the vocabulary, as build_logits does
+        if (col->ne[0] > n_vocab) {
+            col = ggml_cont(ctx0, ggml_view_2d(ctx0, col, n_vocab, col->ne[1], col->nb[1], 0));
+        }
+
+        cat = ggml_concat(ctx0, cat, col, 1);
+
+        // greedy chain: the next position conditions on this position's drafted token
+        if (i + 1 < block_drafts) {
+            prev = ggml_argmax(ctx0, col);
+        }
+    }
+
+    // cat is position-major; restore ubatch block-major order
+    ggml_tensor * out = ggml_reshape_3d(ctx0, cat, n_vocab, n_blocks, block_drafts);
+    out = ggml_cont(ctx0, ggml_permute(ctx0, out, 0, 2, 1, 3)); // [n_vocab, block_drafts, n_blocks]
+    out = ggml_reshape_2d(ctx0, out, n_vocab, n_tok);
+
+    res->t_logits = out;
+    ggml_build_forward_expand(g.gf, out);
+}
+
 llama_model_dflash::graph_dflash::graph_dflash(const llm_graph_params & params) : graph_base(params) {
     ASSERT_EMBD_OR_TOKEN(ubatch);
     if (ubatch.embd || ubatch.embd_row) {
@@ -610,6 +974,13 @@ llama_model_dflash::graph_dflash::graph_dflash(const llm_graph_params & params) 
     ggml_tensor * cur        = build_layers(inp_tokens);
 
     build_logits(cur);
+
+    // DFly: re-derive the draft logits through the chained predecessor correction
+    // LLAMA_DFLY_NO_CHAIN drops the correction, for A/B measurement only: DFly's acceptance
+    // depends on it, so a run without it is not a meaningful DFly configuration.
+    if (model.dfly_hc_down && getenv("LLAMA_DFLY_NO_CHAIN") == nullptr) {
+        build_dfly_correction_head(*this, model, inp_embd_raw);
+    }
 }
 
 std::unique_ptr<llm_graph_context> llama_model_dflash::build_arch_graph(const llm_graph_params & params) const {

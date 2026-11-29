@@ -65,6 +65,32 @@ def test_with_and_without_draft():
     assert res.body["tokens"] == tokens_no_draft
 
 
+def test_draft_acceptance_floor():
+    # The other tests check that drafting happens, not that drafts are accepted.
+    # This drafter/target pair is mismatched on purpose, so accept is only 15-17%.
+    global server
+    server.start()
+    for prompt in [
+        "I believe the meaning of life is",
+        "Once upon a time there was a little girl who",
+    ]:
+        res = server.make_request("POST", "/completion", data={
+            "prompt": prompt,
+            "temperature": 0.0,
+            "top_k": 1,
+            "n_predict": 64,
+        })
+        assert res.status_code == 200
+        draft_n = res.body["timings"]["draft_n"]
+        draft_n_accepted = res.body["timings"]["draft_n_accepted"]
+        assert draft_n > 0, f"nothing was drafted for {prompt!r}"
+        accept_rate = draft_n_accepted / draft_n
+        assert accept_rate > 0.05, (
+            f"draft acceptance collapsed to {100 * accept_rate:.2f}% "
+            f"({draft_n_accepted}/{draft_n}) for {prompt!r}"
+        )
+
+
 def test_different_draft_min_draft_max():
     global server
     test_values = [
@@ -176,6 +202,31 @@ def test_draft_n_ubatch_smaller_than_target():
     assert res_small.status_code == 200
     assert res_small.body["timings"]["draft_n"] > 0
     assert res_small.body["tokens"] == res_default.body["tokens"]
+
+
+def test_draft_window_keeps_output():
+    # a 64-row draft window with a longer prompt: every batch trims the draft context (the trim path),
+    # drafting goes on, and the greedy output is the same as without the window
+    global server
+    request = {
+        "prompt": "Once upon a time there was a little girl named Lily. " * 12,
+        "temperature": 0.0,
+        "top_k": 1,
+        "n_predict": 32,
+        "return_tokens": True,
+    }
+    server.start()
+    res = server.make_request("POST", "/completion", data=request)
+    assert res.status_code == 200
+    tokens_full = res.body["tokens"]
+    server.stop()
+
+    server.spec_draft_window = 64
+    server.start()
+    res = server.make_request("POST", "/completion", data=request)
+    assert res.status_code == 200
+    assert res.body["timings"]["draft_n"] > 0
+    assert res.body["tokens"] == tokens_full
 
 
 def test_slot_ctx_not_exceeded():

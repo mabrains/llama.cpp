@@ -3,6 +3,7 @@
 #endif
 
 #include "json-schema-to-grammar.h"
+#include "parsers/parsers.h"
 
 #include "../src/unicode.h"
 #include "../src/llama-grammar.h"
@@ -219,8 +220,83 @@ static void test(const std::string & test_desc, const std::string & grammar_str,
 static void test_grammar(const std::string & test_desc, const std::string & grammar_str, const std::vector<std::string> & passing_strings, const std::vector<std::string> & failing_strings) {
     test(test_desc + ". Grammar: " + grammar_str, grammar_str, passing_strings, failing_strings);
 }
+
+static bool stacks_point_into_rules(llama_grammar * grammar) {
+    const auto & rules = llama_grammar_get_rules(grammar);
+    for (const auto & stack : llama_grammar_get_stacks(grammar)) {
+        for (const llama_grammar_element * pe : stack) {
+            bool found = false;
+            for (const auto & rule : rules) {
+                found = found || (!rule.empty() && pe >= rule.data() && pe < rule.data() + rule.size());
+            }
+            if (!found) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static void test_clone() {
+    fprintf(stderr, "⚫ Testing grammar clone at each position of an input\n");
+    const std::string grammar_str = json_schema_to_grammar(json::parse(R"""({
+        "type": "object",
+        "properties": {
+            "name": {"type": "string"},
+            "tags": {"type": "array", "items": {"type": "string"}},
+            "n": {"type": "integer"}
+        },
+        "required": ["name", "n"]
+    })"""), true);
+    const std::string input = R"""({"name": "a", "n": 42, "tags": ["x", "y"]})""";
+    for (size_t k = 0; k <= input.size(); k++) {
+        auto * grammar = build_grammar(grammar_str);
+        for (const auto & in : parse_tokens(input.substr(0, k))) {
+            llama_grammar_accept_token(*grammar, in.token, in.piece);
+        }
+        auto * clone = llama_grammar_clone_impl(*grammar);
+        llama_grammar_free_impl(grammar);
+        assert(stacks_point_into_rules(clone));
+        assert(match_string(input.substr(k), clone));
+        llama_grammar_free_impl(clone);
+    }
+    fprintf(stdout, "  ✅︎\n");
+}
 static void test_schema(const std::string & test_desc, const std::string & schema_str, const std::vector<std::string> & passing_strings, const std::vector<std::string> & failing_strings) {
     test(test_desc + ". Schema: " + schema_str, json_schema_to_grammar(json::parse(schema_str), true), passing_strings, failing_strings);
+}
+
+static void test_qwen_reasoning_schema_boundary() {
+    const common_chat_template tmpl(
+        "{% for message in messages %}<|im_start|>{{ message.role }}\n"
+        "{{ message.content }}<|im_end|>\n{% endfor %}"
+        "{% if add_generation_prompt %}<|im_start|>assistant\n<think>\n{% endif %}",
+        "", "<|im_end|>");
+    autoparser::generation_params inputs;
+    inputs.messages = json::parse(R"([{"role":"user","content":"Return the current code."}])");
+    inputs.tools = json::array();
+    inputs.extra_context = json::object();
+    inputs.add_generation_prompt = true;
+    inputs.json_schema = json::parse(R"({
+        "type":"object",
+        "properties":{"code":{"type":["string","null"]}},
+        "required":["code"],
+        "additionalProperties":false
+    })");
+    const auto params = common_chat_params_init_qwen3_coder(tmpl, inputs);
+    const std::string prefix = "<|im_start|>assistant\n";
+    test_grammar("Qwen response schema requires completed reasoning", params.grammar,
+        {
+            prefix + R"({"code":"x"})",
+            prefix + "<think>\n</think>\n" + R"({"code":null})",
+            prefix + "<think>checking</think>" + R"({"code":"<tool_call>"})",
+        },
+        {
+            prefix + "<think>" + R"({"code":"x"})",
+            prefix + "<think>checking<tool_call>" + R"({"code":"x"})",
+            prefix + "<think>checking</think>{}",
+            prefix + "<think>checking</think>",
+        });
 }
 
 static void test_simple_grammar() {
@@ -1604,6 +1680,118 @@ static void test_json_schema() {
         }
     );
 
+    test_schema(
+        "optional props declared before a required one: declared order and required-first both accepted",
+        // Schema
+        R"""({
+            "properties": {
+                "name": {"type": "string"},
+                "nickname": {"type": "string"},
+                "age": {"type": "integer"},
+                "city": {"type": "string"}
+            },
+            "required": ["name", "city"],
+            "additionalProperties": false
+        })""",
+        // Passing strings
+        {
+            // both optional fields skipped
+            R"""({"name": "Ana", "city": "Lima"})""",
+            // only the first optional field
+            R"""({"name": "Ana", "nickname": "An", "city": "Lima"})""",
+            // only the second optional field
+            R"""({"name": "Ana", "age": 30, "city": "Lima"})""",
+            // both optional fields
+            R"""({"name": "Ana", "nickname": "An", "age": 30, "city": "Lima"})""",
+            // required-first order (what stock llama.cpp produced) is still accepted
+            R"""({"name": "Ana", "city": "Lima", "nickname": "An"})""",
+            R"""({"name": "Ana", "city": "Lima", "nickname": "An", "age": 30})""",
+            R"""({"name": "Ana", "city": "Lima", "age": 30})""",
+        },
+        // Failing strings
+        {
+            // the same optional field twice
+            R"""({"name": "Ana", "nickname": "An", "city": "Lima", "nickname": "An"})""",
+            // optional fields out of order
+            R"""({"name": "Ana", "age": 30, "nickname": "An", "city": "Lima"})""",
+            // missing a required field
+            R"""({"name": "Ana", "nickname": "An"})""",
+            // first required field not first
+            R"""({"nickname": "An", "name": "Ana", "city": "Lima"})""",
+        }
+    );
+
+    test_schema(
+        "optional props before a required one, additionalProperties not set",
+        // Schema
+        R"""({
+            "properties": {
+                "name": {"type": "string"},
+                "nickname": {"type": "string"},
+                "city": {"type": "string"}
+            },
+            "required": ["name", "city"]
+        })""",
+        // Passing strings
+        {
+            R"""({"name": "Ana", "city": "Lima"})""",
+            R"""({"name": "Ana", "nickname": "An", "city": "Lima"})""",
+            R"""({"name": "Ana", "city": "Lima", "nickname": "An"})""",
+        },
+        // Failing strings
+        {
+            R"""({"name": "Ana", "nickname": "An", "city": "Lima", "nickname": "An"})""",
+            R"""({"name": "Ana", "nickname": "An"})""",
+        }
+    );
+
+    test_schema(
+        "optional first property keeps required-first order (unchanged)",
+        // Schema
+        R"""({
+            "properties": {
+                "nickname": {"type": "string"},
+                "name": {"type": "string"},
+                "city": {"type": "string"}
+            },
+            "required": ["name", "city"],
+            "additionalProperties": false
+        })""",
+        // Passing strings
+        {
+            R"""({"name": "Ana", "city": "Lima"})""",
+            R"""({"name": "Ana", "city": "Lima", "nickname": "An"})""",
+        },
+        // Failing strings
+        {
+            R"""({"nickname": "An", "name": "Ana", "city": "Lima"})""",
+        }
+    );
+
+    test_schema(
+        "optional before required with additional properties keeps required-first order (unchanged)",
+        // Schema
+        R"""({
+            "properties": {
+                "name": {"type": "string"},
+                "nickname": {"type": "string"},
+                "city": {"type": "string"}
+            },
+            "required": ["name", "city"],
+            "additionalProperties": true
+        })""",
+        // Passing strings
+        {
+            R"""({"name": "Ana", "city": "Lima"})""",
+            R"""({"name": "Ana", "city": "Lima", "nickname": "An"})""",
+            R"""({"name": "Ana", "city": "Lima", "extra": 1})""",
+        },
+        // Failing strings
+        {
+            R"""({"name": "Ana", "nickname": "An", "city": "Lima"})""",
+        }
+    );
+
     // NOTE: Example from https://json-schema.org/learn/getting-started-step-by-step#define-required-properties
     test_schema(
         "required props",
@@ -1699,6 +1887,7 @@ static void test_json_schema() {
 
 int main() {
     fprintf(stdout, "Running grammar integration tests...\n");
+    test_qwen_reasoning_schema_boundary();
     test_simple_grammar();
     test_complex_grammar();
     test_token_rule_utf8();
@@ -1712,6 +1901,7 @@ int main() {
     test_failure_missing_root_symbol();
     test_custom_root_symbol_check();
     test_json_schema();
+    test_clone();
     fprintf(stdout, "All tests passed.\n");
     return 0;
 }
