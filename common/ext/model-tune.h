@@ -13,8 +13,8 @@
 
 #ifdef LLAMA_EXT_MODEL_TUNE
 
-#include <cstdint>
-#include <string>
+#    include <cstdint>
+#    include <string>
 
 struct common_params;
 
@@ -25,4 +25,4 @@ bool common_ext_model_fingerprint(const std::string & path, uint64_t & fingerpri
 // Look up params.model.path and apply the matched switch set. Returns the matched label, or nullptr.
 const char * common_ext_model_tune_apply(common_params & params);
 
-#endif // LLAMA_EXT_MODEL_TUNE
+#endif  // LLAMA_EXT_MODEL_TUNE
