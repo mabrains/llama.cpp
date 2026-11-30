@@ -1801,7 +1801,8 @@ private:
                 /* force_pure_content    */ params_base.force_pure_content_parser,
                 /* reasoning_effort_allow    */ params_base.reasoning_effort_allow,
                 /* reasoning_effort_fallback */ params_base.reasoning_effort_fallback,
-                /* reasoning_max_tok_floor   */ params_base.reasoning_max_tokens_floor
+                /* reasoning_max_tok_floor   */ params_base.reasoning_max_tokens_floor,
+                /* json_schema           */ params_base.sampling.json_schema
             };
 
             {
