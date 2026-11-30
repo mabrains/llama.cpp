@@ -1,13 +1,20 @@
 {
-  "about": "Prompts for the load check (optimize.py check-load): does a model answer, does each drafter accept drafts, does each projector answer an image prompt. A sanity check, not a quality measurement; written for this tool, not items from any benchmark.",
+  "about": "Prompts for the load check (optimize.py check-load): does a model answer, does each drafter accept drafts (and how many tokens per draft, greedy), does each projector answer an image prompt. A sanity check, not a quality measurement; written for this tool, not items from any benchmark.",
   "text": {
     "messages": [{"role": "user", "content": "What is 17 * 23? Answer with the number."}],
     "expect": "391",
     "n_predict": 384
   },
   "draft": {
-    "messages": [{"role": "user", "content": "Write a Python function that returns the n-th Fibonacci number iteratively, with a short docstring."}],
-    "n_predict": 128
+    "n_predict": 192,
+    "prompts": [
+      {"id": "mul", "messages": [{"role": "user", "content": "Compute 48 * 57 step by step, then state the result."}]},
+      {"id": "sum", "messages": [{"role": "user", "content": "What is the sum of the integers from 1 to 100? Give the formula you use and the result."}]},
+      {"id": "linear", "messages": [{"role": "user", "content": "Solve 3x + 7 = 25 for x. Show each step."}]},
+      {"id": "fib", "messages": [{"role": "user", "content": "Write a Python function that returns the n-th Fibonacci number iteratively, with a short docstring."}]},
+      {"id": "prime", "messages": [{"role": "user", "content": "Write a Python function is_prime(n) that returns True when n is a prime number."}]},
+      {"id": "reverse", "messages": [{"role": "user", "content": "Write a C function that reverses a null-terminated string in place."}]}
+    ]
   },
   "image": {
     "text": "Describe this image in one sentence.",

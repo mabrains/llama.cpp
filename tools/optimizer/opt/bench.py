@@ -2,6 +2,7 @@
 GPU memory sampler and RAM (max RSS) accounting. A crash or out-of-memory rejects the candidate; it never stops the
 tuning run. Every result carries the load tag taken right before it (opt.quiet)."""
 import json
+import glob
 import os
 import re
 import signal
@@ -116,22 +117,42 @@ def classify_failure(rc, err):
 # A build with the model-keyed switch table (LLAMA_EXT_MODEL_TUNE) applies the table's switches and defaults to every
 # run whose arguments leave them unset, and cannot tell an explicit value equal to the default from an unset one. A
 # measurement must run exactly the settings it records, so every run the tool starts disables the table unless the
-# caller sets the variable (the hook and router tests set it to 1).
-TABLE_ENV = "LLAMA_EXT_MODEL_TUNE"
+# caller sets one of the variables (the hook and router tests enable it). LLAMA_EXT_TUNE_TABLE=0 disables only the
+# table and keeps the tree's other run-time extensions on; a build without it (found by looking for the name in the
+# built library) only has LLAMA_EXT_MODEL_TUNE=0, which disables everything.
+TABLE_ENV = "LLAMA_EXT_TUNE_TABLE"
+ALL_EXT_ENV = "LLAMA_EXT_MODEL_TUNE"
+_table_env_cache = {}
 
 
-def run_env(env=None):
+def table_off_env(bin_dir):
+    if bin_dir not in _table_env_cache:
+        fine = False
+        for f in (glob.glob(os.path.join(bin_dir or "", "libllama-common.so*")) + glob.glob(os.path.join(bin_dir or "", "*llama-common*"))):
+            if os.path.isfile(f) and not os.path.islink(f):
+                try:
+                    with open(f, "rb") as fh:
+                        fine = TABLE_ENV.encode() in fh.read()
+                except OSError:
+                    pass
+                if fine:
+                    break
+        _table_env_cache[bin_dir] = {TABLE_ENV: "0"} if fine else {ALL_EXT_ENV: "0"}
+    return _table_env_cache[bin_dir]
+
+
+def run_env(env=None, bin_dir=None):
     env2 = dict(os.environ)
     env2.update(env or {})
-    if TABLE_ENV not in (env or {}):
-        env2[TABLE_ENV] = "0"
+    if TABLE_ENV not in (env or {}) and ALL_EXT_ENV not in (env or {}):
+        env2.update(table_off_env(bin_dir))
     return env2
 
 
 def run_measured(cmd, env=None, timeout=1800, gpu_index=0, log_path=None):
     """Run one benchmark process alone; return dict(rc, stdout, stderr, seconds, vram_peak_mib, vram_baseline_mib,
     rss_peak_mib, failure)."""
-    env2 = run_env(env)
+    env2 = run_env(env, os.path.dirname(cmd[0]))
     t0 = time.time()
     rss = None
     with VramSampler(gpu_index) as vs:
@@ -250,7 +271,7 @@ class Server:
         self.failure = None
 
     def __enter__(self):
-        env2 = run_env(self.env)
+        env2 = run_env(self.env, os.path.dirname(self.cmd[0]))
         if self.log_path:
             os.makedirs(os.path.dirname(self.log_path), exist_ok=True)
             self.logf = open(self.log_path, "w")

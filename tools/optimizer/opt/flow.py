@@ -933,7 +933,7 @@ def step_router_test(s, targets, rounds=2):
             by_model[c["model"]] = c
     out = {"bin_dir": bin_dir, "ini": pres.get("ini"), "rounds": [], "at": now_iso()}
     quiet.wait_quiet(s.ui, ignore_load=s.cfg.get("ignore_load"), max_wait_s=s.cfg.get("max_wait_s", 1800))
-    with bench.Server(bin_dir, ["--models-preset", pres["ini"], "--models-max", 1, "--no-webui"], port=port, env={bench.TABLE_ENV: "1"},
+    with bench.Server(bin_dir, ["--models-preset", pres["ini"], "--models-max", 1, "--no-webui"], port=port, env={bench.TABLE_ENV: "1", bench.ALL_EXT_ENV: "1"},
                       log_path=os.path.join(s.work, "router", "router.log")) as srv:
         if not srv.ready(timeout=120):
             out["failure"] = srv.failure
@@ -1068,7 +1068,7 @@ def step_hook_test(s, targets):
         logp = os.path.join(s.work, "hooktest", t["name"] + ".log")
         quiet.wait_quiet(s.ui, ignore_load=s.cfg.get("ignore_load"), max_wait_s=s.cfg.get("max_wait_s", 1800))
         res = {"python_fingerprint": "%016x" % fp, "expected": (by_fp.get(fp) or {}).get("label")}
-        with bench.Server(bin_dir, ["-m", t["path"], "--no-webui"], port=port, env={bench.TABLE_ENV: "1"}, log_path=logp) as srv:
+        with bench.Server(bin_dir, ["-m", t["path"], "--no-webui"], port=port, env={bench.TABLE_ENV: "1", bench.ALL_EXT_ENV: "1"}, log_path=logp) as srv:
             ok = srv.ready(timeout=600)
             res["ready"] = ok
             if ok:

@@ -266,9 +266,19 @@ class TStore(unittest.TestCase):
 class TRunEnv(unittest.TestCase):
     def test_table_disabled_in_measurements(self):
         from opt import bench
-        self.assertEqual(bench.run_env({})[bench.TABLE_ENV], "0")                       # measurements run what they record
-        self.assertEqual(bench.run_env({bench.TABLE_ENV: "1"})[bench.TABLE_ENV], "1")   # the hook and router tests
-        self.assertEqual(bench.run_env({"GGML_X": "0"})["GGML_X"], "0")
+        with tempfile.TemporaryDirectory() as new, tempfile.TemporaryDirectory() as old:
+            with open(os.path.join(new, "libllama-common.so.1.1.0"), "wb") as f:
+                f.write(b"..." + bench.TABLE_ENV.encode() + b"...")
+            with open(os.path.join(old, "libllama-common.so.1.1.0"), "wb") as f:
+                f.write(b"...")
+            e = bench.run_env({}, new)                       # a build with the narrow switch: only the table goes off
+            self.assertEqual(e[bench.TABLE_ENV], "0")
+            self.assertNotEqual(e.get(bench.ALL_EXT_ENV), "0")
+            self.assertEqual(bench.run_env({}, old)[bench.ALL_EXT_ENV], "0")    # an older build: everything goes off
+            e = bench.run_env({bench.TABLE_ENV: "1", bench.ALL_EXT_ENV: "1"}, new)   # the hook and router tests
+            self.assertEqual((e[bench.TABLE_ENV], e[bench.ALL_EXT_ENV]), ("1", "1"))
+            self.assertEqual(bench.run_env({bench.ALL_EXT_ENV: "0"}, new)[bench.ALL_EXT_ENV], "0")  # an explicit off
+            self.assertEqual(bench.run_env({"GGML_X": "0"}, new)["GGML_X"], "0")
 
 
 class TLoadCheck(unittest.TestCase):

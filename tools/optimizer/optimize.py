@@ -85,6 +85,8 @@ def main():
     sub.add_parser("report", help="render the outputs as markdown (work dir report.md)")
     cl = sub.add_parser("check-load", help="does every model load and answer, every drafter accept drafts, every projector answer an image")
     cl.add_argument("--bin-dir", help="build bin directory to check (default: the union build)")
+    cl.add_argument("--env", action="append", default=[], help="NAME=VALUE set for every run of the check (repeatable), e.g. a run-time switch")
+    cl.add_argument("--tag", help="name of this check in the results (default: the build directory)")
     sub.add_parser("all", help="the whole flow")
     for p in (bo, tb, tr, pr, rt, rc, vp, ht, vb, sh, cl):
         p.add_argument("--target", action="append", default=[], help="name=path of a local model (repeatable)")
@@ -178,7 +180,8 @@ def _run(cmd, s, args, targets):
         from opt import loadcheck
         if args.bin_dir:
             s.cfg["check_bin_dir"] = os.path.abspath(args.bin_dir)
-        loadcheck.step_check_load(s, targets)
+        env = dict(e.split("=", 1) for e in args.env if "=" in e)
+        loadcheck.step_check_load(s, targets, env=env, tag=args.tag)
         return
     if cmd == "speed-history":
         from opt import speedhist

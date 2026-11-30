@@ -57,8 +57,31 @@ def _placement_matters(r):
     return _oom(r) or (r.get("failure") in ("oom", "server exited"))
 
 
+ACC_RE = re.compile(r"draft acceptance = ([\d.]+) \(\s*(\d+) accepted /\s*(\d+) generated\), mean len =\s*([\d.]+)")
+
+
+def _acceptance(logp, prompts):
+    """Per request, in order: llama-server's own line 'draft acceptance = r (a accepted / g generated), mean len = L',
+    where mean len = 1 + accepted tokens per verification step (the acceptance length)."""
+    try:
+        txt = open(logp, errors="replace").read()
+    except OSError:
+        return []
+    out = []
+    for p, m in zip(prompts, ACC_RE.finditer(txt)):
+        out.append({"id": p["id"], "acceptance_rate": float(m.group(1)), "accepted": int(m.group(2)), "generated": int(m.group(3)),
+                    "mean_len": float(m.group(4))})
+    return out
+
+
 def _verdict(check, r, pr, expect=None):
     res = (r.get("results") or [{}])[0] if r.get("results") else {}
+    if check == "drafter" and r.get("results"):
+        # every prompt of the drafting set: drafts made and at least one accepted in total
+        rs = r["results"]
+        res = dict(res, draft_n=sum(x.get("draft_n") or 0 for x in rs), draft_accepted=sum(x.get("draft_accepted") or 0 for x in rs),
+                   error=next((x.get("error") for x in rs if x.get("error")), None),
+                   predicted_n=sum(x.get("predicted_n") or 0 for x in rs))
     text = (res.get("reasoning") or "") + (res.get("content") or "")
     if r.get("failure") and not res.get("predicted_n"):
         return False, "%s: %s" % (r.get("failure"), _cause(r.get("log_tail") or ""))
@@ -76,7 +99,22 @@ def _verdict(check, r, pr, expect=None):
     return True, None
 
 
-def check_model(s, t, bin_dir, caps, prof, lp, out_dir):
+def draft_len(d, build_default):
+    """n-max for a drafter: the block size its GGUF declares (<arch>.block_size, block drafters such as DFlash), else
+    the build's default."""
+    if d.get("model"):
+        try:
+            from . import gguf
+            kv = gguf.read_local(d["model"])["kv"]
+            bs = kv.get("%s.block_size" % kv.get("general.architecture"))
+            if bs:
+                return int(bs), "the drafter's block_size"
+        except (OSError, ValueError):
+            pass
+    return int(build_default), "the build's default"
+
+
+def check_model(s, t, bin_dir, caps, prof, lp, out_dir, run_env=None):
     from .flow import chat_template, model_extras, point_args, point_holding, spec_default_nmax
     f = t["facts"]
     proj, drafters = model_extras(t["path"], f)
@@ -94,19 +132,22 @@ def check_model(s, t, bin_dir, caps, prof, lp, out_dir):
             planned = ([str(x) for x in point_args(ngl, rec.get("threads") or th, pt, ctx)], dict(pt.get("env") or {}),
                        "planned: tuned point ub %s, KV %s%s, all layers on the GPU" % (pt["ub"], pt["kv"], sw))
     kv = planned[0][planned[0].index("-ctk") + 1] if planned else None
-    fit = (["-fa", "on", "-t", str(th), "-c", str(ctx), "-np", "1", "--no-webui", "--fit", "on"] + (["-ctk", kv, "-ctv", kv] if kv else []),
+    # verbosity 4 (trace) makes the server log llama.cpp's "offloaded N/M layers to GPU" line, read back as gpu_layers
+    fit = (["-fa", "on", "-t", str(th), "-c", str(ctx), "-np", "1", "--no-webui", "--fit", "on", "-lv", "4"] + (["-ctk", kv, "-ctv", kv] if kv else []),
            dict(planned[1]) if planned else {}, "fit: llama.cpp's own --fit at %d tokens (layers may stay on the CPU)" % ctx)
     port = s.cfg.get("server_port", 18089)
     nmax = spec_default_nmax(bin_dir)
     tp, dp, ip = lp["text"], lp["draft"], lp["image"]
     img = runtune.tiny_png()
     checks = [("target", os.path.basename(t["path"]), [], [{"id": "text", "messages": tp["messages"], "n_predict": tp["n_predict"]}], [planned, fit])]
+    dprompts = [{"id": q["id"], "messages": q["messages"], "n_predict": dp["n_predict"]} for q in dp["prompts"]]
     for d in (feats.get("drafting") or {}).get("drafters", []):
-        extra = ["--spec-type", d["kind"], "--spec-draft-n-max", str(nmax)]
+        n, n_src = draft_len(d, nmax)
+        extra = ["--spec-type", d["kind"], "--spec-draft-n-max", str(n)]
         if d.get("model"):
             extra += ["-md", d["model"], "-ngld", "999"]
-        checks.append(("drafter", "%s %s" % (d["kind"], os.path.basename(d.get("model") or "") or "(in the model file)"), extra,
-                       [{"id": "draft", "messages": dp["messages"], "n_predict": dp["n_predict"]}], [planned, fit]))
+        checks.append(("drafter", "%s %s (n-max %d: %s)" % (d["kind"], os.path.basename(d.get("model") or "") or "(in the model file)", n, n_src),
+                       extra, dprompts, [planned, fit]))
     # drafter files the build cannot use are reported too (not silently skipped)
     known = {d.get("model") for d in (feats.get("drafting") or {}).get("drafters", [])}
     for d in drafters:
@@ -119,6 +160,7 @@ def check_model(s, t, bin_dir, caps, prof, lp, out_dir):
                            {"type": "text", "text": ip["text"]}, {"type": "image_url", "image_url": {"url": img}}]}]}],
                        [planned, fit, cpu]))
     res = []
+    prefix = "".join("%s%s_" % (k.lower(), v) for k, v in sorted((run_env or {}).items()))
     for check, what, extra, prompts, placements in checks:
         if extra is None:
             res.append({"check": check, "what": what, "ok": False, "attempts": [],
@@ -129,14 +171,16 @@ def check_model(s, t, bin_dir, caps, prof, lp, out_dir):
         ok = False
         for i, pl in enumerate(p for p in placements if p):
             args, env, how = pl
-            tag = "%s_%s_%d" % (check, re.sub(r"[^A-Za-z0-9]+", "_", what)[:40], i)
+            tag = "%s%s_%s_%d" % (prefix, check, re.sub(r"[^A-Za-z0-9]+", "_", what)[:40], i)
             logp = os.path.join(out_dir, "%s_%s.log" % (t["name"], tag))
             quiet.wait_quiet(s.ui, ignore_load=s.cfg.get("ignore_load"), max_wait_s=s.cfg.get("max_wait_s", 1800))
-            r = runtune.server_run(bin_dir, t["path"], list(args) + list(extra), env, prompts, port, logp, prompts[0]["n_predict"],
-                                   reuse=False)
+            r = runtune.server_run(bin_dir, t["path"], list(args) + list(extra), dict(env, **(run_env or {})), prompts, port, logp,
+                                   prompts[0]["n_predict"], reuse=False)
             ok, err = _verdict(check, r, prompts[0], tp.get("expect"))
             x = (r.get("results") or [{}])[0] if r.get("results") else {}
-            attempts.append({"placement": how, "ok": ok, "error": err, "gpu_layers": _offload(logp), "log": logp,
+            acc = _acceptance(logp, prompts) if check == "drafter" else None
+            attempts.append({"placement": how, "ok": ok, "error": err, "gpu_layers": _offload(logp), "log": logp, "acceptance": acc,
+                             "mean_len": round(sum(a["mean_len"] for a in acc) / len(acc), 2) if acc else None,
                              "reply": ((x.get("content") or "") or (x.get("reasoning") or ""))[-240:] or None,
                              "draft_n": x.get("draft_n"), "draft_accepted": x.get("draft_accepted"), "store_ids": r.get("store_ids")})
             log("load-check %s %s %s [%s]: %s" % (t["name"], check, what, how.split(":")[0], "ok" if ok else err))
@@ -144,11 +188,12 @@ def check_model(s, t, bin_dir, caps, prof, lp, out_dir):
                 break
         res.append({"check": check, "what": what, "ok": ok, "attempts": attempts,
                     "placement": next((a["placement"] for a in attempts if a["ok"]), None),
+                    "mean_len": next((a.get("mean_len") for a in attempts if a["ok"]), None),
                     "error": None if ok else (attempts[-1]["error"] if attempts else "no placement to try")})
     return {"path": t["path"], "ctx": ctx, "checks": res, "ok": all(c["ok"] for c in res)}
 
 
-def step_check_load(s, targets):
+def step_check_load(s, targets, env=None, tag=None):
     from . import store
     from .flow import chosen_bin
     bin_dir = s.cfg.get("check_bin_dir") or chosen_bin(s)
@@ -160,20 +205,29 @@ def step_check_load(s, targets):
     p = os.path.join(s.work, "load_check.json")
     out = read_json(p) or {"models": {}}
     out.update({"at": now_iso(), "bin_dir": bin_dir, "prompts": lpath})
+    # results are kept per (model, build, extra environment), so checks of several builds or switches sit side by side
+    label = tag or os.path.basename(os.path.dirname(os.path.normpath(bin_dir)))
+    if env:
+        label += "," + ",".join("%s=%s" % kv for kv in sorted(env.items()))
+    key = "%s@" + label
     for t in targets:
-        r = check_model(s, t, bin_dir, caps, prof, lp, out_dir)
-        out["models"][t["name"]] = dict(r, at=now_iso(), bin_dir=bin_dir)
+        r = check_model(s, t, bin_dir, caps, prof, lp, out_dir, env)
+        out["models"][key % t["name"]] = dict(r, at=now_iso(), bin_dir=bin_dir, env=env or {})
         for c in r["checks"]:
-            wl = {"tool": "llama-server", "test": "load-check", "check": c["check"], "what": c["what"], "ctx": r["ctx"]}
-            store.event(None, bin_dir, t["path"], [], {}, wl, {"placement": c.get("placement"), "attempts": c["attempts"]},
+            wl = {"tool": "llama-server", "test": "load-check", "check": c["check"], "what": c["what"], "ctx": r["ctx"], "extra_env": env or {}}
+            store.event(None, bin_dir, t["path"], [], env or {}, wl, {"placement": c.get("placement"), "attempts": c["attempts"]},
                         ok=c["ok"], failure=c.get("error"), log_path=(c["attempts"][-1]["log"] if c["attempts"] else None))
         write_json(p, out)
     s.state["load_check"] = p
     s.save()
     lines = ["| Model | Check | What | Result | Placement / error |", "|---|---|---|---|---|"]
     for name, m in out["models"].items():
+        if not name.endswith("@" + label):
+            continue
         for c in m["checks"]:
             how = c.get("placement") if c["ok"] else c.get("error")
+            if c["ok"] and c.get("mean_len"):
+                how += "; acceptance length (mean len) %s" % c["mean_len"]
             lines.append("| %s | %s | %s | %s | %s |" % (name, c["check"], c["what"], "ok" if c["ok"] else "FAIL", how))
     print("\n".join(lines))
     return out
