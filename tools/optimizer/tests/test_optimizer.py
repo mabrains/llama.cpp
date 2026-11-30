@@ -296,6 +296,13 @@ class TLoadCheck(unittest.TestCase):
         self.assertFalse(ok)
         ok, err = loadcheck._verdict("drafter", {"results": [{"content": "x", "predicted_n": 9, "draft_n": 6, "draft_accepted": 2}]}, {})
         self.assertTrue(ok)
+        # drafts accepted, then a later request failed: the answer stays yes, the failure is a note
+        ok, err = loadcheck._verdict("drafter", {"results": [{"content": "x", "predicted_n": 9, "draft_n": 6, "draft_accepted": 2},
+                                                             {"id": "b", "error": "Remote end closed connection"}]}, {})
+        self.assertTrue(ok)
+        self.assertIn("1 of 2 requests failed", err)
+        ok, err = loadcheck._verdict("drafter", {"results": [{"id": "a", "error": "boom"}]}, {})
+        self.assertFalse(ok)
         ok, err = loadcheck._verdict("mmproj", {"failure": "exited rc=1", "log_tail": tail, "results": []}, {})
         self.assertFalse(ok)
         self.assertIn("check_tensor_dims", err)

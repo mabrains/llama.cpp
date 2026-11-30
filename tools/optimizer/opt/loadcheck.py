@@ -75,13 +75,17 @@ def _acceptance(logp, prompts):
 
 
 def _verdict(check, r, pr, expect=None):
+    """(ok, note): ok answers the check's question; for a drafter that is "drafts were made and accepted", and a later
+    request that failed (e.g. out of memory at the edge of VRAM) is kept as a note instead of hiding the answer."""
     res = (r.get("results") or [{}])[0] if r.get("results") else {}
     if check == "drafter" and r.get("results"):
         # every prompt of the drafting set: drafts made and at least one accepted in total
         rs = r["results"]
+        bad = [x for x in rs if x.get("error")]
         res = dict(res, draft_n=sum(x.get("draft_n") or 0 for x in rs), draft_accepted=sum(x.get("draft_accepted") or 0 for x in rs),
-                   error=next((x.get("error") for x in rs if x.get("error")), None),
-                   predicted_n=sum(x.get("predicted_n") or 0 for x in rs))
+                   error=None if any(x.get("draft_accepted") for x in rs) else next((x.get("error") for x in bad), None),
+                   predicted_n=sum(x.get("predicted_n") or 0 for x in rs),
+                   note="%d of %d requests failed: %s" % (len(bad), len(rs), str(bad[0]["error"])[:200]) if bad else None)
     text = (res.get("reasoning") or "") + (res.get("content") or "")
     if r.get("failure") and not res.get("predicted_n"):
         return False, "%s: %s" % (r.get("failure"), _cause(r.get("log_tail") or ""))
@@ -96,6 +100,7 @@ def _verdict(check, r, pr, expect=None):
             return False, "no drafts were made (draft_n 0)"
         if not res.get("draft_accepted"):
             return False, "no draft accepted (%s drafted)" % res.get("draft_n")
+        return True, res.get("note")
     return True, None
 
 
@@ -222,6 +227,7 @@ def check_model(s, t, bin_dir, caps, prof, lp, out_dir, run_env=None):
         res.append({"check": check, "what": what, "ok": ok, "attempts": attempts,
                     "placement": next((a["placement"] for a in attempts if a["ok"]), None),
                     "mean_len": next((a.get("mean_len") for a in attempts if a["ok"]), None),
+                    "note": next((a.get("error") for a in attempts if a["ok"]), None),
                     "error": None if ok else (attempts[-1]["error"] if attempts else "no placement to try")})
     return {"path": t["path"], "ctx": ctx, "checks": res, "ok": all(c["ok"] for c in res)}
 
@@ -261,6 +267,8 @@ def step_check_load(s, targets, env=None, tag=None):
             how = c.get("placement") if c["ok"] else c.get("error")
             if c["ok"] and c.get("mean_len"):
                 how += "; acceptance length (mean len) %s" % c["mean_len"]
+            if c["ok"] and c.get("note"):
+                how += "; note: %s" % c["note"]
             lines.append("| %s | %s | %s | %s | %s |" % (name, c["check"], c["what"], "ok" if c["ok"] else "FAIL", how))
     print("\n".join(lines))
     return out
