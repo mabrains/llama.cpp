@@ -40,6 +40,8 @@ def _model_from_path(s, mp):
                 mid, _ = store.model_id(t["path"])
                 return dict(mid, path=mp, file=name, phantom_of=os.path.basename(t["path"])), "phantom-measured"
         return {"path": mp, "file": name, "sha256": None}, "phantom-measured"
+    if store.is_phantom_name(mp):
+        return {"path": mp, "file": name, "sha256": None}, "phantom-measured"
     return {"path": mp, "file": name, "sha256": None}, "measured"
 
 

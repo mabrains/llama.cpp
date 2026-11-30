@@ -254,6 +254,15 @@ class TFollowups(unittest.TestCase):
         self.assertEqual(row["store_ids"], "r0;r1")
 
 
+class TStore(unittest.TestCase):
+    def test_phantom_names(self):
+        from opt import store
+        self.assertTrue(store.is_phantom_name("/x/bonsai27b-phantom.gguf"))
+        self.assertTrue(store.is_phantom_name("/x/org__repo__Q4_K.phantom.gguf"))
+        self.assertFalse(store.is_phantom_name("/x/phantomx-7b.gguf"))
+        self.assertFalse(store.is_phantom_name("/x/model-Q8_0.gguf"))
+
+
 class TRunEnv(unittest.TestCase):
     def test_table_disabled_in_measurements(self):
         from opt import bench

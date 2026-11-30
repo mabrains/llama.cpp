@@ -113,6 +113,12 @@ def build_id(bin_dir):
     return b
 
 
+def is_phantom_name(path):
+    """A phantom file by its name: 'phantom' as a separate token of the file name (<x>.phantom.gguf, <x>-phantom.gguf)."""
+    stem = os.path.basename(path or "")
+    return bool(re.search(r"(^|[._-])phantom([._-]|$)", stem[:-5] if stem.endswith(".gguf") else stem))
+
+
 def register_phantom(ph_path, real):
     PHANTOMS[os.path.realpath(ph_path)] = dict(real)
 
@@ -132,7 +138,7 @@ def model_id(model_path):
                         sha = (v.get("sha256") or [None])[0]
             return {"path": model_path, "file": os.path.basename(model_path), "sha256": sha, "repo": t.get("repo"),
                     "revision": t.get("revision"), "quant": t.get("quant"), "arch": None, "phantom_of": t.get("file")}, "phantom-measured"
-    if model_path.endswith(".phantom.gguf"):
+    if is_phantom_name(model_path):
         return {"path": model_path, "file": os.path.basename(model_path), "sha256": None}, "phantom-measured"
     from .common import file_sha256_cached
     from . import gguf
