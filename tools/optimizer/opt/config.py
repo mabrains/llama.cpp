@@ -80,7 +80,7 @@ DEFAULTS = {
     "draft_fit_points": 2,        # a drafter that runs out of VRAM at the server point is retried at this many points with
                                   # more room at the same context (stage C), each against its own no-draft run
     "load_check_prompts": None,   # path to the load-check prompts (default: tools/optimizer/prompts/load_check.json)
-    "check_bin_dir": None,        # check-load: the build's bin directory (default: the union build); also --bin-dir
+    "check_bin_dir": None,        # check-load, hook-test, router-test: the build's bin directory (default: the union build); also --bin-dir
     "reasoning_tasks": None,      # path to the reasoning-task set for stage K (default: tools/optimizer/prompts/reasoning_tasks.json)
     "thinking_probe_max_tokens": 8192,  # longest generation per reasoning task in stage K (first pass)
     "thinking_probe_doublings": 1,      # tasks that hit the cap run again with the cap doubled, this many times; a trace

@@ -923,7 +923,7 @@ def step_router_test(s, targets, rounds=2):
     pres = s.state.get("presets") or {}
     conf = read_json(pres.get("configs")) or {}
     sel = conf.get("selected") or []
-    bin_dir = (s.state.get("union_build") or {}).get("bin_dir") or chosen_bin(s)
+    bin_dir = s.cfg.get("check_bin_dir") or (s.state.get("union_build") or {}).get("bin_dir") or chosen_bin(s)
     port = s.cfg.get("server_port", 18089)
     prompts = runtune.load_prompts(s.cfg)[:2]
     # one preset per model for the swap test: the fastest kept one
@@ -1057,7 +1057,7 @@ def step_hook_test(s, targets):
     """For each target: start the union build's llama-server with only -m, read from its log which tune entry the
     model-keyed hook matched and what it applied, compare the C++ fingerprint with the Python one, run one request."""
     ub = s.state.get("union_build") or {}
-    bin_dir = ub.get("bin_dir")
+    bin_dir = s.cfg.get("check_bin_dir") or ub.get("bin_dir")
     table = read_json(os.path.join(s.work, "model_tune_table.json")) or {"entries": []}
     by_fp = {e["fingerprint"]: e for e in table["entries"]}
     port = s.cfg.get("server_port", 18089)

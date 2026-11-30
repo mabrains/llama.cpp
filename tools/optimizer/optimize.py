@@ -88,6 +88,8 @@ def main():
     cl.add_argument("--env", action="append", default=[], help="NAME=VALUE set for every run of the check (repeatable), e.g. a run-time switch")
     cl.add_argument("--tag", help="name of this check in the results (default: the build directory)")
     sub.add_parser("all", help="the whole flow")
+    for p in (rt, ht):
+        p.add_argument("--bin-dir", help="build bin directory to test (default: the union build)")
     for p in (bo, tb, tr, pr, rt, rc, vp, ht, vb, sh, cl):
         p.add_argument("--target", action="append", default=[], help="name=path of a local model (repeatable)")
         p.add_argument("--with-phantoms", action="store_true", help="add the phantom targets of the recommended variants")
@@ -176,10 +178,10 @@ def _run(cmd, s, args, targets):
         from opt import report
         print(report.render(s))
         return
+    if getattr(args, "bin_dir", None):
+        s.cfg["check_bin_dir"] = os.path.abspath(args.bin_dir)
     if cmd == "check-load":
         from opt import loadcheck
-        if args.bin_dir:
-            s.cfg["check_bin_dir"] = os.path.abspath(args.bin_dir)
         env = dict(e.split("=", 1) for e in args.env if "=" in e)
         loadcheck.step_check_load(s, targets, env=env, tag=args.tag)
         return
