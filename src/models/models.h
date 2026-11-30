@@ -1678,6 +1678,13 @@ struct llama_model_dflash : public llama_model_base {
     variant_type  variant  = VARIANT_DFLASH;
     backbone_type backbone = BACKBONE_BASE;
 
+#ifdef LLAMA_EXT_MODEL_TUNE
+    // gated DFlash drafters (per-head attention output gate, fc_norm, no q/k norms): decided once at load from the
+    // drafter's tensors and LLAMA_EXT_DFLASH_GATED / LLAMA_EXT_MODEL_TUNE
+    bool ext_gated     = false;
+    bool ext_attn_gate = false;
+#endif
+
     void load_hparams_lilicorr(llama_model_loader & ml);
     void load_hparams_dsv4(llama_model_loader & ml);
     void load_hparams_mistral_large4(llama_model_loader & ml);

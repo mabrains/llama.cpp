@@ -382,6 +382,10 @@ llama_build_and_test(test-thread-safety.cpp  LABEL "main backend"  ARGS -m "${MO
 set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-download-model)
 
 llama_build_and_test(test-arg-parser.cpp  LABEL behavior)
+if (LLAMA_EXT_MODEL_TUNE)
+    # tools/optimizer layer B: env.* keys in router presets
+    llama_build_and_test(test-ext-preset-env.cpp  LABEL behavior)
+endif()
 llama_build_and_test(test-quantize-target.cpp  LABEL "main behavior backend"  LINK llama)
 llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
 llama_build_and_test(test-mtp-catchup-batch.cpp LABEL behavior)

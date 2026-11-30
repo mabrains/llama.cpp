@@ -924,6 +924,9 @@ struct llama_model {
 
     // eagle3 / dflash feature fusion layer
     struct ggml_tensor * fc   = nullptr;
+#ifdef LLAMA_EXT_MODEL_TUNE
+    struct ggml_tensor * fc_norm = nullptr;  // gated DFlash: [n_embd, n_target_layers] RMS norm weights before fc
+#endif
     struct ggml_tensor * d2t = nullptr;  // draft to target vocabulary mapping
 
     // dspark

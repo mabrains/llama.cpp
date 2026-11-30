@@ -67,6 +67,10 @@ llama_model_spark2_5::graph::graph(const llm_graph_params & params) : llm_graph_
     const float kq_scale = 1.0f / sqrtf(float(n_embd_head));
 
     for (int il = 0; il < n_layer; ++il) {
+#ifdef LLAMA_EXT_MODEL_TUNE
+        // the layer inputs a DFlash drafter reads as target features
+        res->t_layer_inp[il] = inpL;
+#endif
         ggml_tensor * inpSA = inpL;
         ggml_tensor * cur = build_norm(inpL, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur, "attn_norm", il);

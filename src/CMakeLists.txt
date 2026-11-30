@@ -77,3 +77,9 @@ if (BUILD_SHARED_LIBS)
     target_compile_definitions(llama PRIVATE LLAMA_BUILD)
     target_compile_definitions(llama PUBLIC  LLAMA_SHARED)
 endif()
+
+# tools/optimizer layer B (LLAMA_EXT_MODEL_TUNE, default OFF = upstream): libllama's run-time switchable model-support
+# extensions (gated DFlash drafters). PUBLIC, so every target that includes the internal headers sees the same layout.
+if (LLAMA_EXT_MODEL_TUNE)
+    target_compile_definitions(llama PUBLIC LLAMA_EXT_MODEL_TUNE)
+endif()

@@ -23,7 +23,8 @@ struct common_preset {
     std::map<common_arg, std::string> options;
 
 #ifdef LLAMA_EXT_MODEL_TUNE
-    // "env.NAME = value" keys: environment for this preset's child process (router mode), GGML_* and CUDA_* only
+    // "env.NAME = value" keys: environment for this preset's child process (router mode); GGML_*, CUDA_* and LLAMA_EXT_*
+    // (this tree's run-time switches) only
     std::map<std::string, std::string> env;
 #endif
 

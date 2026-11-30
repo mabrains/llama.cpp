@@ -327,10 +327,11 @@ common_presets common_preset_context::load_from_ini(const std::filesystem::path 
 #ifdef LLAMA_EXT_MODEL_TUNE
             if (key.rfind("env.", 0) == 0) {
                 const std::string name = key.substr(4);
-                if (name.rfind("GGML_", 0) != 0 && name.rfind("CUDA_", 0) != 0) {
-                    throw std::runtime_error(string_format(
-                        "env key '%s' in preset '%s': only GGML_* and CUDA_* variables can be set per preset",
-                        key.c_str(), preset.name.c_str()));
+                if (name.rfind("GGML_", 0) != 0 && name.rfind("CUDA_", 0) != 0 && name.rfind("LLAMA_EXT_", 0) != 0) {
+                    throw std::runtime_error(
+                        string_format("env key '%s' in preset '%s': only GGML_*, CUDA_* and LLAMA_EXT_* variables can "
+                                      "be set per preset",
+                                      key.c_str(), preset.name.c_str()));
                 }
                 preset.env[name] = value;
                 continue;

@@ -6,6 +6,31 @@
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
 
+#ifdef LLAMA_EXT_MODEL_TUNE
+#    include <cstdlib>
+#    include <cstring>
+
+// tools/optimizer layer B: gated DFlash drafters, which carry a per-head attention output gate (attn_gate) and an RMS
+// norm per target-layer slice before fc (fc_norm), and no q/k norms. Semantics after XHToken/llama.cpp @ 22c0ae18
+// (src/models/dflash.cpp). Run-time switch, read once per drafter load: LLAMA_EXT_DFLASH_GATED unset or "auto" = on when
+// the drafter has those tensors, "0" = off (the upstream loader); LLAMA_EXT_MODEL_TUNE=0 turns it off as well.
+static bool llama_ext_dflash_gated_allowed() {
+    const char * all = getenv("LLAMA_EXT_MODEL_TUNE");
+    if (all != nullptr && strcmp(all, "0") == 0) {
+        return false;
+    }
+    const char * v = getenv("LLAMA_EXT_DFLASH_GATED");
+    if (v == nullptr || v[0] == '\0' || strcmp(v, "auto") == 0) {
+        return true;
+    }
+    if (strcmp(v, "0") != 0) {
+        LLAMA_LOG_WARN("%s: LLAMA_EXT_DFLASH_GATED=%s is neither 'auto' nor '0': using auto\n", __func__, v);
+        return true;
+    }
+    return false;
+}
+#endif
+
 void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
 
     ml.get_key(LLM_KV_EMBEDDING_SCALE, hparams.f_embedding_scale, false);
@@ -183,6 +208,29 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
         }
     }
 
+#ifdef LLAMA_EXT_MODEL_TUNE
+    {
+        const bool has_gate    = ml->get_tensor_meta("blk.0.attn_gate.weight") != nullptr;
+        const bool has_fc_norm = ml->get_tensor_meta("fc_norm.weight") != nullptr;
+        if ((has_gate || has_fc_norm) && llama_ext_dflash_gated_allowed()) {
+            // implemented for plain DFlash and the DSpark head on the base backbone with a shared fc
+            if (backbone != BACKBONE_BASE || is_dfly || (variant != VARIANT_DFLASH && variant != VARIANT_DSPARK) ||
+                ml->get_tensor_meta("blk.0.ctx_mix.weight") != nullptr) {
+                throw std::runtime_error(
+                    "dflash: a gated drafter (attn_gate / fc_norm) is only supported for DFlash and DSpark "
+                    "drafts on the base backbone with a shared fc; LLAMA_EXT_DFLASH_GATED=0 selects the upstream "
+                    "loader");
+            }
+            ext_gated     = true;
+            ext_attn_gate = has_gate;
+            LLAMA_LOG_INFO(
+                "%s: gated DFlash drafter (LLAMA_EXT_DFLASH_GATED): attention output gate %s, fc_norm %s, q/k norms "
+                "optional\n",
+                __func__, has_gate ? "on" : "off", has_fc_norm ? "on" : "off");
+        }
+    }
+#endif
+
     switch (variant) {
         case VARIANT_DSPARK:   load_tensors_dspark(n_vocab_draft); break;
         case VARIANT_DFLASH2:  load_tensors_dflash2();             break;
@@ -213,6 +261,12 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
     const int fc_flags = ml->get_tensor_meta("blk.0.ctx_mix.weight") ? TENSOR_NOT_REQUIRED : 0;
 
     fc              = create_tensor(tn(LLM_TENSOR_FC,              "weight"), { n_embd_inp, n_embd }, fc_flags);
+#ifdef LLAMA_EXT_MODEL_TUNE
+    if (ext_gated) {
+        fc_norm = create_tensor(tn(LLM_TENSOR_FC_NORM, "weight"), { n_embd, (int64_t) target_layer_ids.size() },
+                                TENSOR_NOT_REQUIRED);
+    }
+#endif
 
     // DFly replaces the encoder's single hidden_norm with a post-fusion context_norm, so
     // exactly one of the two is present.
@@ -286,8 +340,18 @@ void llama_model_dflash::load_tensors_layers_base() {
         layer.wv = create_tensor(tn(LLM_TENSOR_ATTN_V,   "weight", i), { n_embd, n_embd_v_gqa }, TENSOR_NOT_REQUIRED);
         layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), { n_embd_head_k * n_head, n_embd }, 0);
 
+#ifdef LLAMA_EXT_MODEL_TUNE
+        // a gated drafter has a per-head output gate and no q/k norms (used only when present)
+        if (ext_attn_gate) {
+            layer.wqkv_gate = create_tensor(tn(LLM_TENSOR_ATTN_GATE, "weight", i), { n_embd, n_head }, 0);
+        }
+        const int qk_norm_flags = ext_gated ? TENSOR_NOT_REQUIRED : 0;
+        layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), { n_embd_head_k }, qk_norm_flags);
+        layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), { n_embd_head_k }, qk_norm_flags);
+#else
         layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), { n_embd_head_k }, 0);
         layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), { n_embd_head_k }, 0);
+#endif
 
         layer.attn_post_norm = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM, "weight", i), { n_embd }, TENSOR_NOT_REQUIRED);
         layer.ffn_post_norm  = create_tensor(tn(LLM_TENSOR_FFN_POST_NORM,  "weight", i), { n_embd }, TENSOR_NOT_REQUIRED);
@@ -337,6 +401,17 @@ static ggml_tensor * build_dflash_context(llm_graph_context & g, const llama_mod
     const int64_t n_embd   = g.n_embd;
     const int64_t n_tokens = inp->ne[1];
 
+#ifdef LLAMA_EXT_MODEL_TUNE
+    if (model.fc_norm) {
+        // gated drafter: RMS norm over each target layer's slice of the features, then fc
+        const int64_t n_target = model.fc_norm->ne[1];
+        GGML_ASSERT(n_target * n_embd == inp->ne[0]);
+        ggml_tensor * x =
+            g.build_norm(ggml_reshape_3d(ctx0, inp, n_embd, n_target, n_tokens), model.fc_norm, NULL, LLM_NORM_RMS, -1);
+        inp = ggml_reshape_2d(ctx0, x, n_embd * n_target, n_tokens);
+        g.cb(inp, "fc_norm_out", -1);
+    }
+#endif
     ggml_tensor * cur = g.build_lora_mm(model.fc, inp);
     g.cb(cur, "fc_out", -1);
 
@@ -546,7 +621,13 @@ ggml_tensor * llama_model_dflash::graph_base::build_inject() {
         Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
         Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
 
+#ifdef LLAMA_EXT_MODEL_TUNE
+        if (layer.attn_k_norm) {
+            Kcur = build_norm(Kcur, layer.attn_k_norm, NULL, LLM_NORM_RMS, il);
+        }
+#else
         Kcur = build_norm(Kcur, layer.attn_k_norm, NULL, LLM_NORM_RMS, il);
+#endif
         if (shared_kv) {
             Vcur = ggml_rms_norm(ctx0, Vcur, hparams.f_norm_rms_eps);
         }
@@ -720,8 +801,17 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
         Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
         Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
 
+#ifdef LLAMA_EXT_MODEL_TUNE
+        if (layer.attn_q_norm) {
+            Qcur = build_norm(Qcur, layer.attn_q_norm, NULL, LLM_NORM_RMS, il);
+        }
+        if (layer.attn_k_norm) {
+            Kcur = build_norm(Kcur, layer.attn_k_norm, NULL, LLM_NORM_RMS, il);
+        }
+#else
         Qcur = build_norm(Qcur, layer.attn_q_norm, NULL, LLM_NORM_RMS, il);
         Kcur = build_norm(Kcur, layer.attn_k_norm, NULL, LLM_NORM_RMS, il);
+#endif
         if (shared_kv) {
             Vcur = ggml_rms_norm(ctx0, Vcur, hparams.f_norm_rms_eps);
         }
@@ -733,9 +823,30 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
         cb(Vcur, "Vcur", il);
 
         // cache-aware, non-causal attention
+#ifdef LLAMA_EXT_MODEL_TUNE
+        // a gated drafter scales each head's attention output by sigmoid(gate . noise_norm) before the output projection
+        ggml_tensor * wo_attn = layer.wqkv_gate ? nullptr : layer.wo;
+        ggml_tensor * cur     = use_iswa ? build_attn(inp_attn_iswa, wo_attn, NULL, Qcur, Kcur, Vcur, nullptr,
+                                                      layer.attn_sinks, nullptr, kq_scale, il) :
+                                           build_attn(inp_attn, wo_attn, NULL, Qcur, Kcur, Vcur, nullptr, layer.attn_sinks,
+                                                      nullptr, kq_scale, il);
+        if (layer.wqkv_gate) {
+            ggml_tensor * gate = ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, noise_norm));
+            cb(gate, "attn_gate", il);
+
+            const int64_t n_tok = cur->ne[1];
+            cur                 = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tok);
+            cur                 = ggml_mul(ctx0, cur, ggml_reshape_3d(ctx0, gate, 1, n_head, n_tok));
+            cur                 = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tok);
+            cb(cur, "attn_gated", il);
+
+            cur = build_lora_mm(layer.wo, cur);
+        }
+#else
         ggml_tensor * cur = use_iswa
             ? build_attn(inp_attn_iswa, layer.wo, NULL, Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, nullptr, kq_scale, il)
             : build_attn(inp_attn,      layer.wo, NULL, Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, nullptr, kq_scale, il);
+#endif
 
         if (hparams.f_attn_value_scale != 0.0f) {
             cur = ggml_scale(ctx0, cur, hparams.f_attn_value_scale);

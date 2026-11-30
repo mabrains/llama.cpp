@@ -171,9 +171,17 @@ With `-DLLAMA_EXT_MODEL_TUNE=ON -DLLAMA_EXT_MODEL_TUNE_TABLE=<work>/model_tune_t
 model file at load (FNV-1a over the architecture and the sorted tensor names, types and shapes) and applies the matched
 entry: ggml env toggles (never overriding a variable you set) and defaults you left untouched. llama-server calls the
 hook before it resolves its own `auto` settings (slot count, KV pool), so the table's slot count applies there too; the
-call is once per process and model file. Router presets can also
-set `env.GGML_* = value` per model. With the switch OFF (default) the build behaves exactly as upstream. The committed
+call is once per process and model file. Router presets can also set `env.GGML_* = value`, `env.CUDA_* = value` and
+`env.LLAMA_EXT_* = value` per model. With the switch OFF (default) the build behaves exactly as upstream. The committed
 `common/ext/model-tune-table.inc` is an empty stub; generated tables are machine-specific and stay in the work dir.
+
+Run-time switches of an ON build (environment variables, also settable per router preset):
+
+| Variable | Effect |
+|---|---|
+| `LLAMA_EXT_MODEL_TUNE=0` | every extension of this tree off: no table lookup, upstream loaders and graphs |
+| `LLAMA_EXT_TUNE_TABLE=0` | only the table lookup off (the optimizer sets it for its own measurements, so a run uses exactly the settings it records) |
+| `LLAMA_EXT_DFLASH_GATED` | gated DFlash drafters, which carry a per-head attention output gate (`attn_gate`) and a per-target-layer norm before `fc` (`fc_norm`) and no q/k norms. Unset or `auto`: on for drafter files that have those tensors, so every other drafter loads and runs as before; `0`: off (the upstream loader rejects such a file). Semantics after XHToken/llama.cpp @ 22c0ae18 (`src/models/dflash.cpp`). Supported for DFlash and DSpark heads on the base backbone with a shared `fc`; other combinations are refused with an error. |
 
 ## Hugging Face
 

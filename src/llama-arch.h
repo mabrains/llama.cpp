@@ -1015,6 +1015,9 @@ enum llm_tensor {
     LLM_TENSOR_ROUTER_OUT,
     LLM_TENSOR_ATTN_V_GATE,
     LLM_TENSOR_ATTN_V_EXPS,
+#ifdef LLAMA_EXT_MODEL_TUNE
+    LLM_TENSOR_FC_NORM, // gated DFlash drafters: RMS norm weight per target-layer slice before fc (last, so no id shifts)
+#endif
 };
 
 
