@@ -150,8 +150,10 @@ def check_model(s, t, bin_dir, caps, prof, lp, out_dir, run_env=None):
     # the compute buffer grows with the ubatch: the last resort is llama.cpp's fit at the smallest ubatch the tool tries
     ub_low = str(s.cfg.get("ub_lowest") or 64)
     fit_low = (fit[0] + ["-ub", ub_low], fit[1], "fit at ubatch %s (the smallest of the ladder)" % ub_low)
+    # works-or-not last resort: nothing offloaded to the GPU (the drafter follows --device)
+    cpu_all = (fit_low[0], fit[1], "everything on the CPU (no GPU offload)", ["-dev", "none"])
     checks = [("target", os.path.basename(t["path"]), [], [{"id": "text", "messages": tp["messages"], "n_predict": tp["n_predict"]}],
-               [planned, fit, fit_low])]
+               [planned, fit, fit_low, cpu_all])]
     dprompts = [{"id": q["id"], "messages": q["messages"], "n_predict": dp["n_predict"]} for q in dp["prompts"]]
     fit_default = fit_target_default(bin_dir)
     for d in (feats.get("drafting") or {}).get("drafters", []):
@@ -168,6 +170,7 @@ def check_model(s, t, bin_dir, caps, prof, lp, out_dir, run_env=None):
                                "fit with the drafter's %d MiB added to the %d MiB margin" % (mib, fit_default)))
             places.append((fit[0], fit[1], "fit, drafter on the CPU", ["-ngld", "0"]))
             places.append((fit_low[0], fit[1], "fit at ubatch %s, drafter on the CPU" % ub_low, ["-ngld", "0"]))
+        places.append(cpu_all)
         checks.append(("drafter", "%s %s (n-max %d: %s)" % (d["kind"], os.path.basename(d.get("model") or "") or "(in the model file)", n, n_src),
                        extra, dprompts, places))
     # drafter files the build cannot use are reported too (not silently skipped)
@@ -181,7 +184,7 @@ def check_model(s, t, bin_dir, caps, prof, lp, out_dir, run_env=None):
         checks.append(("mmproj", os.path.basename(pj["path"]), ["--mmproj", pj["path"]],
                        [{"id": "image", "n_predict": ip["n_predict"], "messages": [{"role": "user", "content": [
                            {"type": "text", "text": ip["text"]}, {"type": "image_url", "image_url": {"url": img}}]}]}],
-                       [planned, fit, cpu, fit_low, cpu_low]))
+                       [planned, fit, cpu, fit_low, cpu_low, (cpu_low[0],) + cpu_all[1:]]))
     res = []
     prefix = "".join("%s%s_" % (k.lower(), v) for k, v in sorted((run_env or {}).items()))
     for check, what, extra, prompts, placements in checks:
@@ -200,8 +203,12 @@ def check_model(s, t, bin_dir, caps, prof, lp, out_dir, run_env=None):
             quiet.wait_quiet(s.ui, ignore_load=s.cfg.get("ignore_load"), max_wait_s=s.cfg.get("max_wait_s", 1800))
             # log level 4 (trace): llama.cpp's "offloaded N/M layers" and the loaders' INFO lines go to the log
             lv = [] if "-lv" in args else ["-lv", "4"]
+            # a stored run with the same build, files, arguments and environment is reused (failures included: an
+            # out-of-memory placement fails again on the same build); config remeasure runs everything again
             r = runtune.server_run(bin_dir, t["path"], list(args) + list(extra) + post + lv, dict(env, **(run_env or {})), prompts, port, logp,
-                                   prompts[0]["n_predict"], reuse=False)
+                                   prompts[0]["n_predict"], load_sensitive=False)
+            if r.get("reused"):
+                logp = r.get("log_path") or logp
             ok, err = _verdict(check, r, prompts[0], tp.get("expect"))
             x = (r.get("results") or [{}])[0] if r.get("results") else {}
             acc = _acceptance(logp, prompts) if check == "drafter" else None

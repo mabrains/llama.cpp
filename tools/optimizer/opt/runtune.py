@@ -308,7 +308,8 @@ def server_run(bin_dir, model, args, env, prompts, port, logp, n_predict, timeou
             res = [dict((r.get("results") or {}), id=(r.get("workload") or {}).get("prompt_id")) for r in found]
             rs = found[0].get("resources") or {}
             out = {"args": [str(a) for a in args], "env": env, "results": res, "vram_peak_mib": rs.get("vram_peak_mib"),
-                   "vram_baseline_mib": rs.get("vram_baseline_mib"), "reused": [r["id"] for r in found], "store_ids": [r["id"] for r in found]}
+                   "vram_baseline_mib": rs.get("vram_baseline_mib"), "reused": [r["id"] for r in found], "store_ids": [r["id"] for r in found],
+                   "log_path": found[0].get("log_path"), "log_tail": ((found[0].get("outcome") or {}).get("error") or "")}
             fails = [r for r in found if not (r.get("outcome") or {}).get("ok")]
             if fails and all(not (r.get("results") or {}).get("predicted_tps") for r in found):
                 out["failure"] = (fails[0].get("outcome") or {}).get("failure")
