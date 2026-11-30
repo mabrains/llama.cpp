@@ -14,7 +14,6 @@ For each base model:
 """
 import glob
 import hashlib
-import json
 import os
 import re
 
@@ -24,6 +23,8 @@ from .hf import HFError, RemoteSource
 
 QRE = re.compile(r"(UD-[A-Z0-9_]+|IQ[1-4]_[A-Z0-9_]+|Q[1-8]_K_[A-Z]+|Q[1-8]_K|Q[1-8]_[0-9]|MXFP4(?:_MOE)?|NVFP4|BF16|F16|F32|"
                  r"TQ[12]_0|PTQ1_0|PQ2_0|PQ1_0|Q1_0|Q2_0|F8_E4M3)", re.I)
+
+
 def type_bits():
     """Bits per element of every ggml type, from the tree's type table (opt.gguf)."""
     return {name: 8.0 * nbytes / blk for name, blk, nbytes in gguf.GGML_TYPES.values() if blk}
@@ -42,6 +43,17 @@ def quant_name(path):
     parent = os.path.basename(os.path.dirname(path))
     ms = list(QRE.finditer(s)) or list(QRE.finditer(parent))
     return ms[-1].group(0).upper().replace("UD-", "UD-") if ms else s
+
+
+def revision_hint(path):
+    """{repo, revision} from a REVISION.txt ('<org>/<repo> @ <commit>') next to a local file, else None. A hint only:
+    the models step confirms it against the repo's LFS SHA-256."""
+    revf = os.path.join(os.path.dirname(path), "REVISION.txt")
+    if os.path.exists(revf):
+        m = re.match(r"\s*([\w.-]+/[\w.-]+)\s*@\s*([0-9a-f]+)", open(revf).read())
+        if m:
+            return {"repo": m.group(1), "revision": m.group(2)}
+    return None
 
 
 def parse_entry(e):
@@ -359,12 +371,7 @@ class Analyzer:
                 continue
             f = modelinfo.facts_from_header(h)
             sha = file_sha256_cached(fp, self.work)
-            rev = None
-            revf = os.path.join(os.path.dirname(fp), "REVISION.txt")
-            if os.path.exists(revf):
-                m = re.match(r"\s*([\w.-]+/[\w.-]+)\s*@\s*([0-9a-f]+)", open(revf).read())
-                if m:
-                    rev = {"repo": m.group(1), "revision": m.group(2)}
+            rev = revision_hint(fp)
             out.append({"path": fp, "sha256": sha, "bytes": h["file_size"], "arch": f["arch"], "facts": f,
                         "kind": "mmproj" if f["arch"] == "clip" else "model",
                         "hf_hint": rev, "general": f.get("general")})

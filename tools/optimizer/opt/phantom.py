@@ -59,17 +59,32 @@ def header_bytes(src, data_start):
     return b"".join(out)[:data_start]
 
 
-def write_phantom(src, header, out_path, max_bytes=None, min_free_bytes=10 * 2 ** 30):
-    """Write one phantom shard. header: opt.gguf.read_header() of the same file (with tensor sizes)."""
-    size = header["file_size"]
-    d = os.path.dirname(os.path.abspath(out_path))
+def keep_free_bytes(cfg):
+    """Free disk that must remain while a phantom exists: the floor plus the phantom reserve (config keys)."""
+    floor, reserve = cfg.get("disk_floor_gib"), cfg.get("phantom_reserve_gib")
+    if floor is None or reserve is None:
+        raise SystemExit("config disk_floor_gib and phantom_reserve_gib must be set")
+    return int((float(floor) + float(reserve)) * 2 ** 30)
+
+
+def fits_disk(path, size, cfg):
+    """(ok, free_bytes, keep_bytes): may a phantom of this size be written next to path? The phantom may be as large
+    as the model file as long as free disk stays above the floor plus the reserve."""
+    d = os.path.dirname(os.path.abspath(path))
     os.makedirs(d, exist_ok=True)
     free = shutil.disk_usage(d).free
-    if max_bytes is not None and size > max_bytes:
-        raise SystemExit("phantom of %.1f GiB exceeds the phantom cap of %.1f GiB" % (size / 2 ** 30, max_bytes / 2 ** 30))
-    if free - size < min_free_bytes:
-        raise SystemExit("not enough free disk for a %.1f GiB phantom (%.1f GiB free, %.1f GiB must stay free)"
-                         % (size / 2 ** 30, free / 2 ** 30, min_free_bytes / 2 ** 30))
+    keep = keep_free_bytes(cfg)
+    return free - size >= keep, free, keep
+
+
+def write_phantom(src, header, out_path, cfg):
+    """Write one phantom shard. header: opt.gguf.read_header() of the same file (with tensor sizes). Refuses when free
+    disk would drop below the floor plus the reserve; the caller deletes the file right after measuring."""
+    size = header["file_size"]
+    ok, free, keep = fits_disk(out_path, size, cfg)
+    if not ok:
+        raise SystemExit("not enough free disk for a %.1f GiB phantom (%.1f GiB free, %.1f GiB must stay free: "
+                         "disk_floor_gib + phantom_reserve_gib)" % (size / 2 ** 30, free / 2 ** 30, keep / 2 ** 30))
     hb = header_bytes(src, header["data_start"])
     samples = sample_blocks(src, header)
     tiles = {ty: (b * (CHUNK // len(b) + 1))[:CHUNK // len(b) * len(b) or len(b)] for ty, b in samples.items() if b}

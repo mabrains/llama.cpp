@@ -22,12 +22,17 @@ def tiny_gguf(path, arch="testarch", n_vocab=300):
     b = io.BytesIO()
     b.write(b"GGUF")
     b.write(struct.pack("<IQQ", 3, 2, 4))
-    _s(b, "general.architecture"); b.write(struct.pack("<I", 8)); _s(b, arch)
-    _s(b, arch + ".block_count"); b.write(struct.pack("<II", 4, 1))
-    _s(b, "tokenizer.ggml.tokens"); b.write(struct.pack("<IIQ", 9, 8, n_vocab))
+    _s(b, "general.architecture")
+    b.write(struct.pack("<I", 8))
+    _s(b, arch)
+    _s(b, arch + ".block_count")
+    b.write(struct.pack("<II", 4, 1))
+    _s(b, "tokenizer.ggml.tokens")
+    b.write(struct.pack("<IIQ", 9, 8, n_vocab))
     for i in range(n_vocab):
         _s(b, "tok%d" % i)
-    _s(b, arch + ".context_length"); b.write(struct.pack("<II", 4, 4096))
+    _s(b, arch + ".context_length")
+    b.write(struct.pack("<II", 4, 4096))
     for name, dims, off in (("token_embd.weight", [8, 4], 0), ("blk.0.attn_q.weight", [8, 8], 128)):
         _s(b, name)
         b.write(struct.pack("<I", len(dims)))
@@ -110,10 +115,6 @@ class T(unittest.TestCase):
         self.assertFalse(gf)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TMeasure(unittest.TestCase):
     def test_find_variant_and_generated_text(self):
         from opt import modelsflow
@@ -124,6 +125,33 @@ class TMeasure(unittest.TestCase):
         self.assertIsNone(modelsflow._find_variant(mj, "other/Base:Q8_0")[1])
         self.assertEqual(flow._generated({"reasoning": "think ", "content": "answer"}), "think answer")
         self.assertEqual(flow._generated({"content": None}), "")
+
+
+class TRules(unittest.TestCase):
+    def test_min_ctx_one_source(self):
+        from opt import config
+        cfg = config.load()
+        self.assertEqual(config.min_ctx(cfg), config.DEFAULTS["min_ctx"])
+        cfg["requirements"] = {"org/Base": {"min_ctx": 8192}}
+        self.assertEqual(config.min_ctx(cfg, "org/Base"), 8192)
+        self.assertEqual(config.min_ctx(cfg, "other"), config.DEFAULTS["min_ctx"])
+
+    def test_phantom_disk_rule(self):
+        import shutil
+        from opt import phantom
+        with tempfile.TemporaryDirectory() as d:
+            free = shutil.disk_usage(d).free
+            cfg = {"disk_floor_gib": 0, "phantom_reserve_gib": 0}
+            self.assertTrue(phantom.fits_disk(os.path.join(d, "x.gguf"), 1, cfg)[0])
+            self.assertFalse(phantom.fits_disk(os.path.join(d, "x.gguf"), free + 1, cfg)[0])
+            cfg = {"disk_floor_gib": free / 2 ** 30, "phantom_reserve_gib": 1}
+            self.assertFalse(phantom.fits_disk(os.path.join(d, "x.gguf"), 1, cfg)[0])
+
+    def test_reasoning_tasks_load(self):
+        from opt import runtune
+        tasks, path = runtune.load_reasoning_tasks({})
+        self.assertGreaterEqual(len(tasks), 3)
+        self.assertTrue(all(q["messages"] and q["id"] for q in tasks))
 
 
 class TConfigs(unittest.TestCase):
@@ -156,3 +184,105 @@ class TConfigs(unittest.TestCase):
         self.assertIn("n-gpu-layers = all", ini)
         self.assertIn("fit = off", ini)
         self.assertIn("env.GGML_X = 0", ini)
+
+
+class TFollowups(unittest.TestCase):
+    def _rec(self):
+        def pt(ub, kv, tg):
+            return {"ub": ub, "kv": kv, "env": {}, "tg": tg, "pp": 100}
+        return {"stages": {"A": [pt(512, "f16", 30)],
+                           "C": [{"point": pt(128, "q8_0", 24), "verified": {"ctx": 20992}},
+                                 {"point": pt(128, "q4_0", 23), "verified": {"ctx": 39680}},
+                                 {"point": pt(512, "f16", 25), "verified": {"ctx": 4352}}]}}
+
+    def test_point_holding(self):
+        rec = self._rec()
+        p, c = flow.point_holding(rec, 16384)
+        self.assertEqual((p["kv"], c), ("q8_0", 16384))          # the fastest point that holds the context
+        p, c = flow.point_holding(rec, 32768)
+        self.assertEqual((p["kv"], c), ("q4_0", 32768))
+        p, c = flow.point_holding(rec, 65536)
+        self.assertEqual((p["kv"], c), ("q4_0", 39680))          # none holds it: the largest limit, context cut
+        self.assertEqual([flow.point_key(p_) for p_, _ in flow.held_points(rec)], ["ub128_q4_0", "ub128_q8_0", "ub512_f16"])
+
+    def test_best_drafter_uses_its_own_reference(self):
+        D = {"no-draft": {"summary": {"decode_tps": 24.0}, "point": "ub128_q8_0"},
+             "no-draft@ub128_q4_0": {"summary": {"decode_tps": 20.0}, "point": "ub128_q4_0"},
+             "draft-mtp:n2": {"summary": {"decode_tps": 22.0}, "ref": "no-draft@ub128_q4_0", "point": "ub128_q4_0"}}
+        feats = {"drafting": {"drafters": [{"kind": "draft-mtp", "model": "/x/mtp.gguf"}]}}
+        key, extra, pk = flow.best_drafter(D, feats)
+        self.assertEqual((key, pk), ("draft-mtp:n2", "ub128_q4_0"))   # faster than its reference at the same point
+        self.assertIn("-md", extra)
+        D["no-draft@ub128_q4_0"]["summary"]["decode_tps"] = 23.0
+        self.assertEqual(flow.best_drafter(D, feats)[0], None)
+
+    def test_draft_ladder_config(self):
+        self.assertEqual(flow.draft_ladder({"draft_n_max": [2]}, None), [2])
+        self.assertEqual(flow.draft_ladder({"draft_n_max": 3}, None), [1, 2, 3])
+
+    def test_oom_detection(self):
+        self.assertTrue(flow._oom({"failure": "exited rc=1", "log_tail": "cudaMalloc failed: out of memory"}))
+        self.assertFalse(flow._oom({"failure": "exited rc=1", "log_tail": "tensor 'x' not found"}))
+
+    def test_reuse_rule(self):
+        from opt import store
+
+        class S:
+            cfg = {}
+        store.ACTIVE["s"] = S()
+        busy = {"machine": {"state": {"quiet": False, "power_limit_w": 50.0}}, "outcome": {"ok": True}}
+        quiet_now = {"quiet": True, "power_limit_w": 50.0}
+        self.assertFalse(store._reusable(busy, quiet_now))                       # speed under load: measure again
+        self.assertTrue(store._reusable(busy, quiet_now, load_sensitive=False))  # token counts: reuse
+        self.assertFalse(store._reusable(busy, {"quiet": False, "power_limit_w": 80.0}))  # other power limit
+        S.cfg = {"remeasure": True}
+        self.assertFalse(store._reusable(busy, {"quiet": False, "power_limit_w": 50.0}))
+        store.ACTIVE["s"] = None
+
+    def test_speed_history_server_row(self):
+        from opt import speedhist
+
+        def rec(i, n, tps, dn=0, da=0):
+            return {"id": "r%d" % i, "ts": "t", "outcome": {"ok": True}, "settings": {"argv": ["-c", "16384"], "env": {}},
+                    "results": {"predicted_n": n, "predicted_tps": tps, "draft_n": dn, "draft_accepted": da},
+                    "build": {"build_dir": "b", "cmake_options": {"GGML_CUDA": "ON", "FETCHCONTENT_SOURCE_DIR_CCCL": "/x"}},
+                    "model": {"file": "m.gguf"}, "machine": {"state": {"power_limit_w": 50.0}}}
+        row = speedhist.row_for_server([rec(0, 100, 50.0, 60, 30), rec(1, 100, 25.0, 40, 20)], "m", "on", {"key": "draft-mtp:n2"}, "src")[0]
+        self.assertAlmostEqual(row["value"], 33.33, places=2)                  # tokens / decode time, not the mean of rates
+        self.assertIn("acceptance 0.5", row["notes"])
+        self.assertEqual(row["cmake_options"], "GGML_CUDA=ON")                 # source locations do not identify a build
+        self.assertEqual(row["store_ids"], "r0;r1")
+
+
+class TRunEnv(unittest.TestCase):
+    def test_table_disabled_in_measurements(self):
+        from opt import bench
+        self.assertEqual(bench.run_env({})[bench.TABLE_ENV], "0")                       # measurements run what they record
+        self.assertEqual(bench.run_env({bench.TABLE_ENV: "1"})[bench.TABLE_ENV], "1")   # the hook and router tests
+        self.assertEqual(bench.run_env({"GGML_X": "0"})["GGML_X"], "0")
+
+
+class TLoadCheck(unittest.TestCase):
+    def test_cause_and_verdict(self):
+        from opt import loadcheck
+        tail = ("I load_model: loading\nE llama_model_load: error loading model: check_tensor_dims: tensor 'x' not found\n"
+                "E srv  server_run_i: exiting due to model loading error\n")
+        self.assertIn("check_tensor_dims", loadcheck._cause(tail))
+        self.assertIn("out of memory", loadcheck._cause("E a: failed to load\nE cudaMalloc failed: out of memory\n"))
+        ok, err = loadcheck._verdict("target", {"results": [{"content": "391", "predicted_n": 3}]}, {}, "391")
+        self.assertTrue(ok)
+        ok, err = loadcheck._verdict("target", {"results": [{"content": "390", "predicted_n": 3}]}, {}, "391")
+        self.assertFalse(ok)
+        ok, err = loadcheck._verdict("drafter", {"results": [{"content": "x", "predicted_n": 9, "draft_n": 6, "draft_accepted": 0}]}, {})
+        self.assertFalse(ok)
+        ok, err = loadcheck._verdict("drafter", {"results": [{"content": "x", "predicted_n": 9, "draft_n": 6, "draft_accepted": 2}]}, {})
+        self.assertTrue(ok)
+        ok, err = loadcheck._verdict("mmproj", {"failure": "exited rc=1", "log_tail": tail, "results": []}, {})
+        self.assertFalse(ok)
+        self.assertIn("check_tensor_dims", err)
+        self.assertFalse(loadcheck._placement_matters({"failure": "exited rc=1", "log_tail": tail}))
+        self.assertTrue(loadcheck._placement_matters({"failure": "exited rc=1", "log_tail": "cudaMalloc failed: out of memory"}))
+
+
+if __name__ == "__main__":
+    unittest.main()

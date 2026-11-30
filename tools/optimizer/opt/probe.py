@@ -19,8 +19,10 @@ from .gguf import GGML_TYPES
 def bench_default(bin_dir, flag):
     rc, out, err = run([os.path.join(bin_dir, "llama-bench"), "--help"], timeout=60)
     txt = (out or "") + (err or "")
-    m = re.search(r"%s[^\n]*\(default:\s*([^)]+)\)" % re.escape(flag), txt)
-    return m.group(1).strip() if m else None
+    # the flag as an option token at the start of its help line ("  -p, --n-prompt <n>  (default: 512)"), not as a
+    # substring of another option ("--prio", "--fit-target")
+    m = re.search(r"(?m)^\s*(?:-[\w-]+,\s*)*%s[,\s][^\n]*\(default:\s*([^)]*)\)" % re.escape(flag), txt)
+    return (m.group(1).strip() or None) if m else None
 
 
 def kv_bits(t):

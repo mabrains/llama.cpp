@@ -15,6 +15,8 @@ DEFAULTS = {
     "priority": "quality",        # quality | speed | context: ranking of variants and configurations
     "requirements": {},           # {model: {"vision": "on|off|both", "drafting": ..., "min_ctx": N, "yarn": ...}}
     "caps": {"vram_mib": None, "ram_gib": None},
+    "ram_leave_gib": None,        # RAM to leave for other apps (GiB); asked in interactive mode, required in batch mode.
+                                  # The free RAM it is subtracted from is read only on a quiet machine (opt.rambudget)
     "hf_token_file": None,
     "allow_download": False,      # downloads happen only with this set (batch) or an explicit yes (interactive)
 
@@ -41,20 +43,31 @@ DEFAULTS = {
     "bench_prompt": 512,          # llama-bench -p for comparisons
     "bench_gen": 128,             # llama-bench -n
     "bench_reps": 3,
+    # speed history: one fixed protocol for every build (llama-bench -p/-n/-d/-r), plus llama-server decode with
+    # drafting off and on; changing it breaks comparability with earlier rows
+    "speed_protocol": {"prompt": [512, 2048], "gen": 128, "depths": [0, 8192], "reps": 3},
+    "speed_history_csv": None,    # where speed-history appends (outside the source tree; machine-specific)
+    "measurements_store": None,   # JSON Lines file of every real measurement (outside the source tree; machine-specific);
+                                  # None = measurements are not stored and cannot be reused
+    "remeasure": False,           # True = never reuse a stored measurement
+    "fetchcontent_dir": None,     # FetchContent sources kept outside build folders (CCCL), so fresh builds do not refetch
     "builtin_op_tests": "gate",   # gate = upstream's op tests only for adopted variants and the union build; all; off
     "noise_sigma": 2.0,           # an effect counts when it exceeds this many combined relative standard errors
     "objective_weights": {"tg": 1.0, "pp": 1.0},
     "model_weights": {},
-    "phantom_cap_gib": 15,
     "phantom_bases": None,        # limit phantom measurement to these base repos (None = every analysed base)
-    "phantom_min_free_gib": 10,
+    "disk_floor_gib": 10,         # free disk that must always remain on the work-dir filesystem (shared disks)
+    "phantom_reserve_gib": 5,     # extra free disk kept while a phantom exists; a phantom may be as large as the model
+                                  # file if free disk stays above disk_floor_gib + phantom_reserve_gib (user, 2026-11-30)
     "keep_phantoms": False,
     "oom_retries": 4,             # measure-variants: retries with one GPU layer fewer after an out-of-memory       # keep phantom files after measuring (they cost their full size on disk)
     "phantom_validate_warmup": True,  # one unrecorded run before the real/phantom comparison
     "vram_margin_frac": 0.02,     # VRAM kept free on top of a plan, as a fraction of the measured free VRAM
+    "slope_ctx_points": [4096, 32768],  # the two contexts of the dry runs that give KV bytes per token (linear fit)
     "ub_lowest": 64,              # smallest ubatch tried: the ladder halves llama-bench's default down to this
-    "min_ctx": 4096,              # smallest VRAM-only context for the VRAM tier and the ranking floor
-                                  # (requirements.<base>.min_ctx overrides it per base)
+    "min_ctx": 16384,             # the planner's context floor (user decision 2026-11-30): a variant is in the VRAM tier
+                                  # only when it holds this many tokens VRAM-only; it is also the ranking floor and the
+                                  # floor for run configurations; requirements.<base or model>.min_ctx overrides it
     "measure_variants": [],       # variants measured on phantoms by measure-variants: "<base or repo>:<quant>"
     "measure_ctx": "auto",        # context for the spill placement of measure-variants (auto = min_ctx)
 
@@ -63,7 +76,17 @@ DEFAULTS = {
     "merge_ctx_frac": 0.10,
     "verify_budget_s": 300,       # longest context fill per verification run; beyond it the limit is computed and labelled
     "prompt_set": None,           # path to a prompt-set JSON (default: tools/optimizer/prompts/prompts.json)
-    "draft_n_max": "auto",
+    "draft_n_max": "auto",        # n-max values per drafter: auto = 1 .. the build's default + 2; an int N = 1 .. N; or a list
+    "draft_fit_points": 2,        # a drafter that runs out of VRAM at the server point is retried at this many points with
+                                  # more room at the same context (stage C), each against its own no-draft run
+    "load_check_prompts": None,   # path to the load-check prompts (default: tools/optimizer/prompts/load_check.json)
+    "check_bin_dir": None,        # check-load: the build's bin directory (default: the union build); also --bin-dir
+    "reasoning_tasks": None,      # path to the reasoning-task set for stage K (default: tools/optimizer/prompts/reasoning_tasks.json)
+    "thinking_probe_max_tokens": 8192,  # longest generation per reasoning task in stage K (first pass)
+    "thinking_probe_doublings": 1,      # tasks that hit the cap run again with the cap doubled, this many times; a trace
+                                        # still at the cap is labelled a lower bound
+    "probe_seed": 1,              # request seed for every probe (reproducible runs)
+    "probe_timeout_s": 3600,      # longest wait for one reasoning-task request in stage K
     "reasoning_change_frac": 0.1, # a reasoning control counts as honoured when the trace length changes by more than this        # auto = 1 .. build default + 2
     "server_port": 18089,
     "preset_separator": "@",      # <model><sep><outcome>; not ':' because the router reads ':<tag>' as a quant tag
@@ -84,6 +107,16 @@ def load(path=None, overrides=None):
         if v is not None:
             cfg[k] = v
     return cfg
+
+
+def min_ctx(cfg, key=None):
+    """The context floor for a base repo or a tuned model name: its requirement, else the config's min_ctx (the one
+    source of the default)."""
+    req = ((cfg.get("requirements") or {}).get(key) or {}) if key else {}
+    v = req.get("min_ctx") or cfg.get("min_ctx")
+    if not v:
+        raise SystemExit("config min_ctx is not set")
+    return int(v)
 
 
 def build_jobs(cfg):

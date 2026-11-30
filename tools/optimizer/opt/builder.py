@@ -5,7 +5,6 @@ the build time and the binary sizes are logged into <work>/builds/<variant-id>.j
 through FETCHCONTENT_SOURCE_DIR_CCCL so no variant downloads it again.
 """
 import glob
-import json
 import os
 import shutil
 import subprocess
@@ -16,9 +15,11 @@ from .common import TREE_DIR, log, now_iso, read_json, write_json
 DEFAULT_TARGETS = ["llama-bench", "test-backend-ops", "llama-server", "llama-fit-params", "test-export-graph-ops", "llama-tokenize"]
 
 
-def find_cccl_src(tree=TREE_DIR):
-    """An already fetched CCCL source tree inside any build dir of this tree (FetchContent's _deps/cccl-src)."""
-    for d in sorted(glob.glob(os.path.join(tree, "build*", "_deps", "cccl-src"))) + \
+def find_cccl_src(tree=TREE_DIR, fetchcontent_dir=None):
+    """An already fetched CCCL source tree: the FetchContent cache outside the build folders (config fetchcontent_dir),
+    else inside any build dir of this tree (FetchContent's _deps/cccl-src)."""
+    cands = [os.path.join(fetchcontent_dir, "cccl-src")] if fetchcontent_dir else []
+    for d in cands + sorted(glob.glob(os.path.join(tree, "build*", "_deps", "cccl-src"))) + \
             sorted(glob.glob(os.path.join(tree, "build-tune", "*", "_deps", "cccl-src"))):
         if os.path.exists(os.path.join(d, "lib", "cmake", "cccl", "cccl-config.cmake")):
             return d
@@ -55,7 +56,7 @@ def configure_cmd(build_dir, flags, tree=TREE_DIR, generator="Ninja"):
     return cmd
 
 
-def build_variant(work, vid, flags, targets=None, jobs=10, tree=TREE_DIR, cap_bytes=15 * 2 ** 30, env=None):
+def build_variant(work, vid, flags, targets=None, jobs=10, tree=TREE_DIR, cap_bytes=15 * 2 ** 30, env=None, fetchcontent_dir=None):
     """Configure + build one variant. Returns the build record (also written to <work>/builds/<vid>.json)."""
     targets = targets or DEFAULT_TARGETS
     bdir = os.path.join(tune_root(tree), vid)
@@ -67,7 +68,7 @@ def build_variant(work, vid, flags, targets=None, jobs=10, tree=TREE_DIR, cap_by
     flags.setdefault("CMAKE_BUILD_TYPE", "Release")
     flags.setdefault("GGML_CCACHE", False)
     if flags.get("GGML_CUDA_CCCL_VERSION") and "FETCHCONTENT_SOURCE_DIR_CCCL" not in flags:
-        src = find_cccl_src(tree)
+        src = find_cccl_src(tree, fetchcontent_dir)
         if src:
             flags["FETCHCONTENT_SOURCE_DIR_CCCL"] = src
     env2 = dict(os.environ)

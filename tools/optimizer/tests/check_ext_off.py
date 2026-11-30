@@ -25,8 +25,8 @@ def preprocess(cxx, path, includes):
     p = subprocess.run([cxx, "-std=c++17", "-E", "-P", "-DNDEBUG"] + includes + [path], capture_output=True, text=True)
     if p.returncode != 0:
         raise SystemExit("preprocessing failed for %s:\n%s" % (path, p.stderr[-2000:]))
-    out = [l for l in p.stdout.splitlines() if l.strip()]
-    return [re.sub(r'"[^"]*", \d+', '"F", L', l) for l in out]
+    out = [ln for ln in p.stdout.splitlines() if ln.strip()]
+    return [re.sub(r'"[^"]*", \d+', '"F", L', ln) for ln in out]
 
 
 def main():
@@ -38,7 +38,7 @@ def main():
     a = ap.parse_args()
     os.makedirs(a.scratch, exist_ok=True)
     files = sh(["git", "grep", "-l", "LLAMA_EXT_MODEL_TUNE", "--", "*.cpp", "*.h"]).stdout.split()
-    files += [l[3:] for l in sh(["git", "status", "--porcelain", "--untracked-files=all"]).stdout.splitlines() if l.startswith("?? ") and l.endswith((".cpp", ".h"))]
+    files += [ln[3:] for ln in sh(["git", "status", "--porcelain", "--untracked-files=all"]).stdout.splitlines() if ln.startswith("?? ") and ln.endswith((".cpp", ".h"))]
     bd = os.path.join(TREE, a.build_dir)
     inc = []
     for d in ("common", "include", "ggml/include", "vendor", "src", "tools/server", "tools/mtmd"):
@@ -54,7 +54,7 @@ def main():
         incs = inc + ["-I" + os.path.join(TREE, os.path.dirname(f))]
         mod = preprocess(a.cxx, mod_path, incs)
         if base.returncode != 0:
-            ok = not mod or all(not l.strip() for l in mod)
+            ok = not mod or all(not ln.strip() for ln in mod)
             print("%-40s new file: %s with the switch OFF" % (f, "compiles to nothing" if ok else "NOT EMPTY"))
             bad += not ok
             continue

@@ -12,6 +12,7 @@ import json
 import os
 import struct
 
+
 def _load_types():
     """ggml type id -> (name, elements per block, bytes per block), read at run time from the tree's gguf-py
     (gguf-py/gguf/constants.py: GGMLQuantizationType and GGML_QUANT_SIZES), so new types are picked up without

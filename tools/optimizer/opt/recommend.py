@@ -3,8 +3,8 @@ and rejected alternatives. Every number comes from the models step (llama.cpp dr
 the build tuning; each field says whether it is measured, estimated or inferred."""
 import os
 
-from . import buildopts, capabilities, probe
-from .common import GIB, TREE_DIR, log, now_iso, read_json, write_json
+from . import buildopts, capabilities, config, probe
+from .common import GIB, TREE_DIR, now_iso, read_json, write_json
 from .modelsflow import rank_variants
 
 
@@ -73,10 +73,9 @@ def run(s, priorities=None):
     priorities = priorities or s.cfg.get("priorities") or [s.cfg.get("priority") or "quality"]
     out = {"at": now_iso(), "bases": {}}
     for base, rec in (mj.get("bases") or {}).items():
-        req = (s.cfg.get("requirements") or {}).get(base, {})
         per = {}
         for pr in priorities:
-            ranked, rejected = rank_variants(rec, pr, req.get("min_ctx") or s.cfg.get("min_ctx") or 4096)
+            ranked, rejected = rank_variants(rec, pr, config.min_ctx(s.cfg, base))
             if not ranked:
                 if not rec.get("variants"):
                     per[pr] = {"error": "no GGUF variant in the chosen sources (%s)" % ", ".join(rec.get("sources") or [])}

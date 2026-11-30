@@ -105,7 +105,6 @@ def probe_device(lib, dev, mib, reps):
     nbytes = mib << 20
     host = mmap.mmap(-1, nbytes)  # page-aligned anonymous memory, as a mmap'd GGUF would be
     host.write(bytes(range(256)) * (nbytes // 256))
-    hp = ctypes.c_void_p.from_buffer(host) if False else None
     addr = ctypes.addressof(ctypes.c_char.from_buffer(host))
     buf = lib.clCreateBuffer(ctx, ctypes.c_uint64(CL_MEM_READ_ONLY | CL_MEM_USE_HOST_PTR), ctypes.c_size_t(nbytes), ctypes.c_void_p(addr), ctypes.byref(err))
     rec["use_host_ptr_create"] = {"ok": err.value == 0, "rc": err.value}

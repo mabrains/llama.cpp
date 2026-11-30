@@ -48,6 +48,11 @@ def detect_drafting(ctx):
     if nextn and "draft-mtp" in spec:
         opts.append({"kind": "draft-mtp", "evidence": "%d nextn (MTP) layer(s) in the model file" % nextn})
     for d in ctx.get("drafters", []):
+        if d.get("mtp_sidecar"):
+            if "draft-mtp" in spec:
+                opts.append({"kind": "draft-mtp", "model": d["path"],
+                             "evidence": "MTP-only sidecar %s (%d NextN layer(s), arch %s)" % (d.get("name"), d.get("nextn_layers") or 0, d.get("arch"))})
+            continue
         st = "draft-" + (d.get("arch") or "")
         if st in spec:
             opts.append({"kind": st, "model": d["path"], "evidence": "drafter file %s (arch %s)" % (d.get("name"), d.get("arch"))})

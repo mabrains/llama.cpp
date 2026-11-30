@@ -179,30 +179,36 @@ def assess(s, th=None, own_pids=()):
 
 
 THRESHOLDS = {}       # overrides from the config key "quiet" (set by the CLI)
+LAST_TAG = [None]     # the load tag of the latest quiet check (stored with the measurement that follows it)
 
 
 def load_tag(s, ignored):
     """The compact tag stored next to every measured number."""
     cpu_quiet, gpu_free, reasons = assess(s, THRESHOLDS)
-    return {"at": s["at"], "loadavg_1m": (s.get("loadavg") or [None])[0], "cpus": s.get("cpus"),
-            "top_cpu": [{"comm": g["comm"], "processes": g["processes"], "cpu_pct": g["cpu_pct"]} for g in (s.get("top_cpu") or [])[:3]],
-            "gpu_util_pct": [g["util_pct"] for g in s.get("gpus") or []],
-            "gpu_mem_used_mib": [g["mem_used_mib"] for g in s.get("gpus") or []],
-            "quiet": cpu_quiet and gpu_free, "cpu_quiet": cpu_quiet, "reasons": reasons,
-            "run_under_load": (not cpu_quiet) and bool(ignored)}
+    LAST_TAG[0] = {"at": s["at"], "loadavg_1m": (s.get("loadavg") or [None])[0], "cpus": s.get("cpus"),
+                   "top_cpu": [{"comm": g["comm"], "processes": g["processes"], "cpu_pct": g["cpu_pct"]} for g in (s.get("top_cpu") or [])[:3]],
+                   "gpu_util_pct": [g["util_pct"] for g in s.get("gpus") or []],
+                   "gpu_mem_used_mib": [g["mem_used_mib"] for g in s.get("gpus") or []],
+                   "quiet": cpu_quiet and gpu_free, "cpu_quiet": cpu_quiet, "reasons": reasons,
+                   "run_under_load": (not cpu_quiet) and bool(ignored)}
+    return LAST_TAG[0]
 
 
-def wait_quiet(ui, ignore_load=False, max_wait_s=1800, interval_s=20, need=3, gpu_only=False):
+def wait_quiet(ui, ignore_load=False, max_wait_s=1800, interval_s=20, need=3, gpu_only=False, allow_override=True, th_override=None):
     """Block until the machine is quiet (3 checks in a row) or the limit is hit.
     Interactive: warn and ask whether to wait, run anyway or abort. Batch: wait up to max_wait_s; then run only with
     --ignore-load (results are tagged as run under load). The GPU must always be free; that is never waived.
+    allow_override=False: the caller needs a quiet reading (no "run anyway", --ignore-load does not apply).
     Returns the load tag of the last snapshot."""
     deadline = time.time() + max_wait_s
     ok = 0
     asked = False
+    th = dict(THRESHOLDS, **(th_override or {}))
+    if not allow_override:
+        ignore_load = False
     while True:
         s = snapshot()
-        cpu_quiet, gpu_free, reasons = assess(s, THRESHOLDS)
+        cpu_quiet, gpu_free, reasons = assess(s, th)
         if not gpu_free:
             ok = 0
             if time.time() > deadline:
@@ -223,12 +229,16 @@ def wait_quiet(ui, ignore_load=False, max_wait_s=1800, interval_s=20, need=3, gp
         if ui.interactive and not asked:
             asked = True
             print("The machine is not quiet: " + "; ".join(reasons))
-            a = ui.ask("wait for it, run anyway (results tagged as under load), or abort?", "wait", ["wait", "run", "abort"])
+            if not allow_override:
+                a = ui.ask("this reading needs a quiet machine: wait for it, or abort?", "wait", ["wait", "abort"])
+            else:
+                a = ui.ask("wait for it, run anyway (results tagged as under load), or abort?", "wait", ["wait", "run", "abort"])
             if a == "run":
                 return load_tag(s, True)
             if a == "abort":
                 raise SystemExit("aborted: machine not quiet")
         if time.time() > deadline:
-            raise SystemExit("machine not quiet after %d s (%s); rerun later or pass --ignore-load" % (max_wait_s, "; ".join(reasons)))
+            raise SystemExit("machine not quiet after %d s (%s); rerun later%s" % (max_wait_s, "; ".join(reasons),
+                             " or pass --ignore-load" if allow_override else " (this reading cannot be taken under load)"))
         log("waiting for a quiet machine: " + "; ".join(reasons))
         time.sleep(interval_s)

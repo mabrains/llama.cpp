@@ -12,13 +12,17 @@
   7. the table, the user's picks, the targets for tuning, and per base the joint recommendation (variant + build +
      presets), ranked by the user's priority (quality proxy / speed / context).
 """
-import json
 import os
-import re
 
-from . import capabilities, estimate, features, gguf, memory, modelinfo, models, phantom, probe, quiet
+from . import capabilities, config, estimate, gguf, memory, modelinfo, models, phantom, probe, quiet
 from .common import GIB, MIB, TREE_DIR, log, now_iso, read_json, write_json
 from .hf import HF, HFError, RemoteSource
+
+
+def _ram(s):
+    """A fresh RAM budget for this planning step (free RAM read on a quiet machine, minus the user's leave)."""
+    from . import rambudget
+    return rambudget.measure(s)
 
 
 def _hf(s):
@@ -92,7 +96,6 @@ def calibrations(s):
         if not a or not bw:
             continue
         best = max(a, key=lambda p: p["tg"])
-        proj = best.get("projected_mib")
         mpath = _model_file(s, rec)
         h = gguf.read_local(mpath) if mpath else None
         if not h:
@@ -134,7 +137,7 @@ def analyse(s, entries=None):
         more = ui.ask("Add entries (comma-separated), a file path with one per line, or enter to continue", "")
         if more:
             if os.path.exists(more):
-                entries += [l.strip() for l in open(more) if l.strip()]
+                entries += [ln.strip() for ln in open(more) if ln.strip()]
             else:
                 entries += [x.strip() for x in more.split(",") if x.strip()]
     parsed = [models.parse_entry(e) for e in entries]
@@ -159,12 +162,13 @@ def analyse(s, entries=None):
         elif any(t in bname for t in terms):
             not_selected.append(b)
     if not_selected:
-        ui.say("Not selected (the name only contains a search term): " + ", ".join(sorted(not_selected)[:12]) +
-               (" ..." if len(not_selected) > 12 else ""))
+        ui.say("Not selected (the name only contains a search term): " + ", ".join(sorted(not_selected)[:12])
+               + (" ..." if len(not_selected) > 12 else ""))
     bases = keep
     caps = capabilities.server_caps(_bin(s))
     prof = s.profile()
-    mach = estimate.machine(prof or {}, s.state.get("caps"), s.cfg.get("vram_margin_frac"))
+    mach = estimate.machine(prof or {}, s.state.get("caps"), s.cfg.get("vram_margin_frac"),
+                            None if s.cfg.get("defer_fit") else _ram(s))
     cal = calibrations(s)
     result = {"at": now_iso(), "entries": entries, "bases": {}, "hf_stats": None, "not_selected": sorted(not_selected)}
     locals_ = an.local_models(s.cfg.get("local_model_dirs") or [])
@@ -227,7 +231,7 @@ def analyse(s, entries=None):
                 row["license"] = (vinfo.get("cardData") or {}).get("license")
                 row["fit"] = fit_row(s, an, repo, rev, g, h, f, mach, cal, dry_run=not s.cfg.get("defer_fit"))
                 row["specs"] = an.specs_from_facts(f, h["kv"])
-                lm = [l for l in locals_ if l.get("sha256") in (row.get("sha256") or [])]
+                lm = [lo for lo in locals_ if lo.get("sha256") in (row.get("sha256") or [])]
                 row["local"] = lm[0]["path"] if lm else None
                 variants.append(row)
                 if len(variants) >= (s.cfg.get("max_variants_per_base") or 40):
@@ -245,10 +249,10 @@ def analyse(s, entries=None):
     # local files not matched to any analysed variant
     matched = {v.get("local") for rec in result["bases"].values() for v in rec.get("variants", [])}
     result["local_models"] = []
-    for l in locals_:
-        m = an.match_local(l) if l.get("hf_hint") else None
-        row = {k: l[k] for k in ("path", "sha256", "bytes", "arch", "kind", "hf_hint") if k in l}
-        row.update(hf_match=m, in_tables=l["path"] in matched)
+    for lo in locals_:
+        m = an.match_local(lo) if lo.get("hf_hint") else None
+        row = {k: lo[k] for k in ("path", "sha256", "bytes", "arch", "kind", "hf_hint") if k in lo}
+        row.update(hf_match=m, in_tables=lo["path"] in matched)
         result["local_models"].append(row)
     result["hf_stats"] = dict(hf.stats)
     result["calibrations"] = cal
@@ -287,16 +291,16 @@ def fit_row(s, an, repo, rev, g, h, f, mach, cal, dry_run=True):
     from .runtune import ub_ladder
     ubs = ub_ladder(bin_dir, s.cfg.get("ub_lowest") or 64)
     for kv in ("f16", "q8_0", "q4_0"):
-        sl = memory.context_slope(bin_dir, sp, ["-ngl", "999", "-fa", "on", "-ctk", kv, "-ctv", kv], 4096, 32768)
+        sl = memory.context_slope(bin_dir, sp, ["-ngl", "999", "-fa", "on", "-ctk", kv, "-ctv", kv], *s.cfg["slope_ctx_points"])
         if not sl:
             rows[kv] = None
             continue
-        room = budget - sl["model_mib"] - sl["compute_mib"] - (sl["context_mib_at_a"] - sl["mib_per_token"] * 4096)
+        room = budget - sl["model_mib"] - sl["compute_mib"] - (sl["context_mib_at_a"] - sl["mib_per_token"] * sl["ctx_a"])
         # the compute buffer shrinks with the ubatch: the same dry run per ubatch of the ladder (prefill gets slower)
         compute_by_ub = {ub_default: sl["compute_mib"]}
         for ub in ubs:
             if ub not in compute_by_ub:
-                pj = memory.project(bin_dir, sp, ["-ngl", "999", "-fa", "on", "-ctk", kv, "-ctv", kv, "-c", 32768, "-ub", ub, "-b", max(ub, 2048)])
+                pj = memory.project(bin_dir, sp, ["-ngl", "999", "-fa", "on", "-ctk", kv, "-ctv", kv, "-c", s.cfg["slope_ctx_points"][-1], "-ub", ub, "-b", max(ub, 2048)])
                 d = memory.gpu_device(pj)
                 if d:
                     compute_by_ub[ub] = pj["devices"][d]["compute_mib"]
@@ -343,7 +347,7 @@ def fit_row(s, an, repo, rev, g, h, f, mach, cal, dry_run=True):
                     r["computed_ub"] = r.get("ub")
                     r["vram_only_ctx"] = r["verified_ctx"]
                     r["ub"] = r.get("verified_ub", r.get("ub"))
-    min_ctx = ((s.cfg.get("requirements") or {}).get((s.state.get("_base_of") or {}).get(repo), {}) or {}).get("min_ctx") or s.cfg.get("min_ctx") or 4096
+    min_ctx = config.min_ctx(s.cfg, (s.state.get("_base_of") or {}).get(repo))
     fits_vram = any(r and r["vram_only_ctx"] >= min_ctx for r in rows.values())
     tier = "vram" if fits_vram else "vram+ram"
     ram_budget = mach.get("ram_budget_bytes") or 0
@@ -454,24 +458,28 @@ def _unaccounted(s, f):
 
 
 # ------------------------------------------------------------------------------------------------ recommendation
-def rank_variants(rec, priority, min_ctx=4096):
+def rank_variants(rec, priority, min_ctx):
     rows = [v for v in rec.get("variants", []) if "error" not in v and v.get("fit") and v.get("supported")]
+
     def ctx_of(v):
         return max([(r or {}).get("vram_only_ctx", 0) for r in ((v["fit"].get("ctx_by_kv") or {}).values())] or [0])
+
     def tier_rank(v):
         t = v["fit"].get("tier") or ""
         return 0 if t == "vram" else (1 if t.startswith("vram+ram") else 2)
+
     def q(v):
         return (v.get("quality_proxy") or {}).get("bpw_matmul") or 0
+
     def spd(v):
         return ((v["fit"].get("speed") or {}).get("decode_tps_short")) or 0
     ok = [v for v in rows if ctx_of(v) >= min_ctx or tier_rank(v) > 0]
     if priority == "speed":
-        key = lambda v: (tier_rank(v), -spd(v), -q(v))
+        def key(v): return (tier_rank(v), -spd(v), -q(v))
     elif priority == "context":
-        key = lambda v: (tier_rank(v), -ctx_of(v), -q(v))
+        def key(v): return (tier_rank(v), -ctx_of(v), -q(v))
     else:
-        key = lambda v: (tier_rank(v), -q(v), -spd(v))
+        def key(v): return (tier_rank(v), -q(v), -spd(v))
     ranked = sorted(ok, key=key)
     return ranked, [v for v in rows if v not in ok]
 
@@ -480,7 +488,7 @@ def refit(s):
     """Second pass: the dry-run projections for variants analysed with defer_fit (needs the GPU, run it alone)."""
     mj = read_json(s.state.get("models", ""))
     prof = s.profile()
-    mach = estimate.machine(prof or {}, s.state.get("caps"), s.cfg.get("vram_margin_frac"))
+    mach = estimate.machine(prof or {}, s.state.get("caps"), s.cfg.get("vram_margin_frac"), _ram(s))
     cal = calibrations(s)
     hf = _hf(s)
     an = models.Analyzer(hf, s.work, TREE_DIR, s.ui)
@@ -500,15 +508,16 @@ def refit(s):
     return mj
 
 
-def make_phantoms(s, phantom_dir, priorities=None, max_total_gib=None):
-    """Phantom files for the recommended (not downloaded) variant of each base, per priority, so the build and run
-    tuning can measure them without the weights. Disk: each phantom costs its file size; the cap is a config key."""
+def make_phantoms(s, phantom_dir, priorities=None, write=True):
+    """Phantom targets for the recommended (not downloaded) variant of each base, per priority, so the build and run
+    tuning can measure them without the weights. Disk: each phantom costs its file size and is written only while free
+    disk stays above disk_floor_gib + phantom_reserve_gib; measuring steps rewrite missing phantoms (ensure_phantoms)
+    and delete them right after measuring (drop_phantoms)."""
     rec = read_json(s.state.get("recommendation", "")) or {}
     mj = read_json(s.state.get("models", "")) or {}
     hf = _hf(s)
     an = models.Analyzer(hf, s.work, TREE_DIR, s.ui)
-    cap = (max_total_gib or s.cfg.get("phantom_cap_gib") or 15) * GIB
-    used, out = 0, []
+    out = []
     only = s.cfg.get("phantom_bases")          # optional: limit phantoms to these bases
     for base, r in (rec.get("bases") or {}).items():
         if only and base not in only:
@@ -525,9 +534,6 @@ def make_phantoms(s, phantom_dir, priorities=None, max_total_gib=None):
             if len(v["files"]) != 1:
                 log("phantom of a split GGUF not supported yet: %s %s" % key)
                 continue
-            if used + v["bytes"] > cap:
-                log("phantom cap reached; skipping %s %s" % key)
-                continue
             size = None
             for vv in (mj.get("bases", {}).get(base, {}).get("variants") or []):
                 if vv.get("repo") == v["repo"] and vv.get("quant") == v["quant"]:
@@ -535,15 +541,42 @@ def make_phantoms(s, phantom_dir, priorities=None, max_total_gib=None):
             h = an.remote_header(v["repo"], v["revision"], [(v["files"][0], size, None)])
             src = RemoteSource(hf, v["repo"], v["files"][0], v["revision"], h["file_size"])
             path = os.path.join(phantom_dir, "%s__%s.phantom.gguf" % (v["repo"].replace("/", "__"), v["quant"]))
-            if not os.path.exists(path):
-                phantom.write_phantom(src, h, path, max_bytes=cap, min_free_bytes=(s.cfg.get("phantom_min_free_gib") or 10) * GIB)
-            used += v["bytes"]
+            if write and not os.path.exists(path):
+                phantom.write_phantom(src, h, path, s.cfg)
             name = "%s-%s" % (base.split("/")[-1].lower(), v["quant"].lower())
             out.append({"name": name, "path": path, "kind": "phantom", "repo": v["repo"], "revision": v["revision"],
-                        "quant": v["quant"], "base": base, "priority": pr})
+                        "quant": v["quant"], "base": base, "priority": pr, "file": v["files"][0], "bytes": v["bytes"]})
     s.state["phantom_targets"] = out
     s.save()
     return out
+
+
+def ensure_phantoms(s, only_paths=None):
+    """Rewrite missing phantom files of the session's phantom targets (they are deleted after each measuring step)."""
+    targets = [t for t in s.state.get("phantom_targets", []) if not only_paths or os.path.realpath(t["path"]) in only_paths]
+    missing = [t for t in targets if not os.path.exists(t["path"])]
+    if not missing:
+        return []
+    hf = _hf(s)
+    an = models.Analyzer(hf, s.work, TREE_DIR, s.ui)
+    for t in missing:
+        if not t.get("file"):
+            raise SystemExit("phantom target %s has no source file recorded; run the phantoms step again" % t["name"])
+        h = an.remote_header(t["repo"], t["revision"], [(t["file"], t.get("bytes"), None)])
+        src = RemoteSource(hf, t["repo"], t["file"], t["revision"], h["file_size"])
+        phantom.write_phantom(src, h, t["path"], s.cfg)
+        log("phantom rewritten for measuring: %s" % t["path"])
+    return missing
+
+
+def drop_phantoms(s):
+    """Delete the phantom files right after measuring (unless keep_phantoms)."""
+    if s.cfg.get("keep_phantoms"):
+        return
+    for t in s.state.get("phantom_targets", []):
+        if os.path.exists(t["path"]):
+            os.remove(t["path"])
+            log("phantom deleted after measuring: %s" % t["path"])
 
 
 # ------------------------------------------------------------------------------------------------ variant measurement
@@ -569,13 +602,12 @@ def measure_variants(s, picks=None):
         log("measure-variants: nothing to measure (config measure_variants or --variants)")
         return []
     prof = s.profile() or {}
-    mach = estimate.machine(prof, s.state.get("caps"), s.cfg.get("vram_margin_frac"))
+    mach = estimate.machine(prof, s.state.get("caps"), s.cfg.get("vram_margin_frac"), _ram(s))
     bw, ram_bw = (mach.get("vram_read_gbps") or 0) * 1e9, (mach.get("ram_read_gbps_all") or 0) * 1e9
     bin_dir = _bin(s)
     hf = _hf(s)
     an = models.Analyzer(hf, s.work, TREE_DIR, s.ui)
     th, th_why = probe.threads_rule(prof)
-    cap = (s.cfg.get("phantom_cap_gib") or 15) * GIB
     out_path = os.path.join(s.work, "variant_measure.json")
     res = read_json(out_path) or {"runs": []}
     wd = os.path.join(s.work, "phantom")
@@ -589,17 +621,23 @@ def measure_variants(s, picks=None):
         if v.get("local"):
             log("measure-variants: %s is downloaded; tune it with tune-run instead" % pick)
             continue
-        if len(v["files"]) != 1 or v["bytes"] > cap:
-            log("measure-variants: %s skipped (%s)" % (pick, "split GGUF" if len(v["files"]) != 1 else "above phantom_cap_gib"))
+        ph = os.path.join(wd, "%s__%s.phantom.gguf" % (v["repo"].replace("/", "__"), v["quant"]))
+        ok_disk, free_b, keep_b = phantom.fits_disk(ph, v["bytes"], s.cfg)
+        if len(v["files"]) != 1 or not ok_disk:
+            log("measure-variants: %s skipped (%s)" % (pick, "split GGUF" if len(v["files"]) != 1 else
+                "%.1f GiB phantom would leave %.1f GiB free, below disk_floor_gib + phantom_reserve_gib = %.1f GiB" % (
+                    v["bytes"] / GIB, (free_b - v["bytes"]) / GIB, keep_b / GIB)))
             continue
         fit = v.get("fit") or {}
         h = an.remote_header(v["repo"], v["revision"], [(v["files"][0], v["bytes"], None)])
         f = modelinfo.facts_from_header(h)
         src = RemoteSource(hf, v["repo"], v["files"][0], v["revision"], h["file_size"])
-        ph = os.path.join(wd, "%s__%s.phantom.gguf" % (v["repo"].replace("/", "__"), v["quant"]))
-        phantom.write_phantom(src, h, ph, max_bytes=cap, min_free_bytes=(s.cfg.get("phantom_min_free_gib") or 10) * GIB)
+        phantom.write_phantom(src, h, ph, s.cfg)
+        from . import store
+        store.register_phantom(ph, {"sha256": (v.get("sha256") or [None])[0], "repo": v["repo"], "revision": v["revision"],
+                                    "quant": v["quant"], "arch": v.get("arch"), "phantom_of": v["files"][0]})
         name = "%s-%s" % (base.split("/")[-1].lower(), v["quant"].lower())
-        min_ctx = ((s.cfg.get("requirements") or {}).get(base, {}) or {}).get("min_ctx") or s.cfg.get("min_ctx") or 4096
+        min_ctx = config.min_ctx(s.cfg, base)
         ctx = min_ctx if s.cfg.get("measure_ctx") in (None, "auto") else int(s.cfg["measure_ctx"])
         rows = [(kv, r) for kv, r in (fit.get("ctx_by_kv") or {}).items() if r and r.get("vram_only_ctx", 0) >= min_ctx]
         try:
@@ -647,7 +685,8 @@ def measure_variants(s, picks=None):
                      "key": estimate.calib_key(f), "placement_kind": kind, "placement": place, "ctx": ctx if kind == "spill" else None,
                      "threads": th, "threads_rule": th_why, "at": now_iso(), "gpu_weights_mib": round(wg / MIB), "cpu_weights_mib": round(wc / MIB),
                      "tg": x["tg"], "tg_sd": x["tg_sd"], "pp": x["pp"], "pp_sd": x["pp_sd"], "vram_peak_mib": x["vram_peak_mib"],
-                     "failure": x["failure"], "gpu_power": x.get("gpu_power"), "log": os.path.join(wd, "measure_%s_%s.log" % (name, kind))}
+                     "failure": x["failure"], "gpu_power": x.get("gpu_power"), "log": os.path.join(wd, "measure_%s_%s.log" % (name, kind)),
+                     "store_ids": x.get("store_ids")}
             if x["tg"] and bw and kind == "vram" and wg:
                 entry["e_gpu_decode"] = round(x["tg"] * wg / bw, 4)
             if x["tg"] and bw and ram_bw and kind == "spill" and wc:

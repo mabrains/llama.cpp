@@ -223,7 +223,7 @@ def _fp4_types():
 FP4_TYPES = _fp4_types()
 
 
-def cccl_version(tree, setting="auto"):
+def cccl_version(tree, setting="auto", fetchcontent_dir=None):
     """The CCCL tag for GGML_CUDA_CCCL_VERSION: an explicit config value, or 'auto' = the value an existing build of
     this tree was configured with (its CMakeCache), so variants match the reference. None = the toolkit's own CCCL."""
     if setting not in (None, "auto", ""):
@@ -234,6 +234,13 @@ def cccl_version(tree, setting="auto"):
                 v = line.split("=", 1)[1].strip()
                 if v:
                     return {"version": v, "source": "reused from %s" % os.path.relpath(cache, tree)}
+    # the CCCL checkout kept outside the build folders (config fetchcontent_dir): its git tag
+    src = os.path.join(fetchcontent_dir, "cccl-src") if fetchcontent_dir else None
+    if src and os.path.isdir(os.path.join(src, ".git")):
+        from .common import run
+        rc, out, _ = run(["git", "-C", src, "describe", "--tags", "--exact-match"], timeout=30)
+        if rc == 0 and out.strip():
+            return {"version": out.strip(), "source": "the kept CCCL checkout (%s)" % src}
     return None
 
 
@@ -252,7 +259,7 @@ def kv_candidates(build_kv_types, facts, fa, bits_of):
     return [classes[c] for c in sorted(classes, reverse=True)]
 
 
-def coverage(profile, models, kv_types=None, tree=TREE_DIR, cccl="auto"):
+def coverage(profile, models, kv_types=None, tree=TREE_DIR, cccl="auto", fetchcontent_dir=None):
     """Coverage options for the union of target models. models: list of dicts with 'name' and 'facts' (opt.modelinfo).
     Returns (flags, reasons, per_model) where reasons maps flag -> list of human-readable reasons with their inputs."""
     flags, reasons, per_model = {}, {}, {}
@@ -295,7 +302,7 @@ def coverage(profile, models, kv_types=None, tree=TREE_DIR, cccl="auto"):
         flags["GGML_CUDA_FA_QUANTS"] = ";".join(pairs)
         reasons["GGML_CUDA_FA_QUANTS"] = ["%s: head dims %s -> FA K/V types %s" % (n, pm["head_dim"], ",".join(pm["kv_types_fa"]))
                                           for n, pm in per_model.items()]
-        cv = cccl_version(tree, cccl)
+        cv = cccl_version(tree, cccl, fetchcontent_dir)
         if cv:
             flags["GGML_CUDA_CCCL_VERSION"] = cv["version"]
             reasons["GGML_CUDA_CCCL_VERSION"] = ["%s (%s)" % (cv["version"], cv["source"])]

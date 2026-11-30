@@ -18,6 +18,7 @@ The work directory holds machine profiles, caches, logs, tune results and genera
 source tree (profiles carry host and user names); the tool refuses a work dir inside the tree.
 """
 import argparse
+import json
 import os
 import sys
 
@@ -42,6 +43,18 @@ def main():
     d.add_argument("--ssd-file", help="large file on the model storage path for the cold-read test")
     d.add_argument("--redact", help="also write a profile without host/user names, paths and UUIDs to this path")
     sub.add_parser("quiet", help="show the quiet-machine check and exit")
+    sub.add_parser("ram-budget", help="free RAM read on a quiet machine, minus what you leave for other apps")
+    si = sub.add_parser("store-import", help="backfill the measurement store from earlier logs and result files")
+    si.add_argument("--logs", action="append", default=[], help="directory with the tool's run logs (recursive; repeatable)")
+    si.add_argument("--results", action="store_true", help="server-stage results, router and hook tests, the profile's micro-benchmarks")
+    si.add_argument("--md", action="append", default=[], help="llama-bench markdown table as FILE|BIN_DIR|MODEL|ARGS (repeatable)")
+    se = sub.add_parser("store-export", help="flatten the measurement store to CSV")
+    se.add_argument("--csv", required=True)
+    sub.add_parser("store-counts", help="record counts of the measurement store by kind, model, build and source")
+    sh = sub.add_parser("speed-history", help="measure every target on the given builds (fixed protocol), append to a CSV")
+    sh.add_argument("--build", action="append", default=[], help="build directory (repeatable)")
+    sh.add_argument("--csv", help="CSV to append to (default: config speed_history_csv)")
+    sh.add_argument("--repin", action="store_true", help="take the current tuned settings instead of the ones pinned for this history")
     m = sub.add_parser("models", help="specs and variants analysis (Hugging Face and local)")
     m.add_argument("entries", nargs="*", help="repo ids, collection URLs, org:<name>, search:<text>, local paths")
     m.add_argument("--defer-fit", action="store_true", help="HF analysis only; run the GPU dry runs later with --refit")
@@ -61,7 +74,7 @@ def main():
                                                  "calibrates the estimator, then run models --refit")
     mv.add_argument("--variants", help="comma-separated '<base or repo>:<quant>' (default: config measure_variants)")
     tr = sub.add_parser("tune-run", help="measure run configurations per target model")
-    tr.add_argument("--stages", default="A,S,C,D,V,R", help="stages to run (A needs the rest of the record; e.g. C,R re-runs those; G recomputes the drafting agreement from saved outputs)")
+    tr.add_argument("--stages", default="A,S,C,D,V,R,K", help="stages to run (A needs the rest of the record; e.g. C,R re-runs those; K measures the thinking reserve; G recomputes the drafting agreement from saved outputs)")
     pr = sub.add_parser("presets", help="questionnaire, preset INI, model tune table, request recipes")
     rt = sub.add_parser("router-test", help="one llama-server in router mode, swapping models")
     rc = sub.add_parser("recommend", help="joint recommendation per base model (variant + build + presets)")
@@ -70,8 +83,10 @@ def main():
     vb = sub.add_parser("verify-build", help="correctness gate: upstream op tests for the targets' ops on a build")
     vb.add_argument("--variant", default="union")
     sub.add_parser("report", help="render the outputs as markdown (work dir report.md)")
+    cl = sub.add_parser("check-load", help="does every model load and answer, every drafter accept drafts, every projector answer an image")
+    cl.add_argument("--bin-dir", help="build bin directory to check (default: the union build)")
     sub.add_parser("all", help="the whole flow")
-    for p in (bo, tb, tr, pr, rt, rc, vp, ht, vb):
+    for p in (bo, tb, tr, pr, rt, rc, vp, ht, vb, sh, cl):
         p.add_argument("--target", action="append", default=[], help="name=path of a local model (repeatable)")
         p.add_argument("--with-phantoms", action="store_true", help="add the phantom targets of the recommended variants")
     args = ap.parse_args()
@@ -82,6 +97,8 @@ def main():
     answers = open(args.answers).read().splitlines() if args.answers else None
     ui = common.UI(not args.batch, answers=answers, transcript=args.transcript)
     s = steps.Session(work, cfg, ui)
+    from opt import store
+    store.init(s)
     cmd = args.cmd or "all"
     if cmd == "quiet":
         snap = quiet.snapshot()
@@ -90,10 +107,46 @@ def main():
         for r in reasons:
             print("  -", r)
         return
+    if cmd in ("store-import", "store-export", "store-counts"):
+        from opt import storeimport
+        if not store.enabled():
+            raise SystemExit("set config measurements_store (a JSON Lines path outside the source tree)")
+        if cmd == "store-import":
+            n = storeimport.import_logs(s, [os.path.abspath(d) for d in args.logs]) if args.logs else 0
+            if args.results:
+                n += storeimport.import_server_results(s) + storeimport.import_profile(s)
+            for spec in args.md:
+                f, b, m, a = spec.split("|", 3)
+                n += storeimport.import_bench_markdown(s, f, b, m, a.split())
+            print("imported %d records" % n)
+        elif cmd == "store-export":
+            store.export_csv(args.csv)
+        print(json.dumps(store.counts(), indent=1))
+        return
+    if cmd == "ram-budget":
+        from opt import rambudget
+        rambudget.measure(s)
+        return
     if cmd == "detect":
         steps.step_detect(s, args.measure, args.ssd_file, args.redact)
         return
-    targets = steps.resolve_targets(s, getattr(args, "target", []), getattr(args, "with_phantoms", False))
+    # phantom targets: written just before a measuring step needs them, deleted right after it (free-disk rule)
+    with_ph = getattr(args, "with_phantoms", False)
+    ph_paths = {os.path.realpath(p_["path"]) for p_ in s.state.get("phantom_targets", [])}
+    tpaths = {os.path.realpath(os.path.expanduser(t.split("=", 1)[1])) for t in getattr(args, "target", []) or [] if "=" in t}
+    need_ph = cmd != "phantoms" and (with_ph or bool(tpaths & ph_paths))
+    if need_ph:
+        from opt import modelsflow
+        modelsflow.ensure_phantoms(s, None if with_ph else tpaths & ph_paths)
+    try:
+        targets = steps.resolve_targets(s, getattr(args, "target", []), with_ph)
+        _run(cmd, s, args, targets)
+    finally:
+        if need_ph:
+            modelsflow.drop_phantoms(s)
+
+
+def _run(cmd, s, args, targets):
     if cmd == "models":
         from opt import modelsflow
         if args.refit:
@@ -121,14 +174,27 @@ def main():
         from opt import report
         print(report.render(s))
         return
+    if cmd == "check-load":
+        from opt import loadcheck
+        if args.bin_dir:
+            s.cfg["check_bin_dir"] = os.path.abspath(args.bin_dir)
+        loadcheck.step_check_load(s, targets)
+        return
+    if cmd == "speed-history":
+        from opt import speedhist
+        csv_path = args.csv or s.cfg.get("speed_history_csv")
+        if not csv_path:
+            raise SystemExit("speed-history needs --csv or config speed_history_csv (a path outside the source tree)")
+        speedhist.measure(s, [os.path.abspath(b) for b in args.build], targets, os.path.abspath(csv_path), repin=args.repin)
+        return
     if cmd == "measure-variants":
         from opt import modelsflow
         modelsflow.measure_variants(s, [x.strip() for x in (args.variants or "").split(",") if x.strip()])
         return
     if cmd == "phantoms":
         from opt import modelsflow
-        for t in modelsflow.make_phantoms(s, args.dir):
-            print(t["name"], t["path"])
+        for t in modelsflow.make_phantoms(s, args.dir, write=False):
+            print(t["name"], t["path"], "(written when a measuring step needs it, deleted after it)")
         return
     if cmd == "verify-build":
         steps.step_verify_build(s, targets, args.variant)

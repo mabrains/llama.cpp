@@ -25,6 +25,7 @@ Standard library Python >= 3.8 only. Linux is the complete path; detection degra
 ```sh
 export LLAMA_OPTIMIZER_HOME=/some/dir/outside/the/tree     # profiles, caches, logs, generated files
 python3 -I tools/optimizer/optimize.py detect --measure quick     # machine profile (asks for VRAM/RAM caps)
+python3 -I tools/optimizer/optimize.py ram-budget                 # free RAM on a quiet machine, minus what you leave
 python3 -I tools/optimizer/optimize.py models                     # your model list -> specs, variants, fit table
 python3 -I tools/optimizer/optimize.py build-options              # options found in the tree, coverage, candidates
 python3 -I tools/optimizer/optimize.py build-variants             # build the candidates (build-tune/<id>/)
@@ -54,6 +55,9 @@ work directory inside the tree. Nothing it writes belongs in a commit.
 | `detect --redact FILE` | also write a profile without host name, user and group names, paths and device UUIDs |
 | `detect --measure quick\|full` | micro-benchmarks: RAM, CPU int8, VRAM and PCIe, SSD cold reads on the model storage path, iGPU and NPU probes |
 | config `caps` | `{"vram_mib": N, "ram_gib": N}`: the most the deployment may use; plans stay within them (asked in interactive mode) |
+| config `min_ctx` | the planner's context floor (default 16,384): a variant is in the VRAM tier only if it holds this many tokens VRAM-only; also the ranking floor and the floor for run configurations; `requirements.<base or model>.min_ctx` overrides it |
+| config `ram_leave_gib` | RAM to leave for other apps; asked in interactive mode, required in batch mode |
+| config `disk_floor_gib`, `phantom_reserve_gib` | a phantom may be as large as the model file while free disk stays above floor + reserve; it is deleted right after measuring |
 
 ### Quiet machine
 
@@ -61,6 +65,50 @@ Before any measurement the tool checks the load average, the top CPU consumers, 
 holding the GPU, and memory pressure (PSI). Interactive mode warns and offers to wait, run anyway or abort; batch mode
 waits up to `max_wait_s` and then needs `--ignore-load`. **A benchmark never starts while another process holds the
 GPU**; `--ignore-load` only waives the CPU and memory conditions. The thresholds are config keys (`quiet`).
+
+### Measurement store and speed history
+
+Every real measurement goes to one append-only JSON Lines store (config `measurements_store`; keep it outside the
+tree, it is machine-specific). This covers every llama-bench test, every llama-server request of a tuning stage, the
+router and hook tests, and the op tests and op timings. One record per measurement holds:
+- the machine fingerprint and state;
+- the build's commit and cmake options;
+- the model file's identity;
+- every argument and kernel switch;
+- the workload;
+- the per-repetition values;
+- the resources used;
+- the outcome, failures included.
+
+Before running a measurement the tool looks it up by (machine, build, model, settings, workload) and reuses a match.
+It does not reuse when `remeasure` is set, when the enforced GPU power limit differs, or when the stored run was under
+load and the machine is quiet now. Commands:
+- `store-import --logs DIR --results --md ...` backfills earlier logs (marked partial, with provenance);
+- `store-export --csv FILE` writes a flat copy;
+- `store-counts` shows the counts.
+
+`speed-history --build DIR ... --csv FILE` runs one fixed protocol (config `speed_protocol`) for every target on every
+given build. The protocol is llama-bench pp512/pp2048/tg128 at depth 0 and 8192 with each model's tuned settings, plus
+llama-server decode with drafting off and on (at the point where the model's best drafter was measured to fit, each
+against the no-draft run at that point). One CSV row per llama-bench test and per server run is appended, with the
+store record ids. The settings of each model file are pinned at its first measurement (`<csv name>_settings.json`)
+and reused for every later build, so a re-tune does not change what the history compares (`--repin` takes the current
+tuned settings). Run it before deleting old build folders, so new builds stay comparable with old ones.
+
+`check-load [--bin-dir DIR] --target ...` checks, per model and without tuning, that the model loads and answers a
+sane reply, that every drafter the build supports for it attaches and accepts at least one draft, and that every
+projector next to it answers an image prompt (prompts: `prompts/load_check.json`). It tries the tuned point on the GPU
+first, then llama.cpp's own `--fit` at the same context (which counts the drafter, the MTP context and the projector,
+and keeps layers on the CPU to make room), then for a projector the CPU placement. A loader error is reported once
+(another placement cannot fix it), with the log line that names the cause. Verdicts: `<work>/load_check.json` and the
+store.
+
+### RAM budget
+
+The RAM tier is planned from free RAM read **only on a quiet machine** (load, busy processes and memory pressure
+must pass the quiet check; `--ignore-load` does not apply to this reading), minus the RAM you leave for other apps
+(asked, or `ram_leave_gib`), within `caps.ram_gib`. It is re-read at every planning step (`ram-budget`, `models`,
+`measure-variants`). The free-RAM figure in the machine profile is a snapshot and is not used for planning.
 
 ## Steps
 
@@ -92,7 +140,14 @@ GPU**; `--ignore-load` only waives the CPU and memory conditions. The thresholds
    changes the build only when its effect exceeds the measured run-to-run noise.
 6. **tune-run** measures configurations per model: ubatch and KV type, the backend's kernel switches relevant to the
    model's weight types, context limits verified by filling the context, drafting (speed, acceptance and greedy
-   agreement with the no-draft output), vision projector placement, and which reasoning controls the server honours.
+   agreement with the no-draft output), vision projector placement, which reasoning controls the server honours,
+   and (stage K) how long a thinking model's traces get on generic reasoning tasks (`prompts/reasoning_tasks.json`,
+   the server's default sampling): the longest becomes the model's context reserve for thinking, stored in
+   `tune.json` and labelled measured. A task that hits the token cap (`thinking_probe_max_tokens`) runs again with
+   the cap doubled (`thinking_probe_doublings`); a trace still at the cap is labelled a lower bound. Trace lengths do
+   not depend on the machine load, so stored runs are reused under any load.
+   A drafter that runs out of VRAM next to the model at the server point is retried at the points with more room at
+   the same context (`draft_fit_points`), each against its own no-draft run; `draft_n_max` sets the n-max values.
 7. **presets** keeps the Pareto front of (decode speed, context, quality proxy) per feature combination, merges
    near-duplicates (speed within twice the measured noise, context within `merge_ctx_frac`), shows the list fastest to
    longest context with the others under "other options", and writes the INI and the switch table you approve.
@@ -136,5 +191,7 @@ otherwise the tool prints the URL to accept the terms. Weights are downloaded on
 | `hwdetect/` | hardware detection and probes (subprocesses, stdlib + ctypes) |
 | `bench/` | micro-benchmark sources (built into the work dir) |
 | `prompts/prompts.json` | the fixed prompt set for drafting measurements |
+| `prompts/reasoning_tasks.json` | generic reasoning tasks for the thinking-reserve measurement (not benchmark items) |
+| `prompts/load_check.json` | the load check's prompts: a question with a known answer, a drafting prompt, an image prompt |
 | `catalog/` | a starting list of Hugging Face model ids (re-checked live before use) |
 | `tests/` | unit tests (`python3 -I -m unittest discover tools/optimizer/tests`) |

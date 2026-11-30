@@ -1,0 +1,29 @@
+{
+  "about": "Generic reasoning tasks for measuring how long a thinking model's trace gets at install time (the context reserve for thinking). Written for this tool; not items from any benchmark. Each needs several steps of reasoning, so the trace length is representative of real use. Sampling: the server's defaults (what users get), fixed seed. The answers are not scored.",
+  "prompts": [
+    {
+      "id": "schedule",
+      "messages": [
+        {"role": "user", "content": "Five colleagues (Hana, Omar, Lina, Karim, Sara) each need one 1-hour slot on a single day between 09:00 and 14:00 (five slots: 09, 10, 11, 12, 13). Constraints: Hana cannot take the first or the last slot. Omar must be directly after Lina. Karim must be earlier than Sara, and not adjacent to her. Sara is not at 12. Lina is not at 09. Find every schedule that satisfies all constraints, show how you ruled out the others, and say whether the solution is unique."}
+      ]
+    },
+    {
+      "id": "tank",
+      "messages": [
+        {"role": "user", "content": "A tank holds 1,800 litres. Pipe A fills it in 6 hours, pipe B in 9 hours, and a drain empties a full tank in 12 hours. The tank starts one third full. A and the drain are opened at 08:00; B is opened at 09:30; A is closed when the tank first reaches three quarters full. When is the tank full? Work it out step by step, keep exact fractions, and check the answer by computing the volume at each event."}
+      ]
+    },
+    {
+      "id": "debug",
+      "messages": [
+        {"role": "user", "content": "This Python function should return the length of the longest run of equal consecutive values in a list, but some tests fail:\n\ndef longest_run(xs):\n    best = 0\n    cur = 1\n    for i in range(1, len(xs)):\n        if xs[i] == xs[i - 1]:\n            cur += 1\n        else:\n            best = max(best, cur)\n            cur = 0\n    return best\n\nTrace it by hand on [], [7], [1, 1, 2, 2, 2] and [3, 3, 3, 1], list every bug you find with the input that exposes it, then give a corrected version and trace the corrected version on the same inputs."}
+      ]
+    },
+    {
+      "id": "count",
+      "messages": [
+        {"role": "user", "content": "How many 6-digit numbers (no leading zero) have digits that sum to 9 and contain no digit 0? Then answer the same question when the digit 0 is allowed (still no leading zero). Explain the counting method for both, and verify the second count a different way."}
+      ]
+    }
+  ]
+}

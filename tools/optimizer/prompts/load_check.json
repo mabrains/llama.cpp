@@ -1,0 +1,16 @@
+{
+  "about": "Prompts for the load check (optimize.py check-load): does a model answer, does each drafter accept drafts, does each projector answer an image prompt. A sanity check, not a quality measurement; written for this tool, not items from any benchmark.",
+  "text": {
+    "messages": [{"role": "user", "content": "What is 17 * 23? Answer with the number."}],
+    "expect": "391",
+    "n_predict": 384
+  },
+  "draft": {
+    "messages": [{"role": "user", "content": "Write a Python function that returns the n-th Fibonacci number iteratively, with a short docstring."}],
+    "n_predict": 128
+  },
+  "image": {
+    "text": "Describe this image in one sentence.",
+    "n_predict": 48
+  }
+}

@@ -1,13 +1,11 @@
 """The installer's steps. Each reads and extends the session state in <work>/session.json."""
 import glob
-import json
 import os
-import shutil
 import subprocess
 import sys
 
-from . import bench, buildopts, buildtune, builder, capabilities, gguf, memory, modelinfo, phantom, probe, quiet, redact
-from .common import GIB, MIB, TOOL_DIR, TREE_DIR, log, now_iso, read_json, write_json
+from . import bench, buildopts, buildtune, builder, capabilities, gguf, modelinfo, probe, quiet, redact
+from .common import GIB, TOOL_DIR, TREE_DIR, log, now_iso, read_json, write_json
 
 
 class _Tracked(dict):
@@ -113,14 +111,15 @@ def step_build_options(s, targets):
     for t in targets:
         t["kv_types"] = buildopts.kv_candidates(caps["kv_types"], t["facts"], fa, probe.kv_bits)
         place, _ = probe.fitted_placement(ref_bin, t["path"], s.cfg["bench_prompt"] + s.cfg["bench_gen"], 0) if ref_bin else ([], None)
-        t["cpu_weights"] = any(a in ("-ot", "-ncmoe") for a in place) or ("-ngl" in place and place[place.index("-ngl") + 1] not in ("999", "-1", "all") and
-                                                                           int(place[place.index("-ngl") + 1]) < (t["facts"].get("n_layer") or 0))
+        t["cpu_weights"] = any(a in ("-ot", "-ncmoe") for a in place) or ("-ngl" in place and place[place.index("-ngl") + 1] not in ("999", "-1", "all")
+                                                                          and int(place[place.index("-ngl") + 1]) < (t["facts"].get("n_layer") or 0))
     opts = buildopts.scan()
     rt = buildopts.runtime_switches()
     for o in opts:
         if o["group"] in ("speed", "coverage"):
             o["used_at"] = buildopts.option_usage(TREE_DIR, o["name"])
-    flags, reasons, per_model = buildopts.coverage(prof, targets, cccl=s.cfg.get("cccl_version", "auto"))
+    flags, reasons, per_model = buildopts.coverage(prof, targets, cccl=s.cfg.get("cccl_version", "auto"),
+                                                   fetchcontent_dir=s.cfg.get("fetchcontent_dir"))
     for t in targets:
         per_model[t["name"]]["cpu_weights"] = t["cpu_weights"]
         per_model[t["name"]]["kv_candidates"] = t["kv_types"]
@@ -154,7 +153,7 @@ def step_build_variants(s, only=None):
             log("reuse build %s for %s (identical flags)" % (prev["variant"], v["id"]))
             out[v["id"]] = dict(prev, reused_for=v["id"])
             continue
-        out[v["id"]] = builder.build_variant(s.work, v["id"], f, jobs=jobs, cap_bytes=cap)
+        out[v["id"]] = builder.build_variant(s.work, v["id"], f, jobs=jobs, cap_bytes=cap, fetchcontent_dir=s.cfg.get("fetchcontent_dir"))
     builds = dict(s.state.get("builds") or {})
     builds.update({k: {"bin_dir": r.get("bin_dir"), "ok": r.get("ok"), "variant_dir": r.get("variant")} for k, r in out.items()})
     s.state["builds"] = builds
@@ -298,7 +297,8 @@ def step_build_union(s, rebuild_table_only=False):
     flags["LLAMA_EXT_MODEL_TUNE_TABLE"] = table
     reasons["LLAMA_EXT_MODEL_TUNE"] = {"kind": "rule", "why": "one executable for every selected model; switches per model from the table"}
     from .config import build_jobs
-    rec = builder.build_variant(s.work, "union", flags, jobs=build_jobs(s.cfg), cap_bytes=(s.cfg.get("build_tune_cap_gib") or 15) * GIB)
+    rec = builder.build_variant(s.work, "union", flags, jobs=build_jobs(s.cfg), cap_bytes=(s.cfg.get("build_tune_cap_gib") or 15) * GIB,
+                                fetchcontent_dir=s.cfg.get("fetchcontent_dir"))
     out = {"at": now_iso(), "cmake": " ".join(rec.get("configure_cmd") or []), "flags": flags, "reasons": reasons,
            "conflicts": conflicts, "build": {k: rec.get(k) for k in ("ok", "build_s", "dir_bytes", "bin_dir")},
            "targets": [t["name"] for t in bt.get("targets", [])], "noise": (bt.get("decision") or {}).get("noise_rel")}

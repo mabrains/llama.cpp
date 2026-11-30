@@ -1,13 +1,12 @@
 """Run-configuration tuning across stages, configuration assembly (Pareto + merge), presets, the model-keyed switch
 table, the router test and the phantom validation. All numbers come from measurements made by these functions."""
-import json
 import os
 import re
 import statistics
 import time
 
-from . import bench, buildopts, capabilities, features, gguf, memory, modelinfo, phantom, probe, quiet, runtune, tunetable
-from .common import GIB, MIB, TOOL_DIR, TREE_DIR, log, now_iso, read_json, write_json
+from . import bench, buildopts, capabilities, config, features, gguf, modelinfo, phantom, probe, quiet, runtune, tunetable
+from .common import TREE_DIR, log, now_iso, read_json, write_json
 
 
 # ------------------------------------------------------------------------------------------------ helpers
@@ -21,6 +20,11 @@ def model_extras(path, facts):
     """Projectors and drafters next to a local model file (same directory or a sibling directory named after it)."""
     d = os.path.dirname(path)
     cands = [os.path.join(d, f) for f in os.listdir(d) if f.endswith(".gguf")]
+    # one level of subdirectories too (e.g. a publisher's MTP/ folder with an MTP-only sidecar)
+    for sub in os.listdir(d):
+        sd = os.path.join(d, sub)
+        if os.path.isdir(sd):
+            cands += [os.path.join(sd, f) for f in os.listdir(sd) if f.endswith(".gguf")]
     parent = os.path.dirname(d)
     # sibling directories named like this one up to its last dash-separated part (e.g. <name>-<quant> and
     # <name>-<drafter>); a drafter must also share the tokenizer (checked below)
@@ -51,6 +55,15 @@ def model_extras(path, facts):
             # a drafter shares the target's tokenizer
             if h["kv"].get("tokenizer.ggml.tokens", {}).get("n") == gguf.read_local(path)["kv"].get("tokenizer.ggml.tokens", {}).get("n"):
                 draft.append({"path": c, "name": os.path.basename(c), "arch": a, "bytes": h["file_size"]})
+        elif a and a == facts.get("arch"):
+            # an MTP-only sidecar: the target's architecture, NextN layers declared, and only the NextN blocks present
+            # (llama.cpp loads such a file as the MTP draft: --spec-type draft-mtp -md <file>)
+            nl = h["kv"].get("%s.nextn_predict_layers" % a) or 0
+            bc = h["kv"].get("%s.block_count" % a) or 0
+            blks = {int(t[0].split(".")[1]) for t in h["tensors"] if t[0].startswith("blk.") and t[0].split(".")[1].isdigit()}
+            if nl and bc and blks and min(blks) >= bc - nl:
+                draft.append({"path": c, "name": os.path.basename(c), "arch": a, "bytes": h["file_size"], "mtp_sidecar": True,
+                              "nextn_layers": nl})
     proj.sort(key=lambda p: p["bytes"])           # rule: the smallest projector is used; the others are listed
     return proj, draft
 
@@ -87,8 +100,55 @@ def spec_default_nmax(bin_dir):
     return int(m.group(1)) if m else 3
 
 
+def draft_ladder(cfg, bin_dir):
+    """n-max values tried per drafter: config draft_n_max = "auto" (1 .. the build's default + 2), an int N (1 .. N) or
+    a list."""
+    v = cfg.get("draft_n_max", "auto")
+    if isinstance(v, list):
+        return [int(x) for x in v]
+    if v not in (None, "auto"):
+        return list(range(1, int(v) + 1))
+    return list(range(1, spec_default_nmax(bin_dir) + 3))
+
+
+def point_key(p):
+    return "ub%s_%s%s" % (p["ub"], p["kv"], "".join("_%s%s" % kv for kv in sorted((p.get("env") or {}).items())))
+
+
+def point_args(ngl, th, p, ctx):
+    """llama-server arguments of one measured point (ubatch, KV type) at a context, one slot, no refit."""
+    return server_placement(ngl) + ["-fa", "on", "-t", th, "-ub", p["ub"], "-b", max(p["ub"], 2048), "-ctk", p["kv"], "-ctv", p["kv"],
+                                    "-c", ctx, "-np", 1, "--no-webui", "--fit", "off"]
+
+
+def held_points(rec):
+    """(point, verified context) of every stage-C point, the most room first."""
+    held = [(cc["point"], (cc.get("verified") or {}).get("ctx") or 0) for cc in rec["stages"].get("C", []) if cc.get("verified")]
+    return sorted(held, key=lambda x: -x[1])
+
+
+def point_holding(rec, c, pts=None):
+    """(point, ctx): the fastest point whose context limit (verified in stage C) holds c; without one, the point with
+    the largest verified limit (and c is cut to it); without stage C, the fastest stage-A point. The fastest stage-A
+    point alone can run out of VRAM on a long prompt (it did on a 27B model: ub 256, f16 KV held 2,560 tokens)."""
+    held = held_points(rec)
+    ok = [p_ for p_, v_ in held if v_ >= c and p_.get("tg")]
+    if ok:
+        return max(ok, key=lambda p: p["tg"]), c
+    if held:
+        p_, lim = held[0]
+        return p_, lim // 256 * 256
+    pts = pts or [p for p in rec["stages"].get("A", []) if not p.get("failure") and p.get("tg")]
+    return max(pts, key=lambda p: p["tg"]), c
+
+
+def _oom(r):
+    txt = ((r.get("log_tail") or "") + " " + str(r.get("failure") or "")).lower()
+    return "out of memory" in txt or "failed to allocate" in txt or r.get("failure") == "oom"
+
+
 # ------------------------------------------------------------------------------------------------ tune-run
-def step_tune_run(s, targets, stages=("A", "S", "C", "D", "V", "R")):
+def step_tune_run(s, targets, stages=("A", "S", "C", "D", "V", "R", "K")):
     prof = s.profile()
     bin_dir = chosen_bin(s)
     caps = capabilities.server_caps(bin_dir)
@@ -185,54 +245,69 @@ def server_stages(s, t, rec, feats, proj, drafters, bin_dir, th, ngl, stages):
         return out
     prompts = runtune.load_prompts(s.cfg)
     longest = max(len(" ".join(m["content"] for m in p["messages"])) for p in prompts)
-    # context for the server stages: a power of two above twice the longest prompt (chars/3 as a token bound) + output
+    # context for the server stages: the context floor, doubled until it holds twice the longest prompt (chars/3 as a
+    # token bound) + output
     need = longest // 3 * 2 + max(p.get("n_predict", 128) for p in prompts)
-    c = 4096
+    if "K" in stages and "reasoning" in feats:
+        tasks, _ = runtune.load_reasoning_tasks(s.cfg)
+        lt = max(len(" ".join(m["content"] for m in q["messages"])) for q in tasks)
+        need = max(need, lt // 3 * 2 + int(s.cfg["thinking_probe_max_tokens"]))
+    c = config.min_ctx(s.cfg, t["name"])
     while c < need:
         c *= 2
     rec["server_ctx"] = c
-    # the base point must hold that context: the fastest point whose context limit (verified in stage C) is at least
-    # c; without one, the point with the largest verified limit (and c is cut to it). The fastest stage-A point alone
-    # can run out of VRAM on the long prompt (it did on the 27B: ub 256, f16 KV holds 2,560 tokens).
-    held = [(cc["point"], (cc.get("verified") or {}).get("ctx") or 0) for cc in rec["stages"].get("C", []) if cc.get("verified")]
-    ok = [p_ for p_, v_ in held if v_ >= c and p_.get("tg")]
-    if ok:
-        fast = max(ok, key=lambda p: p["tg"])
-    elif held:
-        fast, lim = max(held, key=lambda x: x[1])
-        c = rec["server_ctx"] = lim // 256 * 256
-    else:
-        fast = max(pts, key=lambda p: p["tg"])
+    fast, c = point_holding(rec, c, pts)
+    rec["server_ctx"] = c
     rec["server_point"] = {"ub": fast["ub"], "kv": fast["kv"], "env": fast.get("env") or {}, "ctx": c}
-    base = server_placement(ngl) + ["-fa", "on", "-t", th, "-ub", fast["ub"], "-b", max(fast["ub"], 2048), "-ctk", fast["kv"], "-ctv", fast["kv"],
-                        "-c", c, "-np", 1, "--no-webui", "--fit", "off"]
+    base = point_args(ngl, th, fast, c)
     env = dict(fast.get("env") or {})
     port = s.cfg.get("server_port", 18089)
     wd = os.path.join(s.work, "runtune", t["name"])
 
-    def run(tag, extra, env2=None):
+    def run(tag, extra, env2=None, args=None, env_base=None):
         quiet.wait_quiet(s.ui, ignore_load=s.cfg.get("ignore_load"), max_wait_s=s.cfg.get("max_wait_s", 1800))
-        r = runtune.server_run(bin_dir, t["path"], base + list(extra), dict(env, **(env2 or {})), prompts, port,
-                               os.path.join(wd, "server_%s.log" % tag), 192)
+        r = runtune.server_run(bin_dir, t["path"], (args or base) + list(extra), dict(env if env_base is None else env_base, **(env2 or {})),
+                               prompts, port, os.path.join(wd, "server_%s.log" % tag), 192, seed=s.cfg["probe_seed"])
         r["summary"] = _agg(r)
         log("server %s %s: %s" % (t["name"], tag, r["summary"] or r.get("failure")))
         return r
 
     if "D" in stages and "drafting" in feats and feats["drafting"].get("drafters"):
-        D = {"no-draft": run("nodraft", [])}
-        nmax_def = spec_default_nmax(bin_dir)
-        ladder = list(range(1, nmax_def + 3))
+        D = {"no-draft": dict(run("nodraft", []), point=point_key(fast))}
+        ladder = draft_ladder(s.cfg, bin_dir)
+        # a drafter that does not fit next to the model at the server point is retried at the points with the most
+        # room at the same context (stage C), each with its own no-draft reference (config draft_fit_points)
+        roomier = [p_ for p_, v_ in held_points(rec) if v_ >= c and point_key(p_) != point_key(fast)]
         for d in feats["drafting"]["drafters"]:
-            for n in ladder:
-                extra = ["--spec-type", d["kind"], "--spec-draft-n-max", n]
-                if d.get("model"):
-                    extra += ["-md", d["model"], "-ngld", "999"]
-                key = "%s:n%d" % (d["kind"], n)
-                D[key] = run(key.replace(":", "_"), extra)
-                if D[key].get("summary") and D["no-draft"].get("results"):
-                    a = [_generated(r) for r in D["no-draft"]["results"]]
-                    b = [_generated(r) for r in D[key]["results"]]
-                    D[key]["agreement"] = runtune.tokens_agreement(bin_dir, t["path"], a, b)
+            for pt in [fast] + roomier[:int(s.cfg.get("draft_fit_points") or 0)]:
+                pk = point_key(pt)
+                ref = "no-draft" if pt is fast else "no-draft@" + pk
+                pargs, penv = point_args(ngl, th, pt, c), dict(pt.get("env") or {})
+                if ref not in D:
+                    D[ref] = dict(run(ref.replace("@", "_"), [], args=pargs, env_base=penv), point=pk)
+                first_oom = False
+                for n in ladder:
+                    extra = ["--spec-type", d["kind"], "--spec-draft-n-max", n]
+                    if d.get("model"):
+                        extra += ["-md", d["model"], "-ngld", "999"]
+                    key = "%s:n%d" % (d["kind"], n)
+                    tag = key.replace(":", "_") + ("" if pt is fast else "_" + pk)
+                    r = dict(run(tag, extra, args=pargs, env_base=penv), point=pk, ref=ref)
+                    if key in D and not D[key].get("summary"):
+                        r["failed_before"] = (D[key].get("failed_before") or []) + [{"point": D[key].get("point"), "failure": D[key].get("failure")}]
+                    D[key] = r
+                    if r.get("summary") and D[ref].get("results"):
+                        a = [_generated(x) for x in D[ref]["results"]]
+                        b = [_generated(x) for x in r["results"]]
+                        r["agreement"] = runtune.tokens_agreement(bin_dir, t["path"], a, b)
+                    if n == ladder[0] and not r.get("summary") and not any(x.get("predicted_tps") for x in r.get("results") or []):
+                        # the server did not serve one request: a load failure repeats for every n-max
+                        first_oom = _oom(r)
+                        r["skipped_n"] = ladder[1:]
+                        break
+                if not first_oom:
+                    break
+                log("server %s %s: does not fit at %s (out of memory); trying a point with more room" % (t["name"], d["kind"], pk))
         out["D"] = D
     if "V" in stages and "vision" in feats:
         V = {}
@@ -254,7 +329,109 @@ def server_stages(s, t, rec, feats, proj, drafters, bin_dir, th, ngl, stages):
         out["V"] = V
     if "R" in stages and "reasoning" in feats:
         out["R"] = reasoning_probe(s, t, bin_dir, base, env, port, wd, feats["reasoning"])
+    if "K" in stages and "reasoning" in feats:
+        out["K"] = thinking_reserve(s, t, bin_dir, base, env, port, wd, rec, out, feats)
     return out
+
+
+def best_drafter(D, feats):
+    """The measured drafter with the highest decode speed above its own no-draft reference: (key, server extra args,
+    point key) or (None, [], None)."""
+    best = None
+    for k, r in D.items():
+        if k.startswith("no-draft"):
+            continue
+        tps = (r.get("summary") or {}).get("decode_tps")
+        nd = ((D.get(r.get("ref") or "no-draft") or {}).get("summary") or {}).get("decode_tps")
+        if tps and nd and tps > nd and (best is None or tps > D[best]["summary"]["decode_tps"]):
+            best = k
+    if not best:
+        return None, [], None
+    kind, n = best.split(":n")
+    extra = ["--spec-type", kind, "--spec-draft-n-max", n]
+    dm = next((d.get("model") for d in (feats.get("drafting") or {}).get("drafters", []) if d["kind"] == kind), None)
+    if dm:
+        extra += ["-md", dm, "-ngld", "999"]
+    return best, extra, D[best].get("point")
+
+
+def thinking_reserve(s, t, bin_dir, base, env, port, wd, rec, out, feats):
+    """Stage K: how long the model thinks on real tasks. A few generic reasoning tasks (prompts/reasoning_tasks.json),
+    the server's default sampling (what users get), thinking at the model's default; the longest generation (trace +
+    answer) becomes the context reserve for thinking in planning. With a measured drafter the runs use it (faster;
+    the acceptance rule keeps the target's sampling), at the point where it was measured to fit. A task that hits the
+    token cap runs again with the cap doubled (config thinking_probe_doublings), at a point that holds the longer
+    context. Trace lengths are token counts: they do not depend on the machine load, so stored runs are reused under
+    any load."""
+    tasks, tasks_path = runtune.load_reasoning_tasks(s.cfg)
+    cap = int(s.cfg["thinking_probe_max_tokens"])
+    D = out.get("D") or (rec.get("server") or {}).get("D") or {}
+    best, extra, bpk = best_drafter(D, feats)
+    ngl, th = (rec.get("placement") or {}).get("args") or ["-ngl", "999"], rec.get("threads")
+    lt = max(len(" ".join(m["content"] for m in q["messages"])) for q in tasks) // 3 * 2
+
+    def point_for(ctx, pk=None):
+        if pk:
+            for p_, v_ in held_points(rec):
+                if point_key(p_) == pk and v_ >= ctx:
+                    return point_args(ngl, th, p_, ctx), dict(p_.get("env") or {})
+        if ctx <= (rec.get("server_ctx") or 0):
+            return list(base), dict(env)
+        p_, c_ = point_holding(rec, ctx)
+        return point_args(ngl, th, p_, c_), dict(p_.get("env") or {})
+
+    def go(qs, ncap, tag):
+        ctx = config.min_ctx(s.cfg, t["name"])
+        while ctx < lt + ncap:
+            ctx *= 2
+        used = best
+        for ex in ([extra, []] if extra else [[]]):
+            args, penv = point_for(ctx, bpk if ex else None)
+            quiet.wait_quiet(s.ui, ignore_load=s.cfg.get("ignore_load"), max_wait_s=s.cfg.get("max_wait_s", 1800))
+            r = runtune.server_run(bin_dir, t["path"], args + ex, penv, [dict(q, n_predict=ncap) for q in qs], port,
+                                   os.path.join(wd, "server_thinking%s.log" % tag), ncap, timeout=s.cfg["probe_timeout_s"], sampling="server",
+                                   seed=s.cfg.get("probe_seed"), load_sensitive=False)
+            if any(x.get("completion_tokens") or x.get("predicted_n") for x in r.get("results") or []):
+                return r, used if ex else None, ctx
+            log("thinking %s: the run %s failed (%s)%s" % (t["name"], "with drafting" if ex else "", r.get("failure"),
+                                                           "; again without drafting" if ex else ""))
+            used = None
+        return r, None, ctx
+
+    r, used, ctx = go(tasks, cap, "")
+    rows = {}
+    for x in r.get("results") or []:
+        n = x.get("completion_tokens") or x.get("predicted_n")
+        rows[x["id"]] = {"id": x["id"], "tokens": n, "reasoning_chars": len(x.get("reasoning") or ""), "answer_chars": len(x.get("content") or ""),
+                         "finish": x.get("finish"), "truncated": x.get("finish") == "length", "decode_tps": x.get("predicted_tps"),
+                         "error": x.get("error"), "max_tokens": cap, "ctx": ctx, "drafting": used}
+    runs = [{"max_tokens": cap, "ctx": ctx, "drafting": used, "failure": r.get("failure"), "store_ids": r.get("store_ids")}]
+    ncap = cap
+    for i in range(int(s.cfg.get("thinking_probe_doublings") or 0)):
+        trunc = [q for q in tasks if (rows.get(q["id"]) or {}).get("truncated")]
+        if not trunc:
+            break
+        ncap *= 2
+        log("thinking %s: %s hit the %d-token cap; again with %d" % (t["name"], [q["id"] for q in trunc], ncap // 2, ncap))
+        r2, used2, ctx2 = go(trunc, ncap, "_cap%d" % ncap)
+        runs.append({"max_tokens": ncap, "ctx": ctx2, "drafting": used2, "failure": r2.get("failure"), "store_ids": r2.get("store_ids")})
+        for x in r2.get("results") or []:
+            n = x.get("completion_tokens") or x.get("predicted_n")
+            if n:
+                rows[x["id"]] = dict(rows.get(x["id"]) or {}, tokens=n, reasoning_chars=len(x.get("reasoning") or ""),
+                                     answer_chars=len(x.get("content") or ""), finish=x.get("finish"), truncated=x.get("finish") == "length",
+                                     decode_tps=x.get("predicted_tps"), max_tokens=ncap, ctx=ctx2, drafting=used2, first_cap=cap)
+    rows = [rows[q["id"]] for q in tasks if q["id"] in rows]
+    ok = [x["tokens"] for x in rows if x.get("tokens")]
+    trunc = [x["id"] for x in rows if x.get("truncated")]
+    res = {"kind": "measured: %d generic reasoning tasks (%s), server default sampling, seed %s, thinking at the model's default%s" % (
+        len(tasks), os.path.basename(tasks_path), s.cfg.get("probe_seed"), ", drafting %s" % used if used else ""),
+        "per_prompt": rows, "max_tokens": max([x.get("max_tokens") or cap for x in rows] or [cap]), "first_cap": cap, "runs": runs,
+        "failure": r.get("failure") if not ok else None,
+        "reserve_tokens": max(ok) if ok else None, "median_tokens": statistics.median(ok) if ok else None, "truncated": trunc}
+    log("thinking reserve %s: %s tokens (per task %s)%s" % (t["name"], res["reserve_tokens"], [x["tokens"] for x in rows],
+        "; still at the token cap (a lower bound): %s" % trunc if trunc else ""))
+    return res
 
 
 def reasoning_probe(s, t, bin_dir, base, env, port, wd, feat):
@@ -300,9 +477,9 @@ def reasoning_probe(s, t, bin_dir, base, env, port, wd, feat):
                     r = runtune._chat(srv, q, 1024, {budget_field: b})
                     msg = (r.get("choices") or [{}])[0].get("message") or {}
                     res["%s=%d" % (budget_field, b)] = {"reasoning_chars": len(msg.get("reasoning_content") or ""),
-                                                       "content_chars": len(msg.get("content") or ""),
-                                                       "completion_tokens": (r.get("usage") or {}).get("completion_tokens"),
-                                                       "finish": (r.get("choices") or [{}])[0].get("finish_reason")}
+                                                        "content_chars": len(msg.get("content") or ""),
+                                                        "completion_tokens": (r.get("usage") or {}).get("completion_tokens"),
+                                                        "finish": (r.get("choices") or [{}])[0].get("finish_reason")}
                 except Exception as e:  # noqa: BLE001
                     res["%s=%d" % (budget_field, b)] = {"error": str(e)[:200]}
     thr = s.cfg.get("reasoning_change_frac") or 0.1
@@ -355,15 +532,17 @@ def build_configs(s, name, rec, quant_bpw=None):
     if D:
         best = None
         for k, r in D.items():
-            if k == "no-draft" or not r.get("summary") or not r["summary"].get("decode_tps"):
+            if k.startswith("no-draft") or not r.get("summary") or not r["summary"].get("decode_tps"):
                 continue
             if best is None or r["summary"]["decode_tps"] > D[best]["summary"]["decode_tps"]:
                 best = k
         if best:
-            nd = D["no-draft"].get("summary") or {}
+            # gain and memory against the no-draft run at the same point (a drafter may only fit at a roomier one)
+            ref = D.get(D[best].get("ref") or "no-draft") or {}
+            nd = ref.get("summary") or {}
             gain = D[best]["summary"]["decode_tps"] / nd["decode_tps"] if nd.get("decode_tps") else None
-            extra_vram = (D[best].get("vram_peak_mib") or 0) - (D["no-draft"].get("vram_peak_mib") or 0)
-            draft_opts.append(("on", {"key": best, "gain": gain, "extra_vram_mib": max(0, extra_vram),
+            extra_vram = (D[best].get("vram_peak_mib") or 0) - (ref.get("vram_peak_mib") or 0)
+            draft_opts.append(("on", {"key": best, "gain": gain, "extra_vram_mib": max(0, extra_vram), "point": D[best].get("point"),
                                       "acceptance": D[best]["summary"].get("acceptance"), "agreement": D[best].get("agreement")}))
     vis_opts = [("none", None)]
     V = srv.get("V") or {}
@@ -399,19 +578,27 @@ def build_configs(s, name, rec, quant_bpw=None):
                     "drafting": dv, "draft": dd, "vision": vv, "vision_info": vd,
                     "quality_proxy": {"weights_bpw": quant_bpw, "kv_bits": probe.kv_bits(bp["kv"]), "drafting": dv,
                                       "label": "proxy (weight bits, KV bits, drafting), not an eval score"},
-                    "switches": len(env_nd) + (bp["kv"] != (probe.bench_default(chosen_bin(s), "-ctk") or "f16")) + (dv == "on")})
+                    "switches": len(env_nd) + (bp["kv"] != probe.bench_default(chosen_bin(s), "-ctk")) + (dv == "on")})
     # thinking is switched per request: reserve output room for the largest thinking mode the user approves
     # (requirements.<model>.reasoning_budget), else the longest trace observed in the reasoning probes
     R = (srv.get("R") or {}).get("probes") or {}
+    K = srv.get("K") or {}
     req = (s.cfg.get("requirements") or {}).get(name, {})
     observed = max([p.get("completion_tokens") or 0 for p in R.values() if isinstance(p, dict)] or [0])
-    budget = req.get("reasoning_budget") or observed
+    if req.get("reasoning_budget"):
+        budget, bkind = req["reasoning_budget"], "user budget"
+    elif K.get("reserve_tokens"):
+        budget = K["reserve_tokens"]
+        bkind = "measured: longest of %d reasoning-task generations (stage K)%s" % (
+            len([x for x in K.get("per_prompt", []) if x.get("tokens")]),
+            "; at least: %s hit the %d-token limit" % (", ".join(K["truncated"]), K["max_tokens"]) if K.get("truncated") else "")
+    else:
+        budget, bkind = observed, "longest trace in the short reasoning probes (stage K not run: a lower bound)"
     for c in configs:
         c["input_ctx_thinking_off"] = c["ctx"]
         if budget:
             c["input_ctx_thinking_on"] = max(0, c["ctx"] - budget)
-            c["thinking_reserve"] = {"tokens": budget, "kind": "user budget" if req.get("reasoning_budget") else
-                                     "longest trace observed in the reasoning probes (no budget set)"}
+            c["thinking_reserve"] = {"tokens": budget, "kind": bkind}
     nf = noise_frac(rec)
     bt = read_json(s.state.get("buildtune", "")) or {}
     drift = (((bt.get("decision") or {}).get("noise_rel") or {}).get(name) or {}).get("tg")
@@ -424,8 +611,8 @@ def build_configs(s, name, rec, quant_bpw=None):
             grp = [c for c in configs if (c["drafting"], c["vision"]) == key]
             f = max(grp, key=lambda c: c["decode_tps_short"] or 0)
             if f["ctx"] > sctx:
-                short = dict(f, ctx=sctx, decode_tps_at_ctx=f["decode_tps_short"], speed_kind="measured at short depth" +
-                             ("; x measured draft gain" if f["drafting"] == "on" else ""), ctx_kind="short context (the fixed prompt set's context)")
+                short = dict(f, ctx=sctx, decode_tps_at_ctx=f["decode_tps_short"], speed_kind="measured at short depth"
+                             + ("; x measured draft gain" if f["drafting"] == "on" else ""), ctx_kind="short context (the fixed prompt set's context)")
                 short["input_ctx_thinking_off"] = sctx
                 if f.get("thinking_reserve"):
                     short["input_ctx_thinking_on"] = max(0, sctx - f["thinking_reserve"]["tokens"])
@@ -478,6 +665,7 @@ def pareto_merge(configs, speed_tol, ctx_tol):
                 merged.append(c)
         kept += merged
     # vision on the GPU only stays when it buys something over the CPU placement: a faster image prompt beyond the noise
+
     def img(c):
         return (c.get("vision_info") or {}).get("image_prompt_tps") or 0
     kept2 = []
@@ -602,7 +790,7 @@ def render_ini(selected, recs, model_paths, layer_b, provenance, sep="@"):
         sec = preset_name(c, sep)
         out.append("[%s]" % sec)
         out.append("; %s; quality proxy: weights %s bpw, KV %s bits, drafting %s" % (c["why"], c["quality_proxy"]["weights_bpw"],
-                                                                                    c["quality_proxy"]["kv_bits"], c["drafting"]))
+                                                                                     c["quality_proxy"]["kv_bits"], c["drafting"]))
         out.append("model = %s" % model_paths[c["model"]])
         for com, line in _knob_lines(c, recs[c["model"]], layer_b):
             if com:
@@ -632,13 +820,16 @@ def step_presets(s, targets):
         kept, other, prm = build_configs(s, t["name"], rec, bpw)
         params[t["name"]] = prm
         req = (s.cfg.get("requirements") or {}).get(t["name"], {})
-        if req.get("min_ctx"):
-            low = [c for c in kept if c["ctx"] < req["min_ctx"]]
-            kept = [c for c in kept if c["ctx"] >= req["min_ctx"]]
-            other += [dict(c, dropped="below min_ctx %d" % req["min_ctx"]) for c in low]
-            if not kept:
-                ui.say("%s: no configuration meets min_ctx %d; nearest: %s" % (t["name"], req["min_ctx"],
-                       ", ".join("%s (%d)" % (c["preset"], c["ctx"]) for c in sorted(low, key=lambda c: -c["ctx"])[:2])))
+        floor_ctx = config.min_ctx(s.cfg, t["name"])
+        low = [c for c in kept if c["ctx"] < floor_ctx]
+        kept = [c for c in kept if c["ctx"] >= floor_ctx]
+        if not kept and low:
+            # nothing reaches the floor: keep the longest-context configuration, labelled, so the model stays usable
+            near = max(low, key=lambda c: c["ctx"])
+            low.remove(near)
+            kept = [dict(near, below_min_ctx=floor_ctx)]
+            ui.say("%s: no configuration reaches min_ctx %d; kept the longest, %s (%d tokens)" % (t["name"], floor_ctx, near["preset"], near["ctx"]))
+        other += [dict(c, dropped="below min_ctx %d" % floor_ctx) for c in low]
         for feat, val in req.items():
             if feat in ("drafting",) and val in ("on", "off"):
                 drop = [c for c in kept if c["drafting"] != val]
@@ -686,13 +877,13 @@ def step_presets(s, targets):
         pr = s.cfg.get("priority") or "quality"
         # the model's default when started without a preset: by the user's priority among the approved configurations
         if pr == "context":
-            keyf = lambda c: (-c["ctx"], -(c["decode_tps_at_ctx"] or 0))
+            def keyf(c): return (-c["ctx"], -(c["decode_tps_at_ctx"] or 0))
         elif pr == "speed":
-            keyf = lambda c: (-(c["decode_tps_at_ctx"] or 0), -c["ctx"])
+            def keyf(c): return (-(c["decode_tps_at_ctx"] or 0), -c["ctx"])
         else:
-            keyf = lambda c: (-(c["quality_proxy"]["kv_bits"] or 0), c["drafting"] == "on", -(c["decode_tps_at_ctx"] or 0), -c["ctx"])
-        # a default must be usable: at least the fixed prompt set's context when such a configuration exists
-        floor = recs[name].get("server_ctx") or 0
+            def keyf(c): return (-(c["quality_proxy"]["kv_bits"] or 0), c["drafting"] == "on", -(c["decode_tps_at_ctx"] or 0), -c["ctx"])
+        # a default must be usable: at least the context floor when such a configuration exists
+        floor = config.min_ctx(s.cfg, name)
         usable = [c for c in mine if c["ctx"] >= floor] or mine
         first = sorted(usable, key=keyf)[0]
         h = gguf.read_local(paths[name])
@@ -711,7 +902,9 @@ def step_presets(s, targets):
     bi = _caps.build_info((s.state.get("union_build") or {}).get("bin_dir") or chosen_bin(s))
     tune = {"hardware_fingerprint": prof.get("fingerprint"), "build": bi, "at": now_iso(), "models": {}}
     for name in recs:
+        kk = (recs[name].get("server") or {}).get("K") or {}
         tune["models"][name] = {"sha256": file_sha256_cached(paths[name], s.work), "path": paths[name],
+                                "thinking_reserve": {k: kk.get(k) for k in ("reserve_tokens", "median_tokens", "truncated", "max_tokens", "kind")} if kk else None,
                                 "selected": [c for c in selected if c["model"] == name],
                                 "runtune": (s.state.get("runtune") or {}).get(name)}
     write_json(os.path.join(s.work, "tune.json"), tune)
@@ -740,7 +933,7 @@ def step_router_test(s, targets, rounds=2):
             by_model[c["model"]] = c
     out = {"bin_dir": bin_dir, "ini": pres.get("ini"), "rounds": [], "at": now_iso()}
     quiet.wait_quiet(s.ui, ignore_load=s.cfg.get("ignore_load"), max_wait_s=s.cfg.get("max_wait_s", 1800))
-    with bench.Server(bin_dir, ["--models-preset", pres["ini"], "--models-max", 1, "--no-webui"], port=port,
+    with bench.Server(bin_dir, ["--models-preset", pres["ini"], "--models-max", 1, "--no-webui"], port=port, env={bench.TABLE_ENV: "1"},
                       log_path=os.path.join(s.work, "router", "router.log")) as srv:
         if not srv.ready(timeout=120):
             out["failure"] = srv.failure
@@ -764,8 +957,16 @@ def step_router_test(s, targets, rounds=2):
                 out["rounds"].append({"round": r, "preset": pname, "swap_and_run_s": round(time.time() - t0, 1),
                                       "decode_tps_median": statistics.median(tps) if tps else None,
                                       "tuned_decode_tps_short": c.get("decode_tps_short"), "results": res})
+                from . import store
+                mp = next((t["path"] for t in targets if t["name"] == c["model"]), None)
+                store.event(None, bin_dir, mp, ["--models-preset", pres["ini"], "--models-max", 1, "model=" + pname], {},
+                            {"tool": "llama-server router", "test": "swap+chat", "round": r, "preset": pname,
+                             "prompt_ids": [p["id"] for p in prompts], "sampling": "greedy"},
+                            {"raw": res, "mean": out["rounds"][-1]["decode_tps_median"], "unit": "tok/s (median over prompts)",
+                             "swap_and_run_s": out["rounds"][-1]["swap_and_run_s"]}, ok=bool(tps),
+                            failure=None if tps else "no completed request", log_path=os.path.join(s.work, "router", "router.log"))
                 log("router %s round %d: %s tok/s (tuned %s), %.0f s incl. load" % (pname, r, out["rounds"][-1]["decode_tps_median"],
-                                                                                 c.get("decode_tps_short"), time.time() - t0))
+                                                                                    c.get("decode_tps_short"), time.time() - t0))
     write_json(os.path.join(s.work, "router_test.json"), out)
     s.state["router_test"] = os.path.join(s.work, "router_test.json")
     s.save()
@@ -773,6 +974,34 @@ def step_router_test(s, targets, rounds=2):
 
 
 # ------------------------------------------------------------------------------------------------ phantom validation
+def _validate_one(s, t, rec, best, ph, bin_dir, reps, out):
+    args = (rec.get("placement") or {}).get("args", ["-ngl", "999"]) + ["-fa", "on", "-t", rec.get("threads"),
+                                                                        "-ub", best["ub"], "-ctk", best["kv"], "-ctv", best["kv"]]
+    rows = []
+    if s.cfg.get("phantom_validate_warmup", True):
+        # one unrecorded run first: the first run after a pause measured up to 18% low (clock ramp, file cache)
+        runtune.run_bench(bin_dir, t["path"], args, best.get("env") or {}, os.path.join(s.work, "phantom"),
+                          "%s_warmup" % t["name"], reps=1, prompt=s.cfg["bench_prompt"], gen=s.cfg["bench_gen"], reuse=False)
+    for r in range(reps):
+        # ABBA order, so any drift within the run hits real and phantom alike
+        order = (("real", t["path"]), ("phantom", ph))
+        for kind, f in (order if r % 2 == 0 else order[::-1]):
+            quiet.wait_quiet(s.ui, ignore_load=s.cfg.get("ignore_load"), max_wait_s=s.cfg.get("max_wait_s", 1800))
+            x = runtune.run_bench(bin_dir, f, args, best.get("env") or {}, os.path.join(s.work, "phantom"),
+                                  "%s_%s_%d" % (t["name"], kind, r), reps=3, prompt=s.cfg["bench_prompt"], gen=s.cfg["bench_gen"],
+                                  reuse=False)
+            rows.append(dict(x, kind=kind, rep=r))
+
+    def mean(kind, k):
+        v = [x[k] for x in rows if x["kind"] == kind and x.get(k)]
+        return sum(v) / len(v) if v else None
+    res = {m: {"real": mean("real", m), "phantom": mean("phantom", m)} for m in ("pp", "tg")}
+    for m in res:
+        if res[m]["real"] and res[m]["phantom"]:
+            res[m]["rel_diff"] = round((res[m]["phantom"] - res[m]["real"]) / res[m]["real"], 4)
+    out["models"][t["name"]] = {"at": now_iso(), "settings": args, "rows": rows, "summary": res}
+
+
 def step_validate_phantom(s, targets, reps=2):
     """Phantom (real header, tiled real blocks) vs real file, same build, interleaved, at each model's tuned fast
     settings. Returns the relative speed difference per metric."""
@@ -787,33 +1016,17 @@ def step_validate_phantom(s, targets, reps=2):
         ph = os.path.join(s.work, "phantom", t["name"] + ".phantom.gguf")
         src = gguf.LocalSource(t["path"])
         h = gguf.read_header(src)
-        phantom.write_phantom(src, h, ph, max_bytes=(s.cfg.get("phantom_cap_gib") or 15) * GIB,
-                              min_free_bytes=(s.cfg.get("phantom_min_free_gib") or 10) * GIB)
+        phantom.write_phantom(src, h, ph, s.cfg)
         src.close()
-        args = (rec.get("placement") or {}).get("args", ["-ngl", "999"]) + ["-fa", "on", "-t", rec.get("threads"),
-                                                                           "-ub", best["ub"], "-ctk", best["kv"], "-ctv", best["kv"]]
-        rows = []
-        if s.cfg.get("phantom_validate_warmup", True):
-            # one unrecorded run first: the first run after a pause measured up to 18% low (clock ramp, file cache)
-            runtune.run_bench(bin_dir, t["path"], args, best.get("env") or {}, os.path.join(s.work, "phantom"),
-                              "%s_warmup" % t["name"], reps=1, prompt=s.cfg["bench_prompt"], gen=s.cfg["bench_gen"])
-        for r in range(reps):
-            # ABBA order, so any drift within the run hits real and phantom alike
-            order = (("real", t["path"]), ("phantom", ph))
-            for kind, f in (order if r % 2 == 0 else order[::-1]):
-                quiet.wait_quiet(s.ui, ignore_load=s.cfg.get("ignore_load"), max_wait_s=s.cfg.get("max_wait_s", 1800))
-                x = runtune.run_bench(bin_dir, f, args, best.get("env") or {}, os.path.join(s.work, "phantom"),
-                                      "%s_%s_%d" % (t["name"], kind, r), reps=3, prompt=s.cfg["bench_prompt"], gen=s.cfg["bench_gen"])
-                rows.append(dict(x, kind=kind, rep=r))
-        def mean(kind, k):
-            v = [x[k] for x in rows if x["kind"] == kind and x.get(k)]
-            return sum(v) / len(v) if v else None
-        res = {m: {"real": mean("real", m), "phantom": mean("phantom", m)} for m in ("pp", "tg")}
-        for m in res:
-            if res[m]["real"] and res[m]["phantom"]:
-                res[m]["rel_diff"] = round((res[m]["phantom"] - res[m]["real"]) / res[m]["real"], 4)
-        out["models"][t["name"]] = {"at": now_iso(), "settings": args, "rows": rows, "summary": res}
-        os.remove(ph)
+        from . import store
+        if store.enabled():
+            real, _ = store.model_id(t["path"])
+            store.register_phantom(ph, dict(real, phantom_of=os.path.basename(t["path"])))
+        try:
+            _validate_one(s, t, rec, best, ph, bin_dir, reps, out)
+        finally:
+            if os.path.exists(ph):
+                os.remove(ph)          # right after measuring
     # keep the results of models not in this run (a later run for one model must not drop the others)
     old = read_json(os.path.join(s.work, "phantom_validation.json")) or {}
     for name, x in (old.get("models") or {}).items():
@@ -855,7 +1068,7 @@ def step_hook_test(s, targets):
         logp = os.path.join(s.work, "hooktest", t["name"] + ".log")
         quiet.wait_quiet(s.ui, ignore_load=s.cfg.get("ignore_load"), max_wait_s=s.cfg.get("max_wait_s", 1800))
         res = {"python_fingerprint": "%016x" % fp, "expected": (by_fp.get(fp) or {}).get("label")}
-        with bench.Server(bin_dir, ["-m", t["path"], "--no-webui"], port=port, log_path=logp) as srv:
+        with bench.Server(bin_dir, ["-m", t["path"], "--no-webui"], port=port, env={bench.TABLE_ENV: "1"}, log_path=logp) as srv:
             ok = srv.ready(timeout=600)
             res["ready"] = ok
             if ok:
@@ -873,6 +1086,11 @@ def step_hook_test(s, targets):
         res["applied"] = re.findall(r"common_ext_model_tune_apply:\s+(env [^\n]+|default [^\n]+)", txt)
         res["fingerprints_equal"] = res["cpp_fingerprint"] == res["python_fingerprint"]
         res["picked_right_entry"] = res["matched"] == res["expected"]
+        from . import store
+        store.event(None, bin_dir, t["path"], ["-m", t["path"], "--no-webui"], {}, {"tool": "llama-server", "test": "hook smoke request",
+                    "n_predict": 16, "sampling": "greedy"}, {"mean": res.get("request_tps"), "unit": "tok/s", "applied": res["applied"],
+                    "matched": res["matched"]}, {"vram_peak_mib": res.get("vram_peak_mib")}, ok=bool(res.get("request_tps")),
+                    failure=res.get("request_error"), log_path=logp)
         out["models"][t["name"]] = res
         log("hook %s: matched %s (expected %s), fingerprints equal %s" % (t["name"], res["matched"], res["expected"], res["fingerprints_equal"]))
     write_json(os.path.join(s.work, "hook_test.json"), out)

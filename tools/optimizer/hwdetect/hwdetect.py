@@ -180,7 +180,7 @@ def probe_access():
     rec["groups"] = sorted(grp.getgrgid(g).gr_name for g in os.getgroups() if _grp_ok(g))
     nodes = {}
     for pat in ("/dev/dri/renderD*", "/dev/dri/card*", "/dev/accel/accel*", "/dev/nvidia[0-9]*", "/dev/nvidiactl", "/dev/nvidia-uvm", "/dev/kfd",
-               "/dev/fastrpc-*", "/dev/ion", "/dev/xclmgmt*", "/dev/dri/by-path/*"):
+                "/dev/fastrpc-*", "/dev/ion", "/dev/xclmgmt*", "/dev/dri/by-path/*"):
         for p in sorted(glob.glob(pat)):
             if os.path.islink(p) and "by-path" in p:
                 continue
@@ -256,6 +256,7 @@ def probe_cpu():
         rec["governor"] = read("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
         rec["energy_perf_pref"] = read("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")
         # caches (per cpu0 and one E-core if present)
+
         def caches(c):
             out = []
             for idx in sorted(glob.glob(f"/sys/devices/system/cpu/cpu{c}/cache/index*")):
@@ -883,6 +884,7 @@ def measure_ram(bench_dir, mode, cpu):
         import multiprocessing as mp
         n = min(os.cpu_count() or 1, 16)
         size = 256 << 20
+
         def worker(q):
             a = bytearray(size)
             best = 0.0
@@ -915,6 +917,7 @@ def measure_cpu_dot(bench_dir, cpu, mode):
         return {"available": False, "reason": "cpu_dot binary missing (build with --build-bench) or not Linux"}
     hy = cpu.get("hybrid", {})
     sets = []
+
     def fmt(lst):
         return ",".join(str(c) for c in lst)
     allc = sorted(set(hy.get("p_cores", []) + hy.get("e_cores", []) + hy.get("lp_e_cores", [])))
@@ -1012,6 +1015,7 @@ def measure_ssd(bench_dir, mode, ssd_file, scratch):
         nblk = size // (1 << 20)
         blocks = random.Random(42).sample(range(nblk), min(nblk, 512))
         parts = [blocks[i::8] for i in range(8)]
+
         def w(bl):
             for b in bl:
                 os.pread(fd, 1 << 20, b << 20)

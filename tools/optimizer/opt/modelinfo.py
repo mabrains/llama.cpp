@@ -71,7 +71,7 @@ def kv_spec(arch, akv, n_main, n_layer):
             kinds["full"] += 1
             full += (hkv[il] or 0) * (klen + vlen)
     derived = [k for k, present in (("full_attention_interval", bool(fai)), ("sliding_window_pattern", pat is not None),
-                                     ("head_count_kv per layer", isinstance(akv.get("attention.head_count_kv"), list)))
+                                    ("head_count_kv per layer", isinstance(akv.get("attention.head_count_kv"), list)))
                if present] or ["head_count_kv (uniform)"]
     return dict(kinds=dict(kinds), full_elems=full, swa_elems=swa, window=win, full_layers=kinds.get("full", 0),
                 derived_from=derived, mla="attention.key_length_mla" in akv)

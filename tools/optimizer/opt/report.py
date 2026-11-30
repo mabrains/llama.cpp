@@ -96,6 +96,7 @@ def render(s):
         lines += ["## Build variants measured", "", "Noise (relative, reference measured first and last): `%s`" % json.dumps(dec["noise_rel"]), ""]
         rows = []
         res = bt.get("results") or {}
+
         def ops_sum(v, m):
             return (((res.get(v) or {}).get("models") or {}).get(m) or {}).get("ops_perf", {}).get("sum_us")
         for vid, d in dec["variants"].items():

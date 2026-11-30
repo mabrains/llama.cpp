@@ -21,8 +21,8 @@ import struct
 import time
 import zlib
 
-from . import bench, capabilities, memory, probe, quiet
-from .common import GIB, MIB, TOOL_DIR, TREE_DIR, log, now_iso, write_json
+from . import bench, memory, probe, quiet
+from .common import TOOL_DIR, TREE_DIR, log, now_iso, write_json
 from .gguf import GGML_TYPES
 
 
@@ -65,16 +65,16 @@ def ub_ladder(bin_dir, lowest=64):
     return out
 
 
-def run_bench(bin_dir, model, args, env, work, tag, reps=2, depth=0, prompt=512, gen=128):
+def run_bench(bin_dir, model, args, env, work, tag, reps=2, depth=0, prompt=512, gen=128, reuse=True):
     a = list(args) + ["-p", prompt, "-n", gen, "-r", reps] + (["-d", depth] if depth else [])
-    rows, rec = bench.llama_bench(bin_dir, model, a, env=env, log_path=os.path.join(work, tag + ".log"))
+    rows, rec = bench.llama_bench(bin_dir, model, a, env=env, log_path=os.path.join(work, tag + ".log"), reuse=reuse)
     sm = bench.bench_summary(rows)
     pp = next((x for x in sm if x["test"].startswith("pp")), None)
     tg = next((x for x in sm if x["test"].startswith("tg")), None)
     return {"pp": pp and pp["tok_s"], "pp_sd": pp and pp["stddev"], "tg": tg and tg["tok_s"], "tg_sd": tg and tg["stddev"],
             "vram_peak_mib": rec["vram_peak_mib"], "vram_baseline_mib": rec["vram_baseline_mib"],
             "failure": rec["failure"] if not (rec["failure"] is None and rows) else None if rows else (rec["failure"] or "no output"),
-            "seconds": rec["seconds"], "gpu_power": rec.get("gpu_power"), "depth": depth}
+            "seconds": rec["seconds"], "gpu_power": rec.get("gpu_power"), "depth": depth, "store_ids": rec.get("store_ids")}
 
 
 def base_args(threads, ub, kv, ngl):
@@ -143,7 +143,8 @@ def tune_model(ctx):
     for r in S:
         if r.get("failure"):
             continue
-        rel = lambda a, b: abs(a - b) / b if a and b else 0
+
+        def rel(a, b): return abs(a - b) / b if a and b else 0
         null = abs((r.get("vram_peak_mib") or 0) - (best.get("vram_peak_mib") or 0)) <= vn and \
             rel(r.get("pp"), best.get("pp")) <= 2 * max(0.01, (best.get("pp_sd") or 0) / (best.get("pp") or 1)) and \
             rel(r.get("tg"), best.get("tg")) <= 2 * max(0.01, (best.get("tg_sd") or 0) / (best.get("tg") or 1))
@@ -236,6 +237,7 @@ def _pareto_short(points, prefilter=True):
 def tiny_png(w=64, h=64):
     """A small RGB test image (gradient), as a data URI, to make the server run the vision encoder."""
     raw = b"".join(b"\x00" + bytes([(x * 4) % 256 for x in range(w)] * 3)[:w * 3] for _ in range(h))
+
     def chunk(t, d):
         c = struct.pack(">I", len(d)) + t + d
         return c + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
@@ -260,6 +262,13 @@ def long_document(n_words, seed=7):
     return " ".join(out)
 
 
+def load_reasoning_tasks(cfg):
+    """Generic reasoning tasks for the thinking-reserve measurement (stage K)."""
+    p = cfg.get("reasoning_tasks") or os.path.join(TOOL_DIR, "prompts", "reasoning_tasks.json")
+    with open(p) as f:
+        return json.load(f)["prompts"], p
+
+
 def load_prompts(cfg):
     p = cfg.get("prompt_set") or os.path.join(TOOL_DIR, "prompts", "prompts.json")
     with open(p) as f:
@@ -272,26 +281,49 @@ def load_prompts(cfg):
     return prompts
 
 
-def _chat(srv, messages, n_predict, extra=None):
-    body = {"messages": messages, "max_tokens": n_predict, "temperature": 0, "top_k": 1, "seed": 1, "stream": False}
+def _chat(srv, messages, n_predict, extra=None, sampling="greedy", seed=1, timeout=900):
+    """sampling: greedy (comparisons between runs) or server (the server's default sampling, what users get)."""
+    body = {"messages": messages, "max_tokens": n_predict, "seed": seed, "stream": False}
+    if sampling == "greedy":
+        body.update({"temperature": 0, "top_k": 1})
     body.update(extra or {})
     t0 = time.time()
-    r = srv.post("/v1/chat/completions", body)
+    r = srv.post("/v1/chat/completions", body, timeout=timeout)
     r["_wall_s"] = time.time() - t0
     return r
 
 
-def server_run(bin_dir, model, args, env, prompts, port, logp, n_predict, timeout=900):
-    """Start one server, run the prompt set greedily, return timings per prompt plus peak VRAM."""
+def server_run(bin_dir, model, args, env, prompts, port, logp, n_predict, timeout=900, sampling="greedy", seed=1, reuse=True,
+               load_sensitive=True):
+    """Start one server, run the prompt set (greedy by default), return timings per prompt plus peak VRAM. Each request
+    is stored in the measurement store; a fully stored run (same build, model, args, prompts) is reused.
+    load_sensitive=False: the caller uses only load-independent results (token counts), so a run stored under load is
+    reused on a quiet machine too."""
+    from . import store
+    prompts = [dict(p, n_predict=p.get("n_predict", n_predict)) for p in prompts]
+    if reuse:
+        found = store.server_lookup(bin_dir, model, args, env, prompts, sampling, seed, load_sensitive=load_sensitive)
+        if found:
+            log("reusing %d stored request(s) for %s" % (len(found), os.path.basename(model)))
+            res = [dict((r.get("results") or {}), id=(r.get("workload") or {}).get("prompt_id")) for r in found]
+            rs = found[0].get("resources") or {}
+            out = {"args": [str(a) for a in args], "env": env, "results": res, "vram_peak_mib": rs.get("vram_peak_mib"),
+                   "vram_baseline_mib": rs.get("vram_baseline_mib"), "reused": [r["id"] for r in found], "store_ids": [r["id"] for r in found]}
+            fails = [r for r in found if not (r.get("outcome") or {}).get("ok")]
+            if fails and all(not (r.get("results") or {}).get("predicted_tps") for r in found):
+                out["failure"] = (fails[0].get("outcome") or {}).get("failure")
+            return out
+    mach = store.machine() if store.enabled() else None
     out = {"args": [str(a) for a in args], "env": env, "results": []}
     with bench.Server(bin_dir, ["-m", model] + list(args), env=env, port=port, log_path=logp) as srv:
         if not srv.ready():
             out["failure"] = srv.failure
             out["log_tail"] = srv.log_tail()
+            store.server_record(bin_dir, model, args, env, prompts, sampling, seed, out, logp, mach=mach)
             return out
         for p in prompts:
             try:
-                r = _chat(srv, p["messages"], p.get("n_predict", n_predict), p.get("extra"))
+                r = _chat(srv, p["messages"], p.get("n_predict", n_predict), p.get("extra"), sampling, seed, timeout)
             except Exception as e:  # noqa: BLE001
                 out["results"].append({"id": p["id"], "error": str(e)})
                 if not srv.alive():
@@ -303,19 +335,22 @@ def server_run(bin_dir, model, args, env, prompts, port, logp, n_predict, timeou
             out["results"].append({"id": p["id"], "predicted_n": t.get("predicted_n"), "predicted_tps": t.get("predicted_per_second"),
                                    "prompt_n": t.get("prompt_n"), "prompt_tps": t.get("prompt_per_second"),
                                    "draft_n": t.get("draft_n"), "draft_accepted": t.get("draft_n_accepted"),
-                                   "content": msg.get("content"), "reasoning": msg.get("reasoning_content")})
+                                   "content": msg.get("content"), "reasoning": msg.get("reasoning_content"),
+                                   "finish": (r.get("choices") or [{}])[0].get("finish_reason"),
+                                   "completion_tokens": (r.get("usage") or {}).get("completion_tokens"),
+                                   "wall_s": round(r.get("_wall_s") or 0, 1)})
         out["vram_peak_mib"] = srv.vs.peak() if srv.vs else None
         out["vram_baseline_mib"] = srv.vs.baseline() if srv.vs else None
         if not srv.alive() and not out.get("failure"):
             tail = srv.log_tail(3000)
             out["failure"] = "oom" if "out of memory" in tail.lower() else "server exited"
+    out["store_ids"] = [r["id"] for r in store.server_record(bin_dir, model, args, env, prompts, sampling, seed, out, logp, mach=mach)]
     return out
 
 
 def tokens_agreement(bin_dir, model, a_texts, b_texts):
     """Same-token rate and first divergence between two greedy outputs (tokenized with the model's tokenizer via a
     vocab-only llama-tokenize run). Agreement, not quality."""
-    import subprocess
     res = []
     for a, b in zip(a_texts, b_texts):
         if a is None or b is None:
@@ -371,11 +406,11 @@ def verify_contexts(ctx, rec, points, guarded=None):
         if (r["ub"], r["kv"], tuple(sorted(r["env"].items()))) in done:
             continue
         sl = memory.context_slope(bin_dir, path, list(ngl) + ["-fa", "on", "-ub", r["ub"], "-b", max(r["ub"], 2048),
-                                                              "-ctk", r["kv"], "-ctv", r["kv"]], 4096, 32768)
+                                                              "-ctk", r["kv"], "-ctv", r["kv"]], *ctx["cfg"]["slope_ctx_points"])
         if not sl or not sl["mib_per_token"]:
             continue
         unacc = r.get("unaccounted_mib") or 0
-        room = budget - sl["model_mib"] - sl["compute_mib"] - unacc - (sl["context_mib_at_a"] - sl["mib_per_token"] * 4096)
+        room = budget - sl["model_mib"] - sl["compute_mib"] - unacc - (sl["context_mib_at_a"] - sl["mib_per_token"] * sl["ctx_a"])
         est = int(room / sl["mib_per_token"]) // 256 * 256
         native = ctx["facts"].get("native_ctx") or est
         target = min(est, native)
@@ -412,7 +447,7 @@ def verify_contexts(ctx, rec, points, guarded=None):
         if v and not computed and v["ctx"] >= native:
             native_ok.setdefault(r["kv"], {"point": {k: r[k] for k in ("ub", "kv", "env", "pp", "tg", "vram_peak_mib")}, "verified": v, "native_ctx": native})
         if v and computed:
-            pred = sl["model_mib"] + sl["compute_mib"] + unacc + (sl["context_mib_at_a"] - sl["mib_per_token"] * 4096) + sl["mib_per_token"] * v["ctx"]
+            pred = sl["model_mib"] + sl["compute_mib"] + unacc + (sl["context_mib_at_a"] - sl["mib_per_token"] * sl["ctx_a"]) + sl["mib_per_token"] * v["ctx"]
             v["predicted_peak_at_verified_mib"] = round(pred)
             v["computed_ctx"] = computed
             v["ctx_kind"] = "computed from the dry-run slope and the measured overhead; verified by filling %d tokens" % v["ctx"]

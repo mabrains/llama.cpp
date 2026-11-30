@@ -10,8 +10,7 @@ context, the CUDA pool's scratch for some kernels and allocator slack ("unaccoun
 import os
 import re
 
-from .common import MIB, log, run
-from .gguf import read_header
+from .common import run
 from .phantom import header_bytes
 
 

@@ -67,7 +67,7 @@ class VramSampler:
             return None
         peak = max(p[0] for p in pw)
         busy = [p for p in pw if p[0] >= 0.5 * peak] or pw     # the compute phase, not the model load
-        med = lambda xs: sorted(xs)[len(xs) // 2] if xs else None
+        def med(xs): return sorted(xs)[len(xs) // 2] if xs else None
         return {"power_draw_w_busy_median": med([p[0] for p in busy]), "power_draw_w_peak": peak, "busy_samples": len(busy),
                 "sm_clock_mhz_busy_median": med([p[1] for p in busy if p[1] is not None]),
                 "enforced_power_limit_w": med([p[2] for p in pw if p[2] is not None])}
@@ -113,11 +113,25 @@ def classify_failure(rc, err):
     return "error"
 
 
+# A build with the model-keyed switch table (LLAMA_EXT_MODEL_TUNE) applies the table's switches and defaults to every
+# run whose arguments leave them unset, and cannot tell an explicit value equal to the default from an unset one. A
+# measurement must run exactly the settings it records, so every run the tool starts disables the table unless the
+# caller sets the variable (the hook and router tests set it to 1).
+TABLE_ENV = "LLAMA_EXT_MODEL_TUNE"
+
+
+def run_env(env=None):
+    env2 = dict(os.environ)
+    env2.update(env or {})
+    if TABLE_ENV not in (env or {}):
+        env2[TABLE_ENV] = "0"
+    return env2
+
+
 def run_measured(cmd, env=None, timeout=1800, gpu_index=0, log_path=None):
     """Run one benchmark process alone; return dict(rc, stdout, stderr, seconds, vram_peak_mib, vram_baseline_mib,
     rss_peak_mib, failure)."""
-    env2 = dict(os.environ)
-    env2.update(env or {})
+    env2 = run_env(env)
     t0 = time.time()
     rss = None
     with VramSampler(gpu_index) as vs:
@@ -147,14 +161,23 @@ def run_measured(cmd, env=None, timeout=1800, gpu_index=0, log_path=None):
         with open(log_path, "w") as f:
             f.write("$ " + " ".join(("%s=%s " % kv for kv in (env or {}).items())) + " ".join(cmd) + "\n")
             f.write("# rc=%s seconds=%s vram_peak=%s baseline=%s failure=%s\n" % (rc, res["seconds"], res["vram_peak_mib"],
-                                                                                res["vram_baseline_mib"], res["failure"]))
+                                                                                  res["vram_baseline_mib"], res["failure"]))
             f.write("--- stdout\n" + (out or "") + "\n--- stderr\n" + (err or "")[-20000:] + "\n")
     return res
 
 
 # ------------------------------------------------------------------------------------------------ llama-bench
-def llama_bench(bin_dir, model, args, env=None, timeout=1800, log_path=None):
-    """Run llama-bench with -o jsonl; returns (rows, run_record). rows: one dict per test with avg_ts / stddev_ts."""
+def llama_bench(bin_dir, model, args, env=None, timeout=1800, log_path=None, reuse=True):
+    """Run llama-bench with -o jsonl; returns (rows, run_record). rows: one dict per test with avg_ts / stddev_ts.
+    Every test is stored in the measurement store (opt.store); a stored match is reused unless reuse=False (repeats
+    that measure drift or compare files run again)."""
+    from . import store
+    if reuse:
+        found = store.bench_lookup(bin_dir, model, args, env)
+        if found:
+            log("reusing %d stored measurement(s) for %s %s" % (len(found), os.path.basename(model), " ".join(str(a) for a in args)))
+            return store.bench_from_store(found)
+    mach = store.machine() if store.enabled() else None
     cmd = [os.path.join(bin_dir, "llama-bench"), "-m", model, "-o", "jsonl"] + [str(a) for a in args]
     rec = run_measured(cmd, env=env, timeout=timeout, log_path=log_path)
     rows = []
@@ -168,6 +191,7 @@ def llama_bench(bin_dir, model, args, env=None, timeout=1800, log_path=None):
     # a crash after some tests still yields the rows that finished
     if rec["rc"] != 0 and rows:
         rec["partial"] = True
+    rec["store_ids"] = [r["id"] for r in store.bench_record(bin_dir, model, args, env, rows, rec, log_path, mach=mach)]
     return rows, rec
 
 
@@ -188,6 +212,8 @@ def backend_ops(bin_dir, ops, params_regex=None, mode="test", backend="CUDA0", t
     cmd = [os.path.join(bin_dir, "test-backend-ops"), mode, "-b", backend, "-o", ",".join(ops)]
     if params_regex:
         cmd += ["-p", params_regex]
+    from . import store
+    mach = store.machine() if store.enabled() else None
     rec = run_measured(cmd, timeout=timeout, log_path=log_path)
     txt = (rec["stdout"] or "") + (rec["stderr"] or "")
     clean = re.sub(r"\x1b\[[0-9;]*m", "", txt)
@@ -199,9 +225,18 @@ def backend_ops(bin_dir, ops, params_regex=None, mode="test", backend="CUDA0", t
         for m in re.finditer(r"^\s*(\S+\(.*?\)):\s+(\d+) runs -\s+([\d.]+) us/run.*?([\d.]+) (GFLOPS|TFLOPS|GB/s)", clean, re.M):
             v = float(m.group(4)) * (1000 if m.group(5) == "TFLOPS" else 1)
             perf.append({"case": m.group(1), "us_per_run": float(m.group(3)), "rate": v, "unit": "GB/s" if m.group(5) == "GB/s" else "GFLOPS"})
-    return {"cmd": cmd, "rc": rec["rc"], "passed": sum(a for a, b in passed), "total": sum(b for a, b in passed),
-            "failures": fails[:50], "not_supported_lines": unsupported, "perf": perf, "seconds": rec["seconds"],
-            "ok": rec["rc"] == 0 and not fails and all(a == b for a, b in passed)}
+    out = {"cmd": cmd, "rc": rec["rc"], "passed": sum(a for a, b in passed), "total": sum(b for a, b in passed),
+           "failures": fails[:50], "not_supported_lines": unsupported, "perf": perf, "seconds": rec["seconds"],
+           "ok": rec["rc"] == 0 and not fails and all(a == b for a, b in passed)}
+    if store.enabled():
+        r = store.base_record(None, bin_dir, None, cmd[1:], {}, {"tool": "test-backend-ops", "test": mode, "ops": list(ops),
+                              "params_regex": params_regex, "backend": backend}, log_path=log_path, mach=mach)
+        r["results"] = {"passed": out["passed"], "total": out["total"], "failures": out["failures"], "perf": perf,
+                        "unit": "us/run" if mode == "perf" else "tests", "seconds": rec["seconds"]}
+        r["resources"] = {"vram_peak_mib": rec.get("vram_peak_mib"), "vram_baseline_mib": rec.get("vram_baseline_mib")}
+        r["outcome"] = {"ok": out["ok"], "failure": rec.get("failure"), "error": None if out["ok"] else (fails[:5] or rec.get("failure"))}
+        store.append(r)
+    return out
 
 
 # ------------------------------------------------------------------------------------------------ llama-server
@@ -215,8 +250,7 @@ class Server:
         self.failure = None
 
     def __enter__(self):
-        env2 = dict(os.environ)
-        env2.update(self.env)
+        env2 = run_env(self.env)
         if self.log_path:
             os.makedirs(os.path.dirname(self.log_path), exist_ok=True)
             self.logf = open(self.log_path, "w")

@@ -13,7 +13,6 @@ Decision per speed option, from the measurements only:
   objective weights in the config (decode / prompt), and the union over models is chosen by the smallest weighted
   loss. Conflicts (best for one model, worse for another) are recorded with their measured costs.
 """
-import json
 import math
 import re
 import os
@@ -62,6 +61,11 @@ def ops_check(bin_dir, ops_file, mode="test", log_path=None):
         out["perf"] = perf
         out["sum_us"] = round(sum(p["us"] for p in perf), 1)
     out["ok"] = rec["rc"] == 0 and not out["fail_lines"] and all(a == b for a, b in passed)
+    from . import store
+    store.event(None, bin_dir, None, cmd[1:], {}, {"tool": "test-backend-ops", "test": mode, "test_file": os.path.basename(ops_file)},
+                {"passed": out.get("passed"), "total": out.get("total"), "fail_lines": out["fail_lines"], "perf": out.get("perf"),
+                 "mean": out.get("sum_us"), "unit": "us (sum over the graph's ops)" if mode == "perf" else "tests"},
+                {"vram_peak_mib": rec.get("vram_peak_mib")}, ok=out["ok"], failure=rec.get("failure"), log_path=log_path)
     return out
 
 
@@ -116,14 +120,19 @@ def builtin_check(bin_dir, op_names, facts, kv_types, log_path):
         txt = re.sub(r"\x1b\[[0-9;]*m", "", (rec["stdout"] or "") + (rec["stderr"] or ""))
         passed = [(int(a), int(b)) for a, b in re.findall(r"(\d+)/(\d+) tests passed", txt)]
         out[label] = {"ops": ops, "filter": prm, "rc": rec["rc"], "passed": sum(a for a, _ in passed), "total": sum(b for _, b in passed),
-                      "fails": [l.strip()[:200] for l in txt.splitlines() if "FAIL" in l][:30], "seconds": rec["seconds"],
+                      "fails": [ln.strip()[:200] for ln in txt.splitlines() if "FAIL" in ln][:30], "seconds": rec["seconds"],
                       "not_supported": len(re.findall(r"not supported", txt))}
+        from . import store
+        store.event(None, bin_dir, None, cmd[1:], {}, {"tool": "test-backend-ops", "test": "test", "ops": ops, "filter": prm, "group": label},
+                    {"passed": out[label]["passed"], "total": out[label]["total"], "fails": out[label]["fails"], "unit": "tests"},
+                    {"vram_peak_mib": rec.get("vram_peak_mib")}, ok=rec["rc"] == 0 and not out[label]["fails"], failure=rec.get("failure"),
+                    log_path=log_path.replace(".log", "_%s.log" % label))
     out["ok"] = all(v.get("rc") == 0 and not v.get("fails") for v in out.values() if isinstance(v, dict))
     return out
 
 
-def bench_e2e(bin_dir, model_path, probe_args, reps, log_path, env=None):
-    rows, rec = bench.llama_bench(bin_dir, model_path, probe_args + ["-r", reps], env=env, log_path=log_path)
+def bench_e2e(bin_dir, model_path, probe_args, reps, log_path, env=None, reuse=True):
+    rows, rec = bench.llama_bench(bin_dir, model_path, probe_args + ["-r", reps], env=env, log_path=log_path, reuse=reuse)
     return {"summary": bench.bench_summary(rows), "vram_peak_mib": rec["vram_peak_mib"], "failure": rec["failure"],
             "seconds": rec["seconds"], "gpu_power": rec.get("gpu_power")}
 
@@ -156,11 +165,12 @@ def measure_variant(work, variant, models, ui, cfg):
             names = op_names_from_log(os.path.join(d, "ops_test.log")) or op_names_from_log(os.path.join(d, "ops_perf.log"))
             if names and cfg.get("builtin_op_tests") == "all":
                 r["ops_builtin"] = builtin_check(variant["bin_dir"], names, m.get("facts") or {}, m.get("kv_types"), os.path.join(d, "ops_builtin.log"))
+        # the drift repeat of the reference must run again (reuse would hide the drift it measures)
         r["bench"] = bench_e2e(variant["bin_dir"], m["path"], m["probe_args"], cfg.get("bench_reps", 3),
-                               os.path.join(d, "llama_bench.log"), env=variant.get("env"))
+                               os.path.join(d, "llama_bench.log"), env=variant.get("env"), reuse=not variant.get("always"))
         out["models"][m["name"]] = r
         log("variant %s / %s: %s" % (variant["id"], m["name"],
-                                      ", ".join("%s %.1f" % (s["test"], s["tok_s"]) for s in r["bench"]["summary"]) or r["bench"]["failure"]))
+                                     ", ".join("%s %.1f" % (s["test"], s["tok_s"]) for s in r["bench"]["summary"]) or r["bench"]["failure"]))
     write_json(os.path.join(work, "buildtune", variant["id"] + ".json"), out)
     return out
 
@@ -230,6 +240,7 @@ def decide(results, ref_id, ref_repeat_id=None, weights=None, model_weights=None
             # their results depend on memory layout: those ops are judged by upstream's built-in cases instead
             # and data-movement ops (copies into cache views, row gathers/scatters) cannot be reproduced standalone:
             # the exported-graph check covers compute ops; the built-in cases cover the rest
+
             def graph_fails(rr):
                 return {_case(x) for x in (rr.get("ops_test") or {}).get("fail_lines") or []
                         if "(" in _case(x) and not re.search(r"\bi(8|16|32|64)\[", _case(x))

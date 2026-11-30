@@ -4,12 +4,13 @@ Memory comes from llama.cpp's own dry run (opt.memory); this module only gathers
 profile hwdetect wrote on this machine) and picks the calibration record of the most similar measured model.
 A speed without a calibration is a roofline over the measured bandwidth and is labelled an uncalibrated upper bound.
 """
-from .common import GIB
 
 
 # ------------------------------------------------------------------------------------------------ machine inputs
-def machine(profile, caps=None, margin_frac=0.0):
-    """The measured numbers the estimator may use, plus the user's caps. Missing measurements stay None."""
+def machine(profile, caps=None, margin_frac=0.0, ram=None):
+    """The measured numbers the estimator may use, plus the user's caps. Missing measurements stay None.
+    ram: the RAM budget record (opt.rambudget, read on a quiet machine); the profile's free-RAM snapshot is never used
+    for planning, it may have been taken while another job held memory."""
     caps = caps or {}
     gpu = next((g for g in profile.get("gpus", []) if g.get("vendor") == "NVIDIA"), None)
     gm = (gpu or {}).get("measured") or {}
@@ -35,8 +36,8 @@ def machine(profile, caps=None, margin_frac=0.0):
     if vram_free:
         b = min(vram_free, caps.get("vram_mib") or vram_free)
         m["vram_budget_mib"] = int(b - b * (margin_frac or 0))
-    ram_av = m["ram_available_bytes"] or 0
-    m["ram_budget_bytes"] = min(ram_av, (caps.get("ram_gib") or 1e9) * GIB) if ram_av else None
+    m["ram_budget_bytes"] = (ram or {}).get("budget_bytes")
+    m["ram_budget_source"] = (ram or {}).get("kind") or "not measured (run ram-budget)"
     return m
 
 
@@ -59,6 +60,7 @@ def pick_calibration(calibs, facts):
     if not calibs:
         return None, "none"
     k = calib_key(facts)
+
     def score(c):
         ck = c.get("key") or {}
         return (ck.get("arch") == k["arch"]) * 2 + (ck.get("dom_type") == k["dom_type"]) * 1 + (ck.get("moe") == k["moe"]) * 0.5
