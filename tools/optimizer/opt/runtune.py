@@ -1,0 +1,424 @@
+"""Run-configuration tuning for one model on one build: every number here is measured on this machine.
+
+Stages (each candidate runs alone, one process at a time, with the load tag):
+  A  short llama-bench over (KV type per bit class) x (ubatch ladder from the build default, halving): speed, peak
+     VRAM, failures; the unaccounted VRAM (peak - llama.cpp's own projection) per (ubatch, switches) is learned here
+  S  kernel switches: tristate env switches the backend reads (found in the source) whose name names one of the
+     model's weight types, or that name no type (umbrella switches); each value measured at the best stage-A point
+  C  context limit per configuration: computed from the projection slope and the learned unaccounted VRAM, then
+     verified end to end with llama-bench -d (fills the context); on failure the context is reduced and re-verified
+  D  drafting (when the model has a drafter): llama-server on the fixed prompt set, greedy; tok/s, acceptance, and
+     agreement with the no-draft output (same-token rate, first divergence) - agreement, not quality
+  V  vision (when a projector exists): projector on the GPU vs on the CPU: VRAM taken, image encode time
+  R  reasoning controls: probe requests show which per-request controls the server honours for this model
+"""
+import base64
+import json
+import statistics
+import os
+import re
+import struct
+import time
+import zlib
+
+from . import bench, capabilities, memory, probe, quiet
+from .common import GIB, MIB, TOOL_DIR, TREE_DIR, log, now_iso, write_json
+from .gguf import GGML_TYPES
+
+
+def _bits(t):
+    return probe.kv_bits(t)
+
+
+def tristate_switches(tree=TREE_DIR):
+    """Env switches read through the backend's tristate helper, with where they are read."""
+    import glob
+    out = {}
+    for f in glob.glob(os.path.join(tree, "ggml", "src", "ggml-cuda", "**", "*.cu*"), recursive=True):
+        txt = open(f, errors="replace").read()
+        for m in re.finditer(r'ggml_cuda_env_tristate\("(GGML_CUDA_[A-Z0-9_]+)"\)', txt):
+            out.setdefault(m.group(1), "%s:%d" % (os.path.relpath(f, tree), txt.count("\n", 0, m.start()) + 1))
+    return out
+
+
+def relevant_switches(facts, switches):
+    """Rule: a switch is relevant when its name contains the leading token of one of the model's weight types
+    (e.g. a type 'XYZ1_0' -> token 'XYZ1'), or when it names no weight type at all (an umbrella switch)."""
+    type_tokens = {t.split("_")[0] for t in (facts.get("types") or {})}
+    all_tokens = {v[0].split("_")[0] for v in GGML_TYPES.values()}
+    out = []
+    for name, where in sorted(switches.items()):
+        parts = set(re.split(r"[_]", name.replace("GGML_CUDA_", "")))
+        named = parts & all_tokens
+        if not named or named & type_tokens:
+            out.append({"name": name, "where": where, "why": "names model type %s" % ",".join(sorted(named & type_tokens))
+                        if named else "umbrella switch (names no weight type)"})
+    return out
+
+
+def ub_ladder(bin_dir, lowest=64):
+    ub = int(probe.bench_default(bin_dir, "-ub"))
+    out = []
+    while ub >= lowest:
+        out.append(ub)
+        ub //= 2
+    return out
+
+
+def run_bench(bin_dir, model, args, env, work, tag, reps=2, depth=0, prompt=512, gen=128):
+    a = list(args) + ["-p", prompt, "-n", gen, "-r", reps] + (["-d", depth] if depth else [])
+    rows, rec = bench.llama_bench(bin_dir, model, a, env=env, log_path=os.path.join(work, tag + ".log"))
+    sm = bench.bench_summary(rows)
+    pp = next((x for x in sm if x["test"].startswith("pp")), None)
+    tg = next((x for x in sm if x["test"].startswith("tg")), None)
+    return {"pp": pp and pp["tok_s"], "pp_sd": pp and pp["stddev"], "tg": tg and tg["tok_s"], "tg_sd": tg and tg["stddev"],
+            "vram_peak_mib": rec["vram_peak_mib"], "vram_baseline_mib": rec["vram_baseline_mib"],
+            "failure": rec["failure"] if not (rec["failure"] is None and rows) else None if rows else (rec["failure"] or "no output"),
+            "seconds": rec["seconds"], "gpu_power": rec.get("gpu_power"), "depth": depth}
+
+
+def base_args(threads, ub, kv, ngl):
+    return list(ngl) + ["-fa", "on", "-t", threads, "-ub", ub, "-b", max(ub, 2048), "-ctk", kv, "-ctv", kv]
+
+
+def projection(bin_dir, sparse_or_real, ub, kv, ngl, ctx, extra=()):
+    args = list(ngl) + ["-fa", "on", "-ub", ub, "-b", max(ub, 2048), "-ctk", kv, "-ctv", kv, "-c", ctx] + list(extra)
+    p = memory.project(bin_dir, sparse_or_real, args)
+    d = memory.gpu_device(p)
+    return (p["devices"][d] if d else None), p
+
+
+def tune_model(ctx):
+    """ctx: dict(name, path, facts, bin_dir, profile, cfg, ui, work, budget_mib, ngl, threads, kv_types, drafters,
+    projectors, template, caps). Returns the measured candidate list and the per-stage records."""
+    name, path, bin_dir, work, cfg, ui = ctx["name"], ctx["path"], ctx["bin_dir"], ctx["work"], ctx["cfg"], ctx["ui"]
+    wd = os.path.join(work, "runtune", name)
+    os.makedirs(wd, exist_ok=True)
+    P, G = cfg["bench_prompt"], cfg["bench_gen"]
+    rec = {"model": name, "path": path, "bin_dir": bin_dir, "at": now_iso(), "stages": {}}
+    th, ngl = ctx["threads"], ctx["ngl"]
+
+    def guarded(fn, *a, **k):
+        quiet.wait_quiet(ui, ignore_load=cfg.get("ignore_load"), max_wait_s=cfg.get("max_wait_s", 1800))
+        return fn(*a, **k)
+
+    # ---- stage A
+    A = []
+    for kv in ctx["kv_types"]:
+        for ub in ub_ladder(bin_dir, cfg.get("ub_lowest") or 64):
+            r = guarded(run_bench, bin_dir, path, base_args(th, ub, kv, ngl), {}, wd, "A_ub%d_%s" % (ub, kv), reps=2, prompt=P, gen=G)
+            proj, _ = projection(bin_dir, path, ub, kv, ngl, P + G)
+            if proj and r["vram_peak_mib"] is not None and r["vram_baseline_mib"] is not None and not r["failure"]:
+                r["projected_mib"] = proj["model_mib"] + proj["context_mib"] + proj["compute_mib"]
+                r["unaccounted_mib"] = r["vram_peak_mib"] - r["vram_baseline_mib"] - r["projected_mib"]
+            r.update(ub=ub, kv=kv, env={})
+            A.append(r)
+            log("A %s ub=%d kv=%s: pp %s tg %s peak %s %s" % (name, ub, kv, r["pp"], r["tg"], r["vram_peak_mib"], r["failure"] or ""))
+    rec["stages"]["A"] = A
+    ok = [r for r in A if not r["failure"] and r["tg"]]
+    if not ok:
+        rec["error"] = "no configuration ran"
+        write_json(os.path.join(wd, "runtune.json"), rec)
+        return rec
+    # ---- stage S: switches at the fastest prompt point of the largest-bit KV
+    sw = relevant_switches(ctx["facts"], tristate_switches())
+    rec["switch_candidates"] = sw
+    best = max(ok, key=lambda r: (r["pp"] or 0))
+    S = []
+    for s_ in sw:
+        for val in ("0", "1"):
+            r = guarded(run_bench, bin_dir, path, base_args(th, best["ub"], best["kv"], ngl), {s_["name"]: val}, wd,
+                        "S_%s_%s" % (s_["name"], val), reps=2, prompt=P, gen=G)
+            proj, _ = projection(bin_dir, path, best["ub"], best["kv"], ngl, P + G)
+            if proj and not r["failure"] and r["vram_peak_mib"] is not None:
+                r["projected_mib"] = proj["model_mib"] + proj["context_mib"] + proj["compute_mib"]
+                r["unaccounted_mib"] = r["vram_peak_mib"] - r["vram_baseline_mib"] - r["projected_mib"]
+            r.update(ub=best["ub"], kv=best["kv"], env={s_["name"]: val})
+            S.append(r)
+            log("S %s %s=%s: pp %s tg %s peak %s %s" % (name, s_["name"], val, r["pp"], r["tg"], r["vram_peak_mib"], r["failure"] or ""))
+    rec["stages"]["S"] = S
+    # a switch value whose effect is within the noise (peak VRAM and both speeds) is not carried further
+    nz = rec.setdefault("switch_effects", {})
+    vn = max(1.0, statistics.pstdev([r["vram_peak_mib"] for r in A if r.get("vram_peak_mib")] or [0]))
+    for r in S:
+        if r.get("failure"):
+            continue
+        rel = lambda a, b: abs(a - b) / b if a and b else 0
+        null = abs((r.get("vram_peak_mib") or 0) - (best.get("vram_peak_mib") or 0)) <= vn and \
+            rel(r.get("pp"), best.get("pp")) <= 2 * max(0.01, (best.get("pp_sd") or 0) / (best.get("pp") or 1)) and \
+            rel(r.get("tg"), best.get("tg")) <= 2 * max(0.01, (best.get("tg_sd") or 0) / (best.get("tg") or 1))
+        nz["%s=%s" % next(iter(r["env"].items()))] = "no measurable effect" if null else "effect"
+    # threads: the rule's value against every core, at the best point (decode on a GPU-resident model mostly waits
+    # on the GPU; a measured difference beyond the noise changes the choice)
+    allc = (ctx["profile"].get("cpu") or {}).get("physical_cores") or os.cpu_count()
+    T = []
+    if allc and allc != th:
+        for tv in (th, allc):
+            r = guarded(run_bench, bin_dir, path, base_args(tv, best["ub"], best["kv"], ngl), {}, wd, "T_t%d" % tv, reps=2, prompt=P, gen=G)
+            r.update(threads=tv, ub=best["ub"], kv=best["kv"], env={})
+            T.append(r)
+    rec["stages"]["T"] = T
+    if len(T) == 2 and all(r.get("tg") for r in T):
+        a, b = T
+        noise = max((a.get("tg_sd") or 0) / a["tg"], (b.get("tg_sd") or 0) / b["tg"], 0.005)
+        rec["threads_choice"] = {"rule": th, "all_cores": allc, "tg_rule": a["tg"], "tg_all": b["tg"],
+                                 "chosen": allc if (b["tg"] - a["tg"]) / a["tg"] > 2 * noise else th}
+        th = rec["threads_choice"]["chosen"]
+        ctx["threads"] = th
+    # the switch value that lowers the unaccounted (scratch) VRAM the most is also run across the ubatch ladder:
+    # it moves VRAM from scratch to KV, so it can win at long context while losing at short context
+    saving = []
+    for s_ in sw:
+        rows = [r for r in S if s_["name"] in r["env"] and not r["failure"]]
+        if len(rows) == 2 and all(r.get("unaccounted_mib") is not None for r in rows):
+            lo = min(rows, key=lambda r: r["unaccounted_mib"])
+            hi = max(rows, key=lambda r: r["unaccounted_mib"])
+            saving.append((hi["unaccounted_mib"] - lo["unaccounted_mib"], lo))
+    extra = []
+    noise_mib = max(1.0, statistics.pstdev([r["unaccounted_mib"] for r in A if r.get("unaccounted_mib") is not None] or [0]))
+    if saving:
+        gain, lo = max(saving, key=lambda x: x[0])
+        rec["scratch_switch"] = {"env": lo["env"], "saving_mib": gain, "noise_mib": noise_mib}
+        if gain > noise_mib:
+            for kv in ctx["kv_types"]:
+                for ub in ub_ladder(bin_dir, cfg.get("ub_lowest") or 64):
+                    if kv == best["kv"] and ub == best["ub"]:
+                        continue
+                    r = guarded(run_bench, bin_dir, path, base_args(th, ub, kv, ngl), lo["env"], wd,
+                                "S2_ub%d_%s_%s" % (ub, kv, "_".join("%s%s" % kv2 for kv2 in lo["env"].items())), reps=2, prompt=P, gen=G)
+                    proj, _ = projection(bin_dir, path, ub, kv, ngl, P + G)
+                    if proj and not r["failure"] and r["vram_peak_mib"] is not None:
+                        r["projected_mib"] = proj["model_mib"] + proj["context_mib"] + proj["compute_mib"]
+                        r["unaccounted_mib"] = r["vram_peak_mib"] - r["vram_baseline_mib"] - r["projected_mib"]
+                    r.update(ub=ub, kv=kv, env=dict(lo["env"]))
+                    extra.append(r)
+    rec["stages"]["S2"] = extra
+    points = [r for r in A + S + extra if not r["failure"] and r["tg"]]
+    rec["stages"]["C"] = verify_contexts(ctx, rec, points, guarded)
+    write_json(os.path.join(wd, "runtune.json"), rec)
+    return rec
+
+
+def _pareto_short(points, prefilter=True):
+    """Points not dominated on (prompt speed, decode speed, -unaccounted VRAM, KV bits)."""
+    def key(r):
+        return (r["pp"] or 0, r["tg"] or 0, -(r.get("unaccounted_mib") or 0) - 0.0, _bits(r["kv"]) or 0)
+    out = [] if prefilter else list(points)
+    for r in (points if prefilter else []):
+        k = key(r)
+        dom = False
+        for q in points:
+            if q is r:
+                continue
+            kq = key(q)
+            if all(a >= b for a, b in zip(kq, k)) and any(a > b for a, b in zip(kq, k)):
+                dom = True
+                break
+        if not dom:
+            out.append(r)
+    # per (kv, env): the point with the smallest unaccounted VRAM (longest context) and the fastest prompt point
+    lo, fast = {}, {}
+    for r in out:
+        key2 = (r["kv"], tuple(sorted(r["env"].items())))
+        if key2 not in lo or (r.get("unaccounted_mib") or 0) < (lo[key2].get("unaccounted_mib") or 0):
+            lo[key2] = r
+        if key2 not in fast or (r["pp"] or 0) > (fast[key2]["pp"] or 0):
+            fast[key2] = r
+    sel = []
+    for k, r in lo.items():
+        sel.append(dict(r, _role="longest"))
+        if fast[k] is not r:
+            sel.append(dict(fast[k], _role="fastest"))
+    return sel
+
+
+# ------------------------------------------------------------------------------------------------ server stages
+def tiny_png(w=64, h=64):
+    """A small RGB test image (gradient), as a data URI, to make the server run the vision encoder."""
+    raw = b"".join(b"\x00" + bytes([(x * 4) % 256 for x in range(w)] * 3)[:w * 3] for _ in range(h))
+    def chunk(t, d):
+        c = struct.pack(">I", len(d)) + t + d
+        return c + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + \
+        chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+    return "data:image/png;base64," + base64.b64encode(png).decode()
+
+
+def long_document(n_words, seed=7):
+    """Deterministic synthetic document (inventory-style records) of about n_words words."""
+    import random
+    rnd = random.Random(seed)
+    items = ["copper wire", "steel bolts", "glass panels", "oak planks", "cotton rolls", "solar cells", "brass valves",
+             "clay bricks", "rubber seals", "paper reams", "nylon rope", "zinc plates"]
+    places = ["north depot", "harbour shed", "east yard", "river store", "hill warehouse", "old mill"]
+    out, words = [], 0
+    while words < n_words:
+        it, pl, n = rnd.choice(items), rnd.choice(places), rnd.randint(3, 900)
+        line = "On day %d the %s received %d units of %s, checked by team %s." % (rnd.randint(1, 365), pl, n, it, rnd.choice("ABCDEFG"))
+        out.append(line)
+        words += len(line.split())
+    return " ".join(out)
+
+
+def load_prompts(cfg):
+    p = cfg.get("prompt_set") or os.path.join(TOOL_DIR, "prompts", "prompts.json")
+    with open(p) as f:
+        prompts = json.load(f)["prompts"]
+    for q in prompts:
+        n = q.get("generate_long_document")
+        if n:
+            doc = long_document(n)
+            q["messages"] = [dict(m, content=m["content"].replace("{document}", doc)) for m in q["messages"]]
+    return prompts
+
+
+def _chat(srv, messages, n_predict, extra=None):
+    body = {"messages": messages, "max_tokens": n_predict, "temperature": 0, "top_k": 1, "seed": 1, "stream": False}
+    body.update(extra or {})
+    t0 = time.time()
+    r = srv.post("/v1/chat/completions", body)
+    r["_wall_s"] = time.time() - t0
+    return r
+
+
+def server_run(bin_dir, model, args, env, prompts, port, logp, n_predict, timeout=900):
+    """Start one server, run the prompt set greedily, return timings per prompt plus peak VRAM."""
+    out = {"args": [str(a) for a in args], "env": env, "results": []}
+    with bench.Server(bin_dir, ["-m", model] + list(args), env=env, port=port, log_path=logp) as srv:
+        if not srv.ready():
+            out["failure"] = srv.failure
+            out["log_tail"] = srv.log_tail()
+            return out
+        for p in prompts:
+            try:
+                r = _chat(srv, p["messages"], p.get("n_predict", n_predict), p.get("extra"))
+            except Exception as e:  # noqa: BLE001
+                out["results"].append({"id": p["id"], "error": str(e)})
+                if not srv.alive():
+                    out["failure"] = "server died"
+                    break
+                continue
+            t = r.get("timings") or {}
+            msg = ((r.get("choices") or [{}])[0].get("message") or {})
+            out["results"].append({"id": p["id"], "predicted_n": t.get("predicted_n"), "predicted_tps": t.get("predicted_per_second"),
+                                   "prompt_n": t.get("prompt_n"), "prompt_tps": t.get("prompt_per_second"),
+                                   "draft_n": t.get("draft_n"), "draft_accepted": t.get("draft_n_accepted"),
+                                   "content": msg.get("content"), "reasoning": msg.get("reasoning_content")})
+        out["vram_peak_mib"] = srv.vs.peak() if srv.vs else None
+        out["vram_baseline_mib"] = srv.vs.baseline() if srv.vs else None
+        if not srv.alive() and not out.get("failure"):
+            tail = srv.log_tail(3000)
+            out["failure"] = "oom" if "out of memory" in tail.lower() else "server exited"
+    return out
+
+
+def tokens_agreement(bin_dir, model, a_texts, b_texts):
+    """Same-token rate and first divergence between two greedy outputs (tokenized with the model's tokenizer via a
+    vocab-only llama-tokenize run). Agreement, not quality."""
+    import subprocess
+    res = []
+    for a, b in zip(a_texts, b_texts):
+        if a is None or b is None:
+            res.append(None)
+            continue
+        ta = _tokenize(bin_dir, model, a)
+        tb = _tokenize(bin_dir, model, b)
+        n = min(len(ta), len(tb))
+        first = next((i for i in range(n) if ta[i] != tb[i]), n if len(ta) == len(tb) else n)
+        same = sum(1 for i in range(n) if ta[i] == tb[i])
+        res.append({"tokens": [len(ta), len(tb)], "first_divergence": first, "same_token_rate": round(same / max(1, max(len(ta), len(tb))), 4),
+                    "identical": ta == tb})
+    return res
+
+
+def _tokenize(bin_dir, model, text):
+    import subprocess
+    p = subprocess.run([os.path.join(bin_dir, "llama-tokenize"), "-m", model, "--ids", "--log-disable", "--no-bos", "--stdin"],
+                       input=text, capture_output=True, text=True, timeout=120)
+    m = re.search(r"\[([\d,\s]*)\]", p.stdout or "")
+    return [int(x) for x in m.group(1).split(",") if x.strip()] if m else []
+
+
+def candidates_for_c(points, effects=None):
+    """Per (KV type, switch set): the point with the least unaccounted VRAM (longest context) and the fastest prompt
+    point. No dominance pre-filter: a smaller KV type always buys context, so every KV type gets its own limit.
+    Points whose switches all had no measurable effect in stage S are left out (they repeat the default point)."""
+    eff = effects or {}
+    keep = [p for p in points if not p.get("env") or any(eff.get("%s=%s" % kv) != "no measurable effect" for kv in p["env"].items())]
+    return _pareto_short(keep, prefilter=False)
+
+
+def verify_contexts(ctx, rec, points, guarded=None):
+    """Stage C for every candidate not verified yet: limit computed from the dry-run slope and the measured
+    unaccounted VRAM, then verified by filling the context (time-budgeted; beyond the budget computed and labelled)."""
+    name, path, bin_dir, work, cfg = ctx["name"], ctx["path"], ctx["bin_dir"], ctx["work"], ctx["cfg"]
+    wd = os.path.join(work, "runtune", name)
+    P, G = cfg["bench_prompt"], cfg["bench_gen"]
+    th, ngl = ctx["threads"], ctx["ngl"]
+    if guarded is None:
+        def guarded(fn, *a, **k):
+            quiet.wait_quiet(ctx["ui"], ignore_load=cfg.get("ignore_load"), max_wait_s=cfg.get("max_wait_s", 1800))
+            return fn(*a, **k)
+    done = {(c["point"]["ub"], c["point"]["kv"], tuple(sorted(c["point"]["env"].items()))) for c in (rec["stages"].get("C") or [])}
+    budget = ctx["budget_mib"]
+    C = list(rec["stages"].get("C") or [])
+    native_ok = {}          # KV type -> a point whose fill verified the native context
+    for c in C:
+        v = c.get("verified") or {}
+        if v.get("ctx") and c.get("native_ctx") and v["ctx"] >= c["native_ctx"] and not v.get("computed_ctx"):
+            native_ok[c["point"]["kv"]] = c
+    for r in candidates_for_c(points, rec.get("switch_effects")):
+        if (r["ub"], r["kv"], tuple(sorted(r["env"].items()))) in done:
+            continue
+        sl = memory.context_slope(bin_dir, path, list(ngl) + ["-fa", "on", "-ub", r["ub"], "-b", max(r["ub"], 2048),
+                                                              "-ctk", r["kv"], "-ctv", r["kv"]], 4096, 32768)
+        if not sl or not sl["mib_per_token"]:
+            continue
+        unacc = r.get("unaccounted_mib") or 0
+        room = budget - sl["model_mib"] - sl["compute_mib"] - unacc - (sl["context_mib_at_a"] - sl["mib_per_token"] * 4096)
+        est = int(room / sl["mib_per_token"]) // 256 * 256
+        native = ctx["facts"].get("native_ctx") or est
+        target = min(est, native)
+        # the native context was already verified with this KV type (or a wider one): a point whose computed limit
+        # is also at or above native is capped there without another fill
+        ref = native_ok.get(r["kv"]) or next((c for k, c in native_ok.items() if (_bits(k) or 0) >= (_bits(r["kv"]) or 99)), None)
+        if ref is not None and est >= native:
+            v = dict(ref["verified"], ctx_kind="capped at native context %d; verified by filling it with ub %s, KV %s" %
+                     (native, ref["point"]["ub"], ref["point"]["kv"]), tg=ref["verified"].get("tg"))
+            C.append({"point": {k: r[k] for k in ("ub", "kv", "env", "pp", "tg", "vram_peak_mib")}, "role": r.get("_role"),
+                      "slope_mib_per_token": sl["mib_per_token"], "estimated_ctx": est, "native_ctx": native, "verified": v,
+                      "tries": [], "unaccounted_mib": unacc})
+            log("C %s ub=%d kv=%s env=%s: capped at native %d (computed %d)" % (name, r["ub"], r["kv"], r["env"], native, est))
+            continue
+        budget_s = (cfg.get("verify_budget_s") or 300) / (1.0 if r.get("_role") != "fastest" else 4.0)
+        fill_cap = int((r["pp"] or 1) * budget_s) // 256 * 256
+        computed = None
+        if target - P - G > fill_cap:
+            computed = target
+            target = max(P + G + 256, fill_cap + P + G)
+        v, tries, c = None, [], target
+        for attempt in range(4):
+            if c < P + G + 256:
+                break
+            vr = guarded(run_bench, bin_dir, path, base_args(th, r["ub"], r["kv"], ngl), r["env"], wd,
+                         "C_ub%d_%s_%s_c%d" % (r["ub"], r["kv"], "_".join("%s%s" % kv2 for kv2 in r["env"].items()) or "def", c),
+                         reps=1, depth=c - P - G, prompt=P, gen=G)
+            tries.append({"ctx": c, "failure": vr["failure"], "tg": vr["tg"], "pp": vr["pp"], "vram_peak_mib": vr["vram_peak_mib"]})
+            log("C %s ub=%d kv=%s env=%s ctx=%d: %s tg@depth %s" % (name, r["ub"], r["kv"], r["env"], c, vr["failure"] or "ok", vr["tg"]))
+            if not vr["failure"]:
+                v = dict(vr, ctx=c)
+                break
+            c = int(c * 0.9) // 256 * 256
+        if v and not computed and v["ctx"] >= native:
+            native_ok.setdefault(r["kv"], {"point": {k: r[k] for k in ("ub", "kv", "env", "pp", "tg", "vram_peak_mib")}, "verified": v, "native_ctx": native})
+        if v and computed:
+            pred = sl["model_mib"] + sl["compute_mib"] + unacc + (sl["context_mib_at_a"] - sl["mib_per_token"] * 4096) + sl["mib_per_token"] * v["ctx"]
+            v["predicted_peak_at_verified_mib"] = round(pred)
+            v["computed_ctx"] = computed
+            v["ctx_kind"] = "computed from the dry-run slope and the measured overhead; verified by filling %d tokens" % v["ctx"]
+        elif v:
+            v["ctx_kind"] = "verified by filling the context"
+        C.append({"point": {k: r[k] for k in ("ub", "kv", "env", "pp", "tg", "vram_peak_mib")}, "role": r.get("_role"),
+                  "slope_mib_per_token": sl["mib_per_token"], "estimated_ctx": est, "native_ctx": native, "verified": v,
+                  "tries": tries, "unaccounted_mib": unacc})
+    return C

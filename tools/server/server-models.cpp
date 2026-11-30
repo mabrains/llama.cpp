@@ -1246,6 +1246,13 @@ void server_models::load(const std::string & name, const load_options & opts) {
         std::vector<std::string> child_args = inst.meta.args; // copy
         std::vector<std::string> child_env  = base_env; // copy
         child_env.push_back(std::string(SERVER_ENV_ROUTER_PORT) + "=" + std::to_string(base_params.port));
+#ifdef LLAMA_EXT_MODEL_TUNE
+        // per-preset environment ("env.GGML_* = value" keys): ggml toggles that have no CLI flag
+        for (const auto & [env_name, env_value] : inst.meta.preset.env) {
+            set_child_env(child_env, env_name, env_value);
+            SRV_INF("  env %s=%s\n", env_name.c_str(), env_value.c_str());
+        }
+#endif
 
         if (opts.role == SERVER_ROLE_DOWNLOAD) {
             inst.meta.status = SERVER_MODEL_STATUS_DOWNLOADING;

@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+# machine-specific outputs never belong in the tree
+work/
+*.profile.json
+profile*.json
+tune.json
+presets.ini
+model_tune_table.inc

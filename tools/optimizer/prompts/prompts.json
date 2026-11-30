@@ -1,0 +1,14 @@
+{
+  "about": "Fixed prompt set for drafter speed and acceptance. Acceptance depends on the text, so the set mixes kinds. Greedy decoding. The long document is generated at run time (deterministic) to the requested length.",
+  "prompts": [
+    {"id": "chat", "n_predict": 192,
+     "messages": [{"role": "user", "content": "Explain to a new colleague, in a few short paragraphs, why the sky looks blue during the day and red at sunset."}]},
+    {"id": "code", "n_predict": 256,
+     "messages": [{"role": "user", "content": "Write a Python function that parses a CSV file of (date, amount) rows, groups the amounts by month, and returns a dict month -> total. Include type hints and a short docstring."}]},
+    {"id": "tool_call", "n_predict": 160,
+     "messages": [{"role": "system", "content": "You can call the tool get_weather(city: str, unit: 'C' | 'F'). Answer with a JSON object {\"tool\": ..., \"arguments\": {...}} when a tool is needed."},
+                  {"role": "user", "content": "What is the weather in Cairo right now, in Celsius?"}]},
+    {"id": "long_document", "n_predict": 160, "generate_long_document": 3000,
+     "messages": [{"role": "user", "content": "{document}\n\nSummarise the document above in five bullet points, then name the item with the highest count."}]}
+  ]
+}

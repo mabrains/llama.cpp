@@ -1,3 +1,6 @@
+#ifdef LLAMA_EXT_MODEL_TUNE
+#include "ext/model-tune.h"
+#endif
 #include "server-connect.h"
 #include "server-context.h"
 #include "server-http.h"
@@ -118,6 +121,10 @@ static server_role_type server_role_detect(const common_params & params, server_
 // adjust the params for the role; returns false on a configuration error
 static bool server_prepare_params(common_params & params, server_role_type role_type) {
     if (role_type != SERVER_ROLE_ROUTER) {
+#ifdef LLAMA_EXT_MODEL_TUNE
+        // tuned switches for this model before the server checks and resolves its own settings (batch, slots, KV)
+        common_ext_model_tune_apply(params);
+#endif
         // validate batch size for embeddings
         // embeddings require all tokens to be processed in a single ubatch
         // see https://github.com/ggml-org/llama.cpp/issues/12836

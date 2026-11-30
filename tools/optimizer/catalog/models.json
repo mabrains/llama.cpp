@@ -1,0 +1,1479 @@
+{
+ "about": "Starting list of Hugging Face model ids. Facts under 'cache' were read on the given date and are re-checked live by the optimizer before use.",
+ "models": [
+  {
+   "hf_repo": "Agnes-AI/Agnes-2.5-Pro-Theta",
+   "gguf_repos": [],
+   "cache": {
+    "license": "apache-2.0",
+    "gated": false,
+    "gguf_quant_files": {},
+    "gguf_licenses": {},
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "allenai/Olmo-3.1-32B-Instruct",
+   "gguf_repos": [
+    "unsloth/Olmo-3.1-32B-Instruct-GGUF"
+   ],
+   "cache": {
+    "arch": "olmo2",
+    "native_ctx": 65536,
+    "n_layer": 64,
+    "license": "apache-2.0",
+    "gated": false,
+    "gguf_quant_files": {
+     "unsloth/Olmo-3.1-32B-Instruct-GGUF": 26
+    },
+    "gguf_licenses": {
+     "unsloth/Olmo-3.1-32B-Instruct-GGUF": "apache-2.0"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "baidu/ERNIE-5.5-Flash-Preview",
+   "gguf_repos": [
+    "Xylolabs/ERNIE-5.5-Flash-Preview-GGUF",
+    "midagedev/ERNIE-5.5-Flash-Preview-GGUF"
+   ],
+   "cache": {
+    "arch": "ernie5_5",
+    "native_ctx": 1048576,
+    "n_layer": 43,
+    "n_expert": 512,
+    "n_expert_used": 10,
+    "license": "apache-2.0",
+    "gated": false,
+    "gguf_quant_files": {
+     "Xylolabs/ERNIE-5.5-Flash-Preview-GGUF": 6,
+     "midagedev/ERNIE-5.5-Flash-Preview-GGUF": 1
+    },
+    "gguf_licenses": {
+     "Xylolabs/ERNIE-5.5-Flash-Preview-GGUF": "apache-2.0",
+     "midagedev/ERNIE-5.5-Flash-Preview-GGUF": null
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "CohereLabs/command-a-plus-05-2026-bf16",
+   "gguf_repos": [
+    "bartowski/command-a-plus-05-2026-GGUF"
+   ],
+   "cache": {
+    "arch": "cohere2moe",
+    "native_ctx": 200000,
+    "n_layer": 32,
+    "n_expert": 128,
+    "n_expert_used": 8,
+    "license": "apache-2.0",
+    "gated": false,
+    "gguf_quant_files": {
+     "bartowski/command-a-plus-05-2026-GGUF": 26
+    },
+    "gguf_licenses": {
+     "bartowski/command-a-plus-05-2026-GGUF": "apache-2.0"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "CohereLabs/North-Mini-Code-1.0",
+   "gguf_repos": [
+    "unsloth/North-Mini-Code-1.0-GGUF"
+   ],
+   "cache": {
+    "arch": "cohere2moe",
+    "native_ctx": 500000,
+    "n_layer": 49,
+    "n_expert": 128,
+    "n_expert_used": 8,
+    "license": "apache-2.0",
+    "gated": false,
+    "gguf_quant_files": {
+     "unsloth/North-Mini-Code-1.0-GGUF": 22
+    },
+    "gguf_licenses": {
+     "unsloth/North-Mini-Code-1.0-GGUF": "apache-2.0"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "deepseek-ai/DeepSeek-V4-Pro-0813",
+   "gguf_repos": [
+    "unsloth/DeepSeek-V4-Pro-0813-GGUF"
+   ],
+   "cache": {
+    "arch": "deepseek4",
+    "native_ctx": 1048576,
+    "n_layer": 61,
+    "n_expert": 384,
+    "n_expert_used": 6,
+    "license": "mit",
+    "gated": false,
+    "gguf_quant_files": {
+     "unsloth/DeepSeek-V4-Pro-0813-GGUF": 2
+    },
+    "gguf_licenses": {
+     "unsloth/DeepSeek-V4-Pro-0813-GGUF": "mit"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+   "gguf_repos": [
+    "unsloth/DeepSeek-V4.1-Flash-1017-GGUF"
+   ],
+   "cache": {
+    "arch": "deepseek41",
+    "native_ctx": 1048576,
+    "n_layer": 40,
+    "n_expert": 384,
+    "n_expert_used": 6,
+    "license": "mit",
+    "gated": false,
+    "gguf_quant_files": {
+     "unsloth/DeepSeek-V4.1-Flash-1017-GGUF": 9
+    },
+    "gguf_licenses": {
+     "unsloth/DeepSeek-V4.1-Flash-1017-GGUF": "mit"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "google/gemma-4-12B-it",
+   "gguf_repos": [
+    "unsloth/gemma-4-12b-it-GGUF"
+   ],
+   "cache": {
+    "arch": "gemma4",
+    "native_ctx": 262144,
+    "n_layer": 48,
+    "license": "apache-2.0",
+    "gated": false,
+    "gguf_quant_files": {
+     "unsloth/gemma-4-12b-it-GGUF": 21
+    },
+    "gguf_licenses": {
+     "unsloth/gemma-4-12b-it-GGUF": "apache-2.0"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "google/gemma-4-26B-A4B-it",
+   "gguf_repos": [
+    "unsloth/gemma-4-26B-A4B-it-GGUF"
+   ],
+   "cache": {
+    "arch": "gemma4",
+    "native_ctx": 262144,
+    "n_layer": 30,
+    "n_expert": 128,
+    "n_expert_used": 8,
+    "license": "apache-2.0",
+    "gated": false,
+    "gguf_quant_files": {
+     "unsloth/gemma-4-26B-A4B-it-GGUF": 21
+    },
+    "gguf_licenses": {
+     "unsloth/gemma-4-26B-A4B-it-GGUF": "apache-2.0"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "google/gemma-4-31B-it",
+   "gguf_repos": [
+    "unsloth/gemma-4-31B-it-GGUF"
+   ],
+   "cache": {
+    "arch": "gemma4",
+    "native_ctx": 262144,
+    "n_layer": 60,
+    "license": "apache-2.0",
+    "gated": false,
+    "gguf_quant_files": {
+     "unsloth/gemma-4-31B-it-GGUF": 22
+    },
+    "gguf_licenses": {
+     "unsloth/gemma-4-31B-it-GGUF": "apache-2.0"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "google/gemma-4-E2B-it",
+   "gguf_repos": [
+    "unsloth/gemma-4-E2B-it-GGUF"
+   ],
+   "cache": {
+    "arch": "gemma4",
+    "native_ctx": 131072,
+    "n_layer": 35,
+    "license": "apache-2.0",
+    "gated": false,
+    "gguf_quant_files": {
+     "unsloth/gemma-4-E2B-it-GGUF": 21
+    },
+    "gguf_licenses": {
+     "unsloth/gemma-4-E2B-it-GGUF": "apache-2.0"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "google/gemma-4-E4B-it",
+   "gguf_repos": [
+    "unsloth/gemma-4-E4B-it-GGUF"
+   ],
+   "cache": {
+    "arch": "gemma4",
+    "native_ctx": 131072,
+    "n_layer": 42,
+    "license": "apache-2.0",
+    "gated": false,
+    "gguf_quant_files": {
+     "unsloth/gemma-4-E4B-it-GGUF": 21
+    },
+    "gguf_licenses": {
+     "unsloth/gemma-4-E4B-it-GGUF": "apache-2.0"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "ibm-granite/granite-4.2-30b",
+   "gguf_repos": [
+    "ibm-granite/granite-4.2-30b-GGUF"
+   ],
+   "cache": {
+    "arch": "granite",
+    "native_ctx": 131072,
+    "n_layer": 64,
+    "license": "apache-2.0",
+    "gated": false,
+    "gguf_quant_files": {
+     "ibm-granite/granite-4.2-30b-GGUF": 15
+    },
+    "gguf_licenses": {
+     "ibm-granite/granite-4.2-30b-GGUF": "apache-2.0"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "ibm-granite/granite-4.2-8b",
+   "gguf_repos": [
+    "ibm-granite/granite-4.2-8b-GGUF"
+   ],
+   "cache": {
+    "arch": "granite",
+    "native_ctx": 131072,
+    "n_layer": 40,
+    "license": "apache-2.0",
+    "gated": false,
+    "gguf_quant_files": {
+     "ibm-granite/granite-4.2-8b-GGUF": 15
+    },
+    "gguf_licenses": {
+     "ibm-granite/granite-4.2-8b-GGUF": "apache-2.0"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "IFM/K2-Horizon-0.9B",
+   "gguf_repos": [
+    "IFM/K2-Horizon-0.9B-GGUF",
+    "bartowski/K2-Horizon-0.9B-GGUF"
+   ],
+   "cache": {
+    "arch": "k2-horizon",
+    "native_ctx": 131072,
+    "n_layer": 28,
+    "n_expert": 0,
+    "n_expert_used": 0,
+    "license": "apache-2.0",
+    "gated": false,
+    "gguf_quant_files": {
+     "bartowski/K2-Horizon-0.9B-GGUF": 22,
+     "IFM/K2-Horizon-0.9B-GGUF": 6
+    },
+    "gguf_licenses": {
+     "IFM/K2-Horizon-0.9B-GGUF": null,
+     "bartowski/K2-Horizon-0.9B-GGUF": "apache-2.0"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "IFM/K2-Horizon-3.7B",
+   "gguf_repos": [
+    "IFM/K2-Horizon-3.7B-GGUF",
+    "bartowski/K2-Horizon-3.7B-GGUF"
+   ],
+   "cache": {
+    "arch": "k2-horizon",
+    "native_ctx": 524288,
+    "n_layer": 36,
+    "n_expert": 0,
+    "n_expert_used": 0,
+    "license": "apache-2.0",
+    "gated": false,
+    "gguf_quant_files": {
+     "bartowski/K2-Horizon-3.7B-GGUF": 22,
+     "IFM/K2-Horizon-3.7B-GGUF": 6
+    },
+    "gguf_licenses": {
+     "IFM/K2-Horizon-3.7B-GGUF": null,
+     "bartowski/K2-Horizon-3.7B-GGUF": "apache-2.0"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "IFM/K2-Horizon-32B",
+   "gguf_repos": [
+    "IFM/K2-Horizon-32B-GGUF",
+    "bartowski/K2-Horizon-32B-GGUF"
+   ],
+   "cache": {
+    "arch": "k2-horizon",
+    "native_ctx": 524288,
+    "n_layer": 64,
+    "n_expert": 0,
+    "n_expert_used": 0,
+    "license": "apache-2.0",
+    "gated": false,
+    "gguf_quant_files": {
+     "bartowski/K2-Horizon-32B-GGUF": 25,
+     "IFM/K2-Horizon-32B-GGUF": 6
+    },
+    "gguf_licenses": {
+     "IFM/K2-Horizon-32B-GGUF": null,
+     "bartowski/K2-Horizon-32B-GGUF": "apache-2.0"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "IFM/K2-Horizon-375B-A23B",
+   "gguf_repos": [
+    "bartowski/K2-Horizon-375B-A23B-GGUF"
+   ],
+   "cache": {
+    "arch": "k2-horizon",
+    "native_ctx": 524288,
+    "n_layer": 61,
+    "n_expert": 192,
+    "n_expert_used": 8,
+    "license": "apache-2.0",
+    "gated": false,
+    "gguf_quant_files": {
+     "bartowski/K2-Horizon-375B-A23B-GGUF": 24
+    },
+    "gguf_licenses": {
+     "bartowski/K2-Horizon-375B-A23B-GGUF": "apache-2.0"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "IFM/K2-Horizon-7B",
+   "gguf_repos": [
+    "IFM/K2-Horizon-7B-GGUF",
+    "bartowski/K2-Horizon-7B-GGUF"
+   ],
+   "cache": {
+    "arch": "k2-horizon",
+    "native_ctx": 524288,
+    "n_layer": 36,
+    "n_expert": 0,
+    "n_expert_used": 0,
+    "license": "apache-2.0",
+    "gated": false,
+    "gguf_quant_files": {
+     "bartowski/K2-Horizon-7B-GGUF": 22,
+     "IFM/K2-Horizon-7B-GGUF": 6
+    },
+    "gguf_licenses": {
+     "IFM/K2-Horizon-7B-GGUF": null,
+     "bartowski/K2-Horizon-7B-GGUF": "apache-2.0"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "IFM/K2-Horizon-MoVA-36B-A4B",
+   "gguf_repos": [
+    "IFM/K2-Horizon-MoVA-36B-A4B-GGUF",
+    "bartowski/K2-Horizon-MoVA-36B-A4B-GGUF"
+   ],
+   "cache": {
+    "arch": "k2-horizon",
+    "native_ctx": 524288,
+    "n_layer": 48,
+    "n_expert": 100,
+    "n_expert_used": 8,
+    "license": "apache-2.0",
+    "gated": false,
+    "gguf_quant_files": {
+     "bartowski/K2-Horizon-MoVA-36B-A4B-GGUF": 24,
+     "IFM/K2-Horizon-MoVA-36B-A4B-GGUF": 6
+    },
+    "gguf_licenses": {
+     "IFM/K2-Horizon-MoVA-36B-A4B-GGUF": null,
+     "bartowski/K2-Horizon-MoVA-36B-A4B-GGUF": "apache-2.0"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "inclusionAI/Ling-3.1-flash-1019",
+   "gguf_repos": [
+    "bartowski/Ling-3.1-flash-1019-GGUF"
+   ],
+   "cache": {
+    "arch": "bailingmoe3",
+    "native_ctx": 262144,
+    "n_layer": 73,
+    "n_expert": 512,
+    "n_expert_used": 8,
+    "license": "mit",
+    "gated": false,
+    "gguf_quant_files": {
+     "bartowski/Ling-3.1-flash-1019-GGUF": 24
+    },
+    "gguf_licenses": {
+     "bartowski/Ling-3.1-flash-1019-GGUF": "mit"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "inclusionAI/Ling-3.2-air",
+   "gguf_repos": [
+    "bartowski/Ling-3.2-air-GGUF"
+   ],
+   "cache": {
+    "arch": "bailingmoe3",
+    "native_ctx": 262144,
+    "n_layer": 43,
+    "n_expert": 512,
+    "n_expert_used": 8,
+    "license": "mit",
+    "gated": false,
+    "gguf_quant_files": {
+     "bartowski/Ling-3.2-air-GGUF": 26
+    },
+    "gguf_licenses": {
+     "bartowski/Ling-3.2-air-GGUF": "mit"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "jdopensource/JoyAI-VL-Interaction-Preview",
+   "gguf_repos": [
+    "Nasa1423/JoyAI-VL-Interaction-Preview-IQ4_NL-GGUF"
+   ],
+   "cache": {
+    "arch": "qwen3vl",
+    "native_ctx": 262144,
+    "n_layer": 36,
+    "license": "apache-2.0",
+    "gated": false,
+    "gguf_quant_files": {
+     "Nasa1423/JoyAI-VL-Interaction-Preview-IQ4_NL-GGUF": 1
+    },
+    "gguf_licenses": {
+     "Nasa1423/JoyAI-VL-Interaction-Preview-IQ4_NL-GGUF": "apache-2.0"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "LGAI-EXAONE/EXAONE-4.5-33B",
+   "gguf_repos": [
+    "LGAI-EXAONE/EXAONE-4.5-33B-GGUF"
+   ],
+   "cache": {
+    "arch": "exaone4",
+    "native_ctx": 262144,
+    "n_layer": 65,
+    "license": "other",
+    "gated": false,
+    "gguf_quant_files": {
+     "LGAI-EXAONE/EXAONE-4.5-33B-GGUF": 6
+    },
+    "gguf_licenses": {
+     "LGAI-EXAONE/EXAONE-4.5-33B-GGUF": "other"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "LGAI-EXAONE/K-EXAONE-2.0-750B-A37B",
+   "gguf_repos": [
+    "midagedev/K-EXAONE-2.0-750B-A37B-GGUF"
+   ],
+   "cache": {
+    "arch": "exaone-moe",
+    "native_ctx": 262144,
+    "n_layer": 79,
+    "n_expert": 256,
+    "n_expert_used": 8,
+    "license": "apache-2.0",
+    "gated": false,
+    "gguf_quant_files": {
+     "midagedev/K-EXAONE-2.0-750B-A37B-GGUF": 2
+    },
+    "gguf_licenses": {
+     "midagedev/K-EXAONE-2.0-750B-A37B-GGUF": "apache-2.0"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "LiquidAI/LFM2-24B-A2B",
+   "gguf_repos": [
+    "LiquidAI/LFM2-24B-A2B-GGUF"
+   ],
+   "cache": {
+    "arch": "lfm2moe",
+    "native_ctx": 128000,
+    "n_layer": 40,
+    "n_expert": 64,
+    "n_expert_used": 4,
+    "license": "other",
+    "gated": false,
+    "gguf_quant_files": {
+     "LiquidAI/LFM2-24B-A2B-GGUF": 7
+    },
+    "gguf_licenses": {
+     "LiquidAI/LFM2-24B-A2B-GGUF": "other"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "LiquidAI/LFM2.5-8B-A1B",
+   "gguf_repos": [
+    "unsloth/LFM2.5-8B-A1B-GGUF"
+   ],
+   "cache": {
+    "arch": "lfm2moe",
+    "native_ctx": 128000,
+    "n_layer": 24,
+    "n_expert": 32,
+    "n_expert_used": 4,
+    "license": "other",
+    "gated": false,
+    "gguf_quant_files": {
+     "unsloth/LFM2.5-8B-A1B-GGUF": 22
+    },
+    "gguf_licenses": {
+     "unsloth/LFM2.5-8B-A1B-GGUF": "other"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "LiquidAI/LFM3-1.7B",
+   "gguf_repos": [
+    "LiquidAI/LFM3-1.7B-GGUF",
+    "bartowski/LFM3-1.7B-GGUF"
+   ],
+   "cache": {
+    "arch": "lfm3",
+    "native_ctx": 262144,
+    "n_layer": 24,
+    "license": "other",
+    "gated": false,
+    "gguf_quant_files": {
+     "LiquidAI/LFM3-1.7B-GGUF": 8,
+     "bartowski/LFM3-1.7B-GGUF": 22
+    },
+    "gguf_licenses": {
+     "LiquidAI/LFM3-1.7B-GGUF": "other",
+     "bartowski/LFM3-1.7B-GGUF": null
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "LiquidAI/LFM3-VL-2B",
+   "gguf_repos": [
+    "LiquidAI/LFM3-VL-2B-GGUF",
+    "bartowski/LFM3-VL-2B-GGUF"
+   ],
+   "cache": {
+    "arch": "lfm3",
+    "native_ctx": 128000,
+    "n_layer": 24,
+    "license": "other",
+    "gated": false,
+    "gguf_quant_files": {
+     "LiquidAI/LFM3-VL-2B-GGUF": 8,
+     "bartowski/LFM3-VL-2B-GGUF": 22
+    },
+    "gguf_licenses": {
+     "LiquidAI/LFM3-VL-2B-GGUF": "other",
+     "bartowski/LFM3-VL-2B-GGUF": null
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "meta-models/Muse-Glimmer-30B",
+   "gguf_repos": [
+    "unsloth/Muse-Glimmer-30B-GGUF"
+   ],
+   "cache": {
+    "arch": "muse-glimmer",
+    "native_ctx": 131072,
+    "n_layer": 52,
+    "license": "apache-2.0",
+    "gated": false,
+    "gguf_quant_files": {
+     "unsloth/Muse-Glimmer-30B-GGUF": 15
+    },
+    "gguf_licenses": {
+     "unsloth/Muse-Glimmer-30B-GGUF": "apache-2.0"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "meta-models/Muse-Spark-Open-816B-A42B",
+   "cache": {
+    "gated": "manual",
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "MiniMaxAI/MiniMax-M3",
+   "gguf_repos": [
+    "unsloth/MiniMax-M3-GGUF"
+   ],
+   "cache": {
+    "arch": "minimax-m3",
+    "native_ctx": 1048576,
+    "n_layer": 60,
+    "n_expert": 128,
+    "n_expert_used": 4,
+    "license": "other",
+    "gated": false,
+    "gguf_quant_files": {
+     "unsloth/MiniMax-M3-GGUF": 22
+    },
+    "gguf_licenses": {
+     "unsloth/MiniMax-M3-GGUF": "other"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "MiniMaxAI/MiniMax-M3.1-Flash",
+   "gguf_repos": [
+    "unsloth/MiniMax-M3.1-Flash-GGUF"
+   ],
+   "cache": {
+    "arch": "minimax-m3",
+    "native_ctx": 1048576,
+    "n_layer": 60,
+    "n_expert": 128,
+    "n_expert_used": 4,
+    "license": "other",
+    "gated": false,
+    "gguf_quant_files": {
+     "unsloth/MiniMax-M3.1-Flash-GGUF": 8
+    },
+    "gguf_licenses": {
+     "unsloth/MiniMax-M3.1-Flash-GGUF": "other"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "mistralai/Mistral-Large-4-1T-A52B",
+   "gguf_repos": [
+    "unsloth/Mistral-Large-4-1T-A52B-GGUF"
+   ],
+   "cache": {
+    "arch": "mistral-large4",
+    "native_ctx": 1048576,
+    "n_layer": 72,
+    "n_expert": 128,
+    "n_expert_used": 4,
+    "license": "other",
+    "gated": false,
+    "gguf_quant_files": {
+     "unsloth/Mistral-Large-4-1T-A52B-GGUF": 11
+    },
+    "gguf_licenses": {
+     "unsloth/Mistral-Large-4-1T-A52B-GGUF": "other"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "mistralai/Mistral-Medium-3.5-128B",
+   "gguf_repos": [
+    "unsloth/Mistral-Medium-3.5-128B-GGUF"
+   ],
+   "cache": {
+    "arch": "mistral3",
+    "native_ctx": 262144,
+    "n_layer": 88,
+    "license": "other",
+    "gated": false,
+    "gguf_quant_files": {
+     "unsloth/Mistral-Medium-3.5-128B-GGUF": 24
+    },
+    "gguf_licenses": {
+     "unsloth/Mistral-Medium-3.5-128B-GGUF": "other"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "mistralai/Mistral-Small-4-119B-2603",
+   "gguf_repos": [
+    "unsloth/Mistral-Small-4-119B-2603-GGUF"
+   ],
+   "cache": {
+    "arch": "mistral4",
+    "native_ctx": 1048576,
+    "n_layer": 36,
+    "n_expert": 128,
+    "n_expert_used": 4,
+    "license": "apache-2.0",
+    "gated": false,
+    "gguf_quant_files": {
+     "unsloth/Mistral-Small-4-119B-2603-GGUF": 23
+    },
+    "gguf_licenses": {
+     "unsloth/Mistral-Small-4-119B-2603-GGUF": "apache-2.0"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "moonshotai/Kimi-K3",
+   "gguf_repos": [
+    "unsloth/Kimi-K3-GGUF"
+   ],
+   "cache": {
+    "arch": "kimi-k3",
+    "native_ctx": 1048576,
+    "n_layer": 93,
+    "n_expert": 896,
+    "n_expert_used": 16,
+    "license": "other",
+    "gated": false,
+    "gguf_quant_files": {
+     "unsloth/Kimi-K3-GGUF": 9
+    },
+    "gguf_licenses": {
+     "unsloth/Kimi-K3-GGUF": "other"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "moonshotai/Kimi-K3.1-Pro",
+   "gguf_repos": [
+    "KarLexAI/Kimi-K3.1-Pro-GGUF",
+    "danielhanchen/Kimi-K3.1-Pro-GGUF-Preliminary",
+    "unsloth/Kimi-K3-GGUF"
+   ],
+   "cache": {
+    "arch": "kimi-k3",
+    "native_ctx": 1048576,
+    "n_layer": 93,
+    "n_expert": 896,
+    "n_expert_used": 16,
+    "license": "other",
+    "gated": false,
+    "gguf_quant_files": {
+     "danielhanchen/Kimi-K3.1-Pro-GGUF-Preliminary": 2,
+     "unsloth/Kimi-K3-GGUF": 9,
+     "KarLexAI/Kimi-K3.1-Pro-GGUF": 3
+    },
+    "gguf_licenses": {
+     "KarLexAI/Kimi-K3.1-Pro-GGUF": null,
+     "danielhanchen/Kimi-K3.1-Pro-GGUF-Preliminary": null,
+     "unsloth/Kimi-K3-GGUF": "other"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "Nanbeige/Nanbeige4.3-33B",
+   "gguf_repos": [
+    "bartowski/Nanbeige_Nanbeige4.3-33B-GGUF"
+   ],
+   "cache": {
+    "arch": "llama",
+    "native_ctx": 524288,
+    "n_layer": 52,
+    "license": "apache-2.0",
+    "gated": false,
+    "gguf_quant_files": {
+     "bartowski/Nanbeige_Nanbeige4.3-33B-GGUF": 25
+    },
+    "gguf_licenses": {
+     "bartowski/Nanbeige_Nanbeige4.3-33B-GGUF": "apache-2.0"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16",
+   "gguf_repos": [
+    "unsloth/Nemotron-3-Nano-30B-A3B-GGUF"
+   ],
+   "cache": {
+    "arch": "nemotron_h_moe",
+    "native_ctx": 1048576,
+    "n_layer": 52,
+    "n_expert": 128,
+    "n_expert_used": 6,
+    "license": "other",
+    "gated": false,
+    "gguf_quant_files": {
+     "unsloth/Nemotron-3-Nano-30B-A3B-GGUF": 23
+    },
+    "gguf_licenses": {
+     "unsloth/Nemotron-3-Nano-30B-A3B-GGUF": "other"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16",
+   "gguf_repos": [
+    "unsloth/NVIDIA-Nemotron-3-Nano-4B-GGUF"
+   ],
+   "cache": {
+    "arch": "nemotron_h",
+    "native_ctx": 1048576,
+    "n_layer": 42,
+    "license": "other",
+    "gated": false,
+    "gguf_quant_files": {
+     "unsloth/NVIDIA-Nemotron-3-Nano-4B-GGUF": 22
+    },
+    "gguf_licenses": {
+     "unsloth/NVIDIA-Nemotron-3-Nano-4B-GGUF": "other"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16",
+   "gguf_repos": [
+    "unsloth/NVIDIA-Nemotron-3-Ultra-550B-A55B-GGUF"
+   ],
+   "cache": {
+    "arch": "nemotron_h_moe",
+    "native_ctx": 1048576,
+    "n_layer": 108,
+    "n_expert": 512,
+    "n_expert_used": 22,
+    "license": "other",
+    "gated": false,
+    "gguf_quant_files": {
+     "unsloth/NVIDIA-Nemotron-3-Ultra-550B-A55B-GGUF": 22
+    },
+    "gguf_licenses": {
+     "unsloth/NVIDIA-Nemotron-3-Ultra-550B-A55B-GGUF": "other"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16",
+   "gguf_repos": [
+    "nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF",
+    "unsloth/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-GGUF"
+   ],
+   "cache": {
+    "arch": "nemotron_h_moe",
+    "native_ctx": 262144,
+    "n_layer": 88,
+    "n_expert": 496,
+    "n_expert_used": 9,
+    "license": "other",
+    "gated": false,
+    "gguf_quant_files": {
+     "unsloth/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-GGUF": 13,
+     "nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF": 1
+    },
+    "gguf_licenses": {
+     "nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF": null,
+     "unsloth/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-GGUF": "other"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16",
+   "gguf_repos": [
+    "unsloth/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF"
+   ],
+   "cache": {
+    "arch": "nemotron_h_moe",
+    "native_ctx": 1048576,
+    "n_layer": 53,
+    "n_expert": 128,
+    "n_expert_used": 6,
+    "license": "other",
+    "gated": false,
+    "gguf_quant_files": {
+     "unsloth/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF": 18
+    },
+    "gguf_licenses": {
+     "unsloth/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF": "other"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16",
+   "gguf_repos": [
+    "unsloth/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-GGUF"
+   ],
+   "cache": {
+    "arch": "nemotron_h_moe",
+    "native_ctx": 1048576,
+    "n_layer": 89,
+    "n_expert": 512,
+    "n_expert_used": 22,
+    "license": "other",
+    "gated": false,
+    "gguf_quant_files": {
+     "unsloth/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-GGUF": 11
+    },
+    "gguf_licenses": {
+     "unsloth/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-GGUF": "other"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "openai/gpt-oss-120b",
+   "gguf_repos": [
+    "unsloth/gpt-oss-120b-GGUF"
+   ],
+   "cache": {
+    "arch": "gpt-oss",
+    "native_ctx": 131072,
+    "n_layer": 36,
+    "n_expert": 128,
+    "n_expert_used": 4,
+    "license": "apache-2.0",
+    "gated": false,
+    "gguf_quant_files": {
+     "unsloth/gpt-oss-120b-GGUF": 16
+    },
+    "gguf_licenses": {
+     "unsloth/gpt-oss-120b-GGUF": "apache-2.0"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "openbmb/MiniCPM5-2B",
+   "gguf_repos": [
+    "openbmb/MiniCPM5-2B-GGUF"
+   ],
+   "cache": {
+    "arch": "llama",
+    "native_ctx": 131072,
+    "n_layer": 42,
+    "license": "apache-2.0",
+    "gated": false,
+    "gguf_quant_files": {
+     "openbmb/MiniCPM5-2B-GGUF": 3
+    },
+    "gguf_licenses": {
+     "openbmb/MiniCPM5-2B-GGUF": "apache-2.0"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "Qwen/Qwen3-Coder-Next",
+   "gguf_repos": [
+    "unsloth/Qwen3-Coder-Next-GGUF"
+   ],
+   "cache": {
+    "arch": "qwen3next",
+    "native_ctx": 262144,
+    "n_layer": 48,
+    "n_expert": 512,
+    "n_expert_used": 10,
+    "license": "apache-2.0",
+    "gated": false,
+    "gguf_quant_files": {
+     "unsloth/Qwen3-Coder-Next-GGUF": 38
+    },
+    "gguf_licenses": {
+     "unsloth/Qwen3-Coder-Next-GGUF": "apache-2.0"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "Qwen/Qwen3.5-27B",
+   "gguf_repos": [
+    "unsloth/Qwen3.5-27B-GGUF"
+   ],
+   "cache": {
+    "arch": "qwen35",
+    "native_ctx": 262144,
+    "n_layer": 64,
+    "license": "apache-2.0",
+    "gated": false,
+    "gguf_quant_files": {
+     "unsloth/Qwen3.5-27B-GGUF": 22
+    },
+    "gguf_licenses": {
+     "unsloth/Qwen3.5-27B-GGUF": "apache-2.0"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "Qwen/Qwen3.5-35B-A3B",
+   "gguf_repos": [
+    "unsloth/Qwen3.5-35B-A3B-GGUF"
+   ],
+   "cache": {
+    "arch": "qwen35moe",
+    "native_ctx": 262144,
+    "n_layer": 40,
+    "n_expert": 256,
+    "n_expert_used": 8,
+    "license": "apache-2.0",
+    "gated": false,
+    "gguf_quant_files": {
+     "unsloth/Qwen3.5-35B-A3B-GGUF": 24
+    },
+    "gguf_licenses": {
+     "unsloth/Qwen3.5-35B-A3B-GGUF": "apache-2.0"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "Qwen/Qwen3.5-4B",
+   "gguf_repos": [
+    "unsloth/Qwen3.5-4B-GGUF"
+   ],
+   "cache": {
+    "arch": "qwen35",
+    "native_ctx": 262144,
+    "n_layer": 32,
+    "license": "apache-2.0",
+    "gated": false,
+    "gguf_quant_files": {
+     "unsloth/Qwen3.5-4B-GGUF": 22
+    },
+    "gguf_licenses": {
+     "unsloth/Qwen3.5-4B-GGUF": "apache-2.0"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "Qwen/Qwen3.5-9B",
+   "gguf_repos": [
+    "unsloth/Qwen3.5-9B-GGUF"
+   ],
+   "cache": {
+    "arch": "qwen35",
+    "native_ctx": 262144,
+    "n_layer": 32,
+    "license": "apache-2.0",
+    "gated": false,
+    "gguf_quant_files": {
+     "unsloth/Qwen3.5-9B-GGUF": 22
+    },
+    "gguf_licenses": {
+     "unsloth/Qwen3.5-9B-GGUF": "apache-2.0"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "Qwen/Qwen3.6-27B",
+   "gguf_repos": [
+    "unsloth/Qwen3.6-27B-GGUF"
+   ],
+   "cache": {
+    "arch": "qwen35",
+    "native_ctx": 262144,
+    "n_layer": 64,
+    "license": "apache-2.0",
+    "gated": false,
+    "gguf_quant_files": {
+     "unsloth/Qwen3.6-27B-GGUF": 22
+    },
+    "gguf_licenses": {
+     "unsloth/Qwen3.6-27B-GGUF": "apache-2.0"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "Qwen/Qwen3.6-35B-A3B",
+   "gguf_repos": [
+    "unsloth/Qwen3.6-35B-A3B-GGUF"
+   ],
+   "cache": {
+    "arch": "qwen35moe",
+    "native_ctx": 262144,
+    "n_layer": 40,
+    "n_expert": 256,
+    "n_expert_used": 8,
+    "license": "apache-2.0",
+    "gated": false,
+    "gguf_quant_files": {
+     "unsloth/Qwen3.6-35B-A3B-GGUF": 24
+    },
+    "gguf_licenses": {
+     "unsloth/Qwen3.6-35B-A3B-GGUF": "apache-2.0"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "Qwen/Qwen3.8-27B",
+   "gguf_repos": [
+    "unsloth/Qwen3.8-27B-GGUF"
+   ],
+   "cache": {
+    "arch": "qwen35",
+    "native_ctx": 262144,
+    "n_layer": 65,
+    "license": "apache-2.0",
+    "gated": false,
+    "gguf_quant_files": {
+     "unsloth/Qwen3.8-27B-GGUF": 26
+    },
+    "gguf_licenses": {
+     "unsloth/Qwen3.8-27B-GGUF": "apache-2.0"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "Qwen/Qwen3.8-Flash-Next",
+   "cache": {
+    "gated": "auto",
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "reflection/Beam-1.0-501B-A23B",
+   "gguf_repos": [
+    "unsloth/Beam-1.0-501B-A23B-GGUF"
+   ],
+   "cache": {
+    "arch": "beam",
+    "native_ctx": 1048576,
+    "n_layer": 52,
+    "n_expert": 256,
+    "n_expert_used": 8,
+    "license": "apache-2.0",
+    "gated": false,
+    "gguf_quant_files": {
+     "unsloth/Beam-1.0-501B-A23B-GGUF": 12
+    },
+    "gguf_licenses": {
+     "unsloth/Beam-1.0-501B-A23B-GGUF": "apache-2.0"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "skt/A.X-K2",
+   "gguf_repos": [
+    "skt/A.X-K2-GGUF"
+   ],
+   "cache": {
+    "arch": "axk2",
+    "native_ctx": 262144,
+    "n_layer": 61,
+    "n_expert": 256,
+    "n_expert_used": 8,
+    "license": "apache-2.0",
+    "gated": false,
+    "gguf_quant_files": {
+     "skt/A.X-K2-GGUF": 1
+    },
+    "gguf_licenses": {
+     "skt/A.X-K2-GGUF": "apache-2.0"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "stepfun-ai/Step-5-Preview",
+   "gguf_repos": [
+    "L-Alchemyst/Step-5-Preview-GGUF",
+    "smalinin/Step-5-Preview-GGUF"
+   ],
+   "cache": {
+    "arch": "step5",
+    "native_ctx": 1048576,
+    "n_layer": 95,
+    "n_expert": 352,
+    "n_expert_used": 8,
+    "license": "other",
+    "gated": false,
+    "gguf_quant_files": {
+     "L-Alchemyst/Step-5-Preview-GGUF": 2,
+     "smalinin/Step-5-Preview-GGUF": 2
+    },
+    "gguf_licenses": {
+     "L-Alchemyst/Step-5-Preview-GGUF": "other",
+     "smalinin/Step-5-Preview-GGUF": null
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "tencent/Hy4",
+   "gguf_repos": [
+    "AngelSlim/Hy4-GGUF",
+    "Xylolabs/Hy4-GGUF"
+   ],
+   "cache": {
+    "arch": "hy_v4",
+    "native_ctx": 1048576,
+    "n_layer": 78,
+    "n_expert": 256,
+    "n_expert_used": 8,
+    "license": "other",
+    "gated": false,
+    "gguf_quant_files": {
+     "AngelSlim/Hy4-GGUF": 2,
+     "Xylolabs/Hy4-GGUF": 5
+    },
+    "gguf_licenses": {
+     "AngelSlim/Hy4-GGUF": null,
+     "Xylolabs/Hy4-GGUF": null
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "thinkingmachines/Inkling",
+   "gguf_repos": [
+    "unsloth/inkling-GGUF"
+   ],
+   "cache": {
+    "arch": "inkling",
+    "native_ctx": 1048576,
+    "n_layer": 66,
+    "n_expert": 256,
+    "n_expert_used": 6,
+    "license": "apache-2.0",
+    "gated": false,
+    "gguf_quant_files": {
+     "unsloth/inkling-GGUF": 7
+    },
+    "gguf_licenses": {
+     "unsloth/inkling-GGUF": "apache-2.0"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "thinkingmachines/Inkling-2-Mini",
+   "gguf_repos": [
+    "unsloth/Inkling-2-Mini-GGUF"
+   ],
+   "cache": {
+    "arch": "inkling2_loop",
+    "native_ctx": 1048576,
+    "n_layer": 24,
+    "n_expert": 128,
+    "n_expert_used": 8,
+    "license": "apache-2.0",
+    "gated": false,
+    "gguf_quant_files": {
+     "unsloth/Inkling-2-Mini-GGUF": 10
+    },
+    "gguf_licenses": {
+     "unsloth/Inkling-2-Mini-GGUF": "apache-2.0"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "thinkingmachines/Inkling-2-Small",
+   "gguf_repos": [
+    "unsloth/Inkling-2-Small-GGUF"
+   ],
+   "cache": {
+    "arch": "inkling2",
+    "native_ctx": 1048576,
+    "n_layer": 48,
+    "n_expert": 384,
+    "n_expert_used": 8,
+    "license": "apache-2.0",
+    "gated": false,
+    "gguf_quant_files": {
+     "unsloth/Inkling-2-Small-GGUF": 9
+    },
+    "gguf_licenses": {
+     "unsloth/Inkling-2-Small-GGUF": "apache-2.0"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "thinkingmachines/Inkling-Small",
+   "gguf_repos": [
+    "unsloth/Inkling-Small-GGUF"
+   ],
+   "cache": {
+    "arch": "inkling",
+    "native_ctx": 1048576,
+    "n_layer": 42,
+    "n_expert": 256,
+    "n_expert_used": 6,
+    "license": "apache-2.0",
+    "gated": false,
+    "gguf_quant_files": {
+     "unsloth/Inkling-Small-GGUF": 23
+    },
+    "gguf_licenses": {
+     "unsloth/Inkling-Small-GGUF": "apache-2.0"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "XiaomiMiMo/MiMo-V2.6-Flash-RL",
+   "gguf_repos": [
+    "ggml-org/MiMo-V2.6-Flash-RL-GGUF"
+   ],
+   "cache": {
+    "arch": "mimo2",
+    "native_ctx": 1048576,
+    "n_layer": 48,
+    "n_expert": 256,
+    "n_expert_used": 8,
+    "license": "mit",
+    "gated": false,
+    "gguf_quant_files": {
+     "ggml-org/MiMo-V2.6-Flash-RL-GGUF": 2
+    },
+    "gguf_licenses": {
+     "ggml-org/MiMo-V2.6-Flash-RL-GGUF": "mit"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "XiaomiMiMo/MiMo-V2.6-Pro-RL",
+   "gguf_repos": [
+    "ggml-org/MiMo-V2.6-Pro-RL-GGUF"
+   ],
+   "cache": {
+    "arch": "mimo2",
+    "native_ctx": 1048576,
+    "n_layer": 70,
+    "n_expert": 384,
+    "n_expert_used": 8,
+    "license": "mit",
+    "gated": false,
+    "gguf_quant_files": {
+     "ggml-org/MiMo-V2.6-Pro-RL-GGUF": 2
+    },
+    "gguf_licenses": {
+     "ggml-org/MiMo-V2.6-Pro-RL-GGUF": "mit"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "zai-org/GLM-4.7-Flash",
+   "gguf_repos": [
+    "unsloth/GLM-4.7-Flash-GGUF"
+   ],
+   "cache": {
+    "arch": "deepseek2",
+    "native_ctx": 202752,
+    "n_layer": 47,
+    "n_expert": 64,
+    "n_expert_used": 4,
+    "license": "mit",
+    "gated": false,
+    "gguf_quant_files": {
+     "unsloth/GLM-4.7-Flash-GGUF": 28
+    },
+    "gguf_licenses": {
+     "unsloth/GLM-4.7-Flash-GGUF": "mit"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "zai-org/GLM-5.3",
+   "gguf_repos": [
+    "unsloth/GLM-5.3-GGUF"
+   ],
+   "cache": {
+    "arch": "glm-dsa",
+    "native_ctx": 1048576,
+    "n_layer": 79,
+    "n_expert": 256,
+    "n_expert_used": 8,
+    "license": "other",
+    "gated": false,
+    "gguf_quant_files": {
+     "unsloth/GLM-5.3-GGUF": 12
+    },
+    "gguf_licenses": {
+     "unsloth/GLM-5.3-GGUF": "other"
+    },
+    "read": "2026-11-29"
+   }
+  },
+  {
+   "hf_repo": "zai-org/GLM-5.3-Flash",
+   "gguf_repos": [
+    "unsloth/GLM-5.3-Flash-GGUF"
+   ],
+   "cache": {
+    "arch": "glm5-next",
+    "native_ctx": 1048576,
+    "n_layer": 46,
+    "n_expert": 288,
+    "n_expert_used": 8,
+    "license": "mit",
+    "gated": false,
+    "gguf_quant_files": {
+     "unsloth/GLM-5.3-Flash-GGUF": 12
+    },
+    "gguf_licenses": {
+     "unsloth/GLM-5.3-Flash-GGUF": "mit"
+    },
+    "read": "2026-11-29"
+   }
+  }
+ ]
+}

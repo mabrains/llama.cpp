@@ -149,6 +149,11 @@ option(LLAMA_DSPARK_MARKOV_BLAS "llama-common: use BLAS for dspark Markov resamp
 option(LLAMA_DSPARK_MARKOV_CUDA "llama-common: build CUDA dspark Markov resample" ${GGML_CUDA})
 option(LLAMA_DSPARK_MARKOV_METAL "llama-common: build Metal dspark Markov resample" OFF)
 
+# tools/optimizer layer B: model-keyed tuned switches compiled in from a generated table (default OFF = upstream)
+option(LLAMA_EXT_MODEL_TUNE "llama-common: apply tuned per-model switches from a generated table" OFF)
+set(LLAMA_EXT_MODEL_TUNE_TABLE "${CMAKE_CURRENT_SOURCE_DIR}/common/ext/model-tune-table.inc" CACHE FILEPATH
+    "llama-common: generated model tune table (tools/optimizer); the committed file is an empty stub")
+
 
 # Required for relocatable CMake package
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/build-info.cmake)

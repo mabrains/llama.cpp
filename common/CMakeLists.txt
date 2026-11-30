@@ -241,6 +241,18 @@ if (LLAMA_DSPARK_MARKOV_METAL)
     target_link_libraries(${TARGET} PRIVATE "-framework Metal" "-framework Foundation")
 endif()
 
+if (LLAMA_EXT_MODEL_TUNE)
+    if (NOT EXISTS "${LLAMA_EXT_MODEL_TUNE_TABLE}")
+        message(FATAL_ERROR "LLAMA_EXT_MODEL_TUNE_TABLE not found: ${LLAMA_EXT_MODEL_TUNE_TABLE}")
+    endif()
+    message(STATUS "llama-common: model tune table ${LLAMA_EXT_MODEL_TUNE_TABLE}")
+    target_sources(${TARGET} PRIVATE ext/model-tune.cpp ext/model-tune.h)
+    target_compile_definitions(${TARGET} PUBLIC LLAMA_EXT_MODEL_TUNE)
+    set_source_files_properties(ext/model-tune.cpp PROPERTIES
+        COMPILE_DEFINITIONS "LLAMA_EXT_MODEL_TUNE_TABLE=\"${LLAMA_EXT_MODEL_TUNE_TABLE}\""
+        OBJECT_DEPENDS "${LLAMA_EXT_MODEL_TUNE_TABLE}")
+endif()
+
 target_link_libraries(${TARGET} PUBLIC llama Threads::Threads)
 
 if (CMAKE_SYSTEM_NAME MATCHES "AIX")

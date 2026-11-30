@@ -9,6 +9,9 @@
 
 #include "fit.h"
 #include "log.h"
+#ifdef LLAMA_EXT_MODEL_TUNE
+#include "ext/model-tune.h"
+#endif
 #include "llama.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -1274,6 +1277,10 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
 
 common_init_result::common_init_result(common_params & params, bool model_only) :
     pimpl(new impl{}) {
+#ifdef LLAMA_EXT_MODEL_TUNE
+    // tuned switches for this model file (env toggles + defaults the user did not set), before --fit sizes anything
+    common_ext_model_tune_apply(params);
+#endif
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
 

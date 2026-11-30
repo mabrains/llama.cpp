@@ -22,6 +22,11 @@ struct common_preset {
     // options are stored as common_arg to string mapping, representing CLI arg and its value
     std::map<common_arg, std::string> options;
 
+#ifdef LLAMA_EXT_MODEL_TUNE
+    // "env.NAME = value" keys: environment for this preset's child process (router mode), GGML_* and CUDA_* only
+    std::map<std::string, std::string> env;
+#endif
+
     // convert preset to CLI argument list
     std::vector<std::string> to_args(const std::string & bin_path = "") const;
 

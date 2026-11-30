@@ -88,6 +88,11 @@ std::string common_preset::to_ini() const {
         ss << rm_leading_dashes(opt.args.back()) << " = ";
         ss << espaced_value << "\n";
     }
+#ifdef LLAMA_EXT_MODEL_TUNE
+    for (const auto & [name, value] : env) {
+        ss << "env." << name << " = " << value << "\n";
+    }
+#endif
     ss << "\n";
 
     return ss.str();
@@ -137,6 +142,11 @@ void common_preset::merge(const common_preset & other) {
     for (const auto & [opt, val] : other.options) {
         options[opt] = val; // overwrite existing options
     }
+#ifdef LLAMA_EXT_MODEL_TUNE
+    for (const auto & [name, val] : other.env) {
+        env[name] = val;
+    }
+#endif
 }
 
 void common_preset::apply_to_params(common_params & params, const std::set<std::string> & handled_keys) const {
@@ -314,6 +324,18 @@ common_presets common_preset_context::load_from_ini(const std::filesystem::path 
                     key.c_str()
                 ));
             }
+#ifdef LLAMA_EXT_MODEL_TUNE
+            if (key.rfind("env.", 0) == 0) {
+                const std::string name = key.substr(4);
+                if (name.rfind("GGML_", 0) != 0 && name.rfind("CUDA_", 0) != 0) {
+                    throw std::runtime_error(string_format(
+                        "env key '%s' in preset '%s': only GGML_* and CUDA_* variables can be set per preset",
+                        key.c_str(), preset.name.c_str()));
+                }
+                preset.env[name] = value;
+                continue;
+            }
+#endif
             if (key_to_opt.find(key) != key_to_opt.end()) {
                 const auto & opt = key_to_opt.at(key);
                 if (is_bool_arg(opt)) {
@@ -332,7 +354,11 @@ common_presets common_preset_context::load_from_ini(const std::filesystem::path 
             }
         }
 
+#ifdef LLAMA_EXT_MODEL_TUNE
+        if (preset.name == COMMON_PRESET_DEFAULT_NAME && preset.options.empty() && preset.env.empty()) {
+#else
         if (preset.name == COMMON_PRESET_DEFAULT_NAME && preset.options.empty()) {
+#endif
             continue;
         }
 
