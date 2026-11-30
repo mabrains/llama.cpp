@@ -1223,8 +1223,8 @@ void llama_model_qwen35::graph_mtp::build_chain(const llama_model & model) {
         ggml_build_forward_expand(gf, kvc->cpy_k(ctx0, Kcur, k_idxs, il));
         ggml_build_forward_expand(gf, kvc->cpy_v(ctx0, Vcur, v_idxs, il));
 
-        cur = build_attn_mha(Qcur, kvc->get_k_n(ctx0, il, n_kv_s), kvc->get_v_n(ctx0, il, n_kv_s), nullptr, kq_mask,
-                nullptr, nullptr, nullptr, 0, kq_scale, il, nullptr, nullptr, kvc->get_k_scale(il), kvc->get_v_scale(il));
+        cur = build_attn_mha(Qcur, kvc->get_k_n(ctx0, il, n_kv_s), kvc->get_v_n(ctx0, il, n_kv_s), kq_mask,
+                nullptr, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il, kvc->get_k_scale(il), kvc->get_v_scale(il));
         cb(cur, "kqv_out", il);
         if (inp_attn->self_v_rot[il]) {
             cur = llama_mul_mat_hadamard(ctx0, cur, inp_attn->self_v_rot[il]);
