@@ -81,10 +81,23 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     }
 
     if (!ml.get_arr(LLM_KV_TARGET_LAYERS, target_layer_ids, false)) {
-        throw std::runtime_error("DFlash model requires 'target_layers' in GGUF metadata");
+        throw std::runtime_error("DFlash requires 'target_layers' in GGUF metadata");
+    }
+    if (target_layer_ids.empty()) {
+        throw std::runtime_error("DFlash 'target_layers' is empty");
+    }
+    for (const auto & id : target_layer_ids) {
+        if (id < 0) {
+            throw std::runtime_error(format("DFlash 'target_layers' has a negative entry %d", id));
+        }
     }
 
-    hparams.n_embd_inp_enc_impl = (uint32_t) target_layer_ids.size() * hparams.n_embd;
+    // the cast below must not wrap
+    const uint64_t n_embd_inp_enc = (uint64_t) target_layer_ids.size() * hparams.n_embd;
+    if (n_embd_inp_enc == 0 || n_embd_inp_enc > UINT32_MAX) {
+        throw std::runtime_error("DFlash encoder input width is out of range");
+    }
+    hparams.n_embd_inp_enc_impl = (uint32_t) n_embd_inp_enc;
 
     // AngelSpec DFly fuses the target context once per DRAFT layer, so the encoder emits
     // [n_embd, n_layer] per token instead of a single [n_embd] row. Detected from the fusion
@@ -261,12 +274,7 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
     const int fc_flags = ml->get_tensor_meta("blk.0.ctx_mix.weight") ? TENSOR_NOT_REQUIRED : 0;
 
     fc              = create_tensor(tn(LLM_TENSOR_FC,              "weight"), { n_embd_inp, n_embd }, fc_flags);
-#ifdef LLAMA_EXT_MODEL_TUNE
-    if (ext_gated) {
-        fc_norm = create_tensor(tn(LLM_TENSOR_FC_NORM, "weight"), { n_embd, (int64_t) target_layer_ids.size() },
-                                TENSOR_NOT_REQUIRED);
-    }
-#endif
+    fc_norm         = create_tensor(tn(LLM_TENSOR_FC_NORM,         "weight"), { n_embd, (int64_t) target_layer_ids.size() }, TENSOR_NOT_REQUIRED); // optional per-target-layer norm (before fc)
 
     // DFly replaces the encoder's single hidden_norm with a post-fusion context_norm, so
     // exactly one of the two is present.
@@ -340,18 +348,19 @@ void llama_model_dflash::load_tensors_layers_base() {
         layer.wv = create_tensor(tn(LLM_TENSOR_ATTN_V,   "weight", i), { n_embd, n_embd_v_gqa }, TENSOR_NOT_REQUIRED);
         layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), { n_embd_head_k * n_head, n_embd }, 0);
 
-#ifdef LLAMA_EXT_MODEL_TUNE
-        // a gated drafter has a per-head output gate and no q/k norms (used only when present)
-        if (ext_attn_gate) {
-            layer.wqkv_gate = create_tensor(tn(LLM_TENSOR_ATTN_GATE, "weight", i), { n_embd, n_head }, 0);
+        // optional attention biases (e.g. gpt-oss drafters with attention_bias = true)
+        layer.wq_b = create_tensor(tn(LLM_TENSOR_ATTN_Q,   "bias", i), { n_embd_head_k * n_head }, TENSOR_NOT_REQUIRED);
+        layer.wk_b = create_tensor(tn(LLM_TENSOR_ATTN_K,   "bias", i), { n_embd_k_gqa }, TENSOR_NOT_REQUIRED);
+        if (layer.wv) {
+            layer.wv_b = create_tensor(tn(LLM_TENSOR_ATTN_V,   "bias", i), { n_embd_v_gqa }, TENSOR_NOT_REQUIRED);
         }
-        const int qk_norm_flags = ext_gated ? TENSOR_NOT_REQUIRED : 0;
-        layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), { n_embd_head_k }, qk_norm_flags);
-        layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), { n_embd_head_k }, qk_norm_flags);
-#else
-        layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), { n_embd_head_k }, 0);
-        layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), { n_embd_head_k }, 0);
-#endif
+        layer.wo_b = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "bias", i), { n_embd }, TENSOR_NOT_REQUIRED);
+
+        layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), { n_embd_head_k }, TENSOR_NOT_REQUIRED);
+        layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), { n_embd_head_k }, TENSOR_NOT_REQUIRED);
+
+        // optional head-wise sigmoid gate on the attention output (e.g. Spark DSpark)
+        layer.wqkv_gate = create_tensor(tn(LLM_TENSOR_ATTN_GATE, "weight", i), { n_embd, n_head }, TENSOR_NOT_REQUIRED);
 
         layer.attn_post_norm = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM, "weight", i), { n_embd }, TENSOR_NOT_REQUIRED);
         layer.ffn_post_norm  = create_tensor(tn(LLM_TENSOR_FFN_POST_NORM,  "weight", i), { n_embd }, TENSOR_NOT_REQUIRED);
@@ -401,17 +410,13 @@ static ggml_tensor * build_dflash_context(llm_graph_context & g, const llama_mod
     const int64_t n_embd   = g.n_embd;
     const int64_t n_tokens = inp->ne[1];
 
-#ifdef LLAMA_EXT_MODEL_TUNE
     if (model.fc_norm) {
-        // gated drafter: RMS norm over each target layer's slice of the features, then fc
-        const int64_t n_target = model.fc_norm->ne[1];
-        GGML_ASSERT(n_target * n_embd == inp->ne[0]);
-        ggml_tensor * x =
-            g.build_norm(ggml_reshape_3d(ctx0, inp, n_embd, n_target, n_tokens), model.fc_norm, NULL, LLM_NORM_RMS, -1);
-        inp = ggml_reshape_2d(ctx0, x, n_embd * n_target, n_tokens);
-        g.cb(inp, "fc_norm_out", -1);
+        // optional per-feature RMS norm of each captured target layer before the fusion (upstream #34316)
+        inp = ggml_reshape_3d(ctx0, inp, n_embd, (int64_t) model.target_layer_ids.size(), n_tokens);
+        inp = g.build_norm(inp, model.fc_norm, nullptr, LLM_NORM_RMS, -1);
+        inp = ggml_reshape_2d(ctx0, inp, model.fc->ne[0], n_tokens);
     }
-#endif
+
     ggml_tensor * cur = g.build_lora_mm(model.fc, inp);
     g.cb(cur, "fc_out", -1);
 
@@ -615,19 +620,21 @@ ggml_tensor * llama_model_dflash::graph_base::build_inject() {
         }
 
         ggml_tensor * Kcur = build_lora_mm(layer.wk, ctx_il);
+        if (layer.wk_b) {
+            Kcur = ggml_add(ctx0, Kcur, layer.wk_b);
+        }
         const bool shared_kv = layer.wv == nullptr;
         ggml_tensor * Vcur = shared_kv ? Kcur : build_lora_mm(layer.wv, ctx_il);
+        if (!shared_kv && layer.wv_b) {
+            Vcur = ggml_add(ctx0, Vcur, layer.wv_b);
+        }
 
         Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
         Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
 
-#ifdef LLAMA_EXT_MODEL_TUNE
         if (layer.attn_k_norm) {
             Kcur = build_norm(Kcur, layer.attn_k_norm, NULL, LLM_NORM_RMS, il);
         }
-#else
-        Kcur = build_norm(Kcur, layer.attn_k_norm, NULL, LLM_NORM_RMS, il);
-#endif
         if (shared_kv) {
             Vcur = ggml_rms_norm(ctx0, Vcur, hparams.f_norm_rms_eps);
         }
@@ -793,25 +800,29 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
         }
 
         ggml_tensor * Qcur = build_lora_mm(layer.wq, noise_norm);
+        if (layer.wq_b) {
+            Qcur = ggml_add(ctx0, Qcur, layer.wq_b);
+        }
         ggml_tensor * Kcur = build_lora_mm(layer.wk, noise_norm);
+        if (layer.wk_b) {
+            Kcur = ggml_add(ctx0, Kcur, layer.wk_b);
+        }
         const bool shared_kv = layer.wv == nullptr;
         ggml_tensor * Vcur = shared_kv ? Kcur : build_lora_mm(layer.wv, noise_norm);
+        if (!shared_kv && layer.wv_b) {
+            Vcur = ggml_add(ctx0, Vcur, layer.wv_b);
+        }
 
         Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_tokens);
         Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
         Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
 
-#ifdef LLAMA_EXT_MODEL_TUNE
         if (layer.attn_q_norm) {
             Qcur = build_norm(Qcur, layer.attn_q_norm, NULL, LLM_NORM_RMS, il);
         }
         if (layer.attn_k_norm) {
             Kcur = build_norm(Kcur, layer.attn_k_norm, NULL, LLM_NORM_RMS, il);
         }
-#else
-        Qcur = build_norm(Qcur, layer.attn_q_norm, NULL, LLM_NORM_RMS, il);
-        Kcur = build_norm(Kcur, layer.attn_k_norm, NULL, LLM_NORM_RMS, il);
-#endif
         if (shared_kv) {
             Vcur = ggml_rms_norm(ctx0, Vcur, hparams.f_norm_rms_eps);
         }
@@ -823,30 +834,22 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
         cb(Vcur, "Vcur", il);
 
         // cache-aware, non-causal attention
-#ifdef LLAMA_EXT_MODEL_TUNE
-        // a gated drafter scales each head's attention output by sigmoid(gate . noise_norm) before the output projection
-        ggml_tensor * wo_attn = layer.wqkv_gate ? nullptr : layer.wo;
-        ggml_tensor * cur     = use_iswa ? build_attn(inp_attn_iswa, wo_attn, NULL, Qcur, Kcur, Vcur, nullptr,
-                                                      layer.attn_sinks, nullptr, kq_scale, il) :
-                                           build_attn(inp_attn, wo_attn, NULL, Qcur, Kcur, Vcur, nullptr, layer.attn_sinks,
-                                                      nullptr, kq_scale, il);
+        ggml_tensor * wo   = layer.wqkv_gate ? nullptr : layer.wo;
+        ggml_tensor * wo_b = layer.wqkv_gate ? nullptr : layer.wo_b;
+        ggml_tensor * cur = use_iswa
+            ? build_attn(inp_attn_iswa, wo, wo_b, Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, nullptr, kq_scale, il)
+            : build_attn(inp_attn,      wo, wo_b, Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, nullptr, kq_scale, il);
         if (layer.wqkv_gate) {
             ggml_tensor * gate = ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, noise_norm));
-            cb(gate, "attn_gate", il);
-
-            const int64_t n_tok = cur->ne[1];
-            cur                 = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tok);
-            cur                 = ggml_mul(ctx0, cur, ggml_reshape_3d(ctx0, gate, 1, n_head, n_tok));
-            cur                 = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tok);
-            cb(cur, "attn_gated", il);
-
+            cur = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tokens);
+            gate = ggml_reshape_3d(ctx0, gate, 1, n_head, n_tokens);
+            cur = ggml_mul(ctx0, cur, gate);
+            cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
             cur = build_lora_mm(layer.wo, cur);
+            if (layer.wo_b) {
+                cur = ggml_add(ctx0, cur, layer.wo_b);
+            }
         }
-#else
-        ggml_tensor * cur = use_iswa
-            ? build_attn(inp_attn_iswa, layer.wo, NULL, Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, nullptr, kq_scale, il)
-            : build_attn(inp_attn,      layer.wo, NULL, Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, nullptr, kq_scale, il);
-#endif
 
         if (hparams.f_attn_value_scale != 0.0f) {
             cur = ggml_scale(ctx0, cur, hparams.f_attn_value_scale);

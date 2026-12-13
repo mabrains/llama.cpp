@@ -969,7 +969,8 @@ static void ggml_cuda_mmq_pq2_j128_launch(const mmq_args & args, const int grid,
         const uint3 one_fd             = init_fastdiv_values(1);
         const uint3 ntx_fd             = init_fastdiv_values(ntx);
         mul_mat_q_stream_k_fixup<type, 128, false, GGML_PREC_Q8><<<dim3(grid, 128/32, 1), dim3(32, 4, 1), 0, stream>>>(nullptr, nullptr, args.dst, tmp_fixup, blocks_per_ne00_fd, (int) args.nrows_x, (int) args.ncols_dst,
-            (int) args.nrows_dst, one_fd, (int) args.stride_channel_dst, one_fd, (int) args.stride_sample_dst, ntx_fd);
+            (int) args.nrows_dst, one_fd, (int) args.stride_channel_dst, one_fd, (int) args.stride_sample_dst, ntx_fd,
+            make_uint3(0, 0, 0)); // ntizw.z == 0: the tile order of this kernel (upstream #32921 added JIWZ)
     CUDA_CHECK(cudaGetLastError());
     }
 }
