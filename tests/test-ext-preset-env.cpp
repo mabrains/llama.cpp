@@ -28,11 +28,11 @@ static common_presets load(const std::filesystem::path & path, const std::string
 int main(void) {
     const auto path = std::filesystem::temp_directory_path() / "test-ext-preset-env.ini";
 
-    auto presets = load(path, "[m]\nenv.GGML_CUDA_X = 0\nenv.CUDA_Y = 1\nenv.LLAMA_EXT_DFLASH_GATED = 0\n");
+    auto presets = load(path, "[m]\nenv.GGML_CUDA_X = 0\nenv.CUDA_Y = 1\nenv.LLAMA_EXT_TUNE_TABLE = 0\n");
     const auto & env = presets.at("m").env;
     assert(env.at("GGML_CUDA_X") == "0");
     assert(env.at("CUDA_Y") == "1");
-    assert(env.at("LLAMA_EXT_DFLASH_GATED") == "0");
+    assert(env.at("LLAMA_EXT_TUNE_TABLE") == "0");
 
     bool rejected = false;
     try {

@@ -181,7 +181,9 @@ Run-time switches of an ON build (environment variables, also settable per route
 |---|---|
 | `LLAMA_EXT_MODEL_TUNE=0` | every extension of this tree off: no table lookup, upstream loaders and graphs |
 | `LLAMA_EXT_TUNE_TABLE=0` | only the table lookup off (the optimizer sets it for its own measurements, so a run uses exactly the settings it records) |
-| `LLAMA_EXT_DFLASH_GATED` | gated DFlash drafters, which carry a per-head attention output gate (`attn_gate`) and a per-target-layer norm before `fc` (`fc_norm`) and no q/k norms. Unset or `auto`: on for drafter files that have those tensors, so every other drafter loads and runs as before; `0`: off (the upstream loader rejects such a file). Semantics after XHToken/llama.cpp @ 22c0ae18 (`src/models/dflash.cpp`). Supported for DFlash and DSpark heads on the base backbone with a shared `fc`; other combinations are refused with an error. |
+
+Gated DFlash drafters (Spark2.5 DSpark: a per-head attention output gate and `fc_norm`) load through upstream's
+own dflash loader since upstream #34316; the earlier `LLAMA_EXT_DFLASH_GATED` switch is gone.
 
 ## Hugging Face
 

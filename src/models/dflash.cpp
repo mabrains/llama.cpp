@@ -6,31 +6,6 @@
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
 
-#ifdef LLAMA_EXT_MODEL_TUNE
-#    include <cstdlib>
-#    include <cstring>
-
-// tools/optimizer layer B: gated DFlash drafters, which carry a per-head attention output gate (attn_gate) and an RMS
-// norm per target-layer slice before fc (fc_norm), and no q/k norms. Semantics after XHToken/llama.cpp @ 22c0ae18
-// (src/models/dflash.cpp). Run-time switch, read once per drafter load: LLAMA_EXT_DFLASH_GATED unset or "auto" = on when
-// the drafter has those tensors, "0" = off (the upstream loader); LLAMA_EXT_MODEL_TUNE=0 turns it off as well.
-static bool llama_ext_dflash_gated_allowed() {
-    const char * all = getenv("LLAMA_EXT_MODEL_TUNE");
-    if (all != nullptr && strcmp(all, "0") == 0) {
-        return false;
-    }
-    const char * v = getenv("LLAMA_EXT_DFLASH_GATED");
-    if (v == nullptr || v[0] == '\0' || strcmp(v, "auto") == 0) {
-        return true;
-    }
-    if (strcmp(v, "0") != 0) {
-        LLAMA_LOG_WARN("%s: LLAMA_EXT_DFLASH_GATED=%s is neither 'auto' nor '0': using auto\n", __func__, v);
-        return true;
-    }
-    return false;
-}
-#endif
-
 void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
 
     ml.get_key(LLM_KV_EMBEDDING_SCALE, hparams.f_embedding_scale, false);
@@ -220,29 +195,6 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
                                      "The two draft chains are mutually exclusive; the export is wrong");
         }
     }
-
-#ifdef LLAMA_EXT_MODEL_TUNE
-    {
-        const bool has_gate    = ml->get_tensor_meta("blk.0.attn_gate.weight") != nullptr;
-        const bool has_fc_norm = ml->get_tensor_meta("fc_norm.weight") != nullptr;
-        if ((has_gate || has_fc_norm) && llama_ext_dflash_gated_allowed()) {
-            // implemented for plain DFlash and the DSpark head on the base backbone with a shared fc
-            if (backbone != BACKBONE_BASE || is_dfly || (variant != VARIANT_DFLASH && variant != VARIANT_DSPARK) ||
-                ml->get_tensor_meta("blk.0.ctx_mix.weight") != nullptr) {
-                throw std::runtime_error(
-                    "dflash: a gated drafter (attn_gate / fc_norm) is only supported for DFlash and DSpark "
-                    "drafts on the base backbone with a shared fc; LLAMA_EXT_DFLASH_GATED=0 selects the upstream "
-                    "loader");
-            }
-            ext_gated     = true;
-            ext_attn_gate = has_gate;
-            LLAMA_LOG_INFO(
-                "%s: gated DFlash drafter (LLAMA_EXT_DFLASH_GATED): attention output gate %s, fc_norm %s, q/k norms "
-                "optional\n",
-                __func__, has_gate ? "on" : "off", has_fc_norm ? "on" : "off");
-        }
-    }
-#endif
 
     switch (variant) {
         case VARIANT_DSPARK:   load_tensors_dspark(n_vocab_draft); break;
