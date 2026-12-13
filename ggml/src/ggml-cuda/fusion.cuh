@@ -21,7 +21,7 @@ bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
                                           int                 node_count,
                                           const int *         out_nodes,
                                           int                 out_count,
-                                          bool                is_topk_moe       = false,
+                                          const ggml_tensor * may_alias         = nullptr,
                                           bool                allow_exact_alias = false);
 
 // Prism fusions tried by the graph compute loop before ggml_cuda_try_fuse (see fusion.cu)
