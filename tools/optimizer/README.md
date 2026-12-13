@@ -57,6 +57,9 @@ work directory inside the tree. Nothing it writes belongs in a commit.
 | config `caps` | `{"vram_mib": N, "ram_gib": N}`: the most the deployment may use; plans stay within them (asked in interactive mode) |
 | config `min_ctx` | the planner's context floor (default 16,384): a variant is in the VRAM tier only if it holds this many tokens VRAM-only; also the ranking floor and the floor for run configurations; `requirements.<base or model>.min_ctx` overrides it |
 | config `ram_leave_gib` | RAM to leave for other apps; asked in interactive mode, required in batch mode |
+| config `only_quants` | `{"<repo or base>": ["UD-Q3_K_XL", ...]}`: analyse only these quant groups (each one costs a header read) |
+| config `moe_ctx_targets` | contexts at which a MoE that does not fit in VRAM gets its expert placement planned |
+| config `bin_dir` | llama.cpp `bin/` for the models step's dry runs, e.g. an installed tree (default: this session's union build) |
 | config `disk_floor_gib`, `phantom_reserve_gib` | a phantom may be as large as the model file while free disk stays above floor + reserve; it is deleted right after measuring |
 
 ### Quiet machine
@@ -128,6 +131,15 @@ must pass the quiet check; `--ignore-load` does not apply to this reading), minu
    are not downloaded on phantoms, one at a time (written, measured, deleted): a VRAM-tier variant all on the GPU, a
    larger one at llama.cpp's own fitted VRAM/RAM placement. Those runs calibrate the GPU and the CPU part of the
    estimate for the other variants of the same base model.
+   - **Split GGUFs:** every shard gets its own header-only file, side by side under the shard names, so llama.cpp
+     loads the split model in the dry run.
+   - **MoE models that do not fit in VRAM:** per KV type, the context that fits with every routed expert in RAM
+     (`-cmoe`). At each context of `moe_ctx_targets`, the expert layers that still fit on the GPU (`-ngl 999 -ncmoe
+     <n>`, checked with a dry run of that placement) and the RAM those placements keep resident.
+   - **Speed for these models:** counts only the bytes a token reads: routed experts in the share
+     `expert_used_count / expert_count`. Token and per-layer embedding tables (row lookups, e.g. Qwen4's n-gram
+     table, read lazily from disk) and the MTP layers (loaded only for drafting) are neither resident nor read per
+     token.
 3. **build-options** scans the tree's CMake files and classifies every option: *coverage* (decided by rules from the
    model headers: FlashAttention K/V pairs for the model's head dims, CUDA architectures, drafter support), *speed*
    (decided only by measurement), *size*, or *other*. Unknown options are reported as unclassified.

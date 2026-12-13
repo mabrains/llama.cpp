@@ -310,5 +310,67 @@ class TLoadCheck(unittest.TestCase):
         self.assertTrue(loadcheck._placement_matters({"failure": "exited rc=1", "log_tail": "cudaMalloc failed: out of memory"}))
 
 
+class TSplitMoe(unittest.TestCase):
+    """Split GGUFs and MoE placement in the models step (no GPU, no network)."""
+
+    def test_merge_shards_keeps_each_shard_header(self):
+        with tempfile.TemporaryDirectory() as d:
+            a, b = os.path.join(d, "a.gguf"), os.path.join(d, "b.gguf")
+            tiny_gguf(a, n_vocab=300)
+            tiny_gguf(b, n_vocab=20)
+            ha, hb = gguf.read_local(a), gguf.read_local(b)
+            m = gguf.merge_shards([ha, hb])
+            self.assertEqual(m["shard_files"], [{"data_start": ha["data_start"], "file_size": ha["file_size"]},
+                                                {"data_start": hb["data_start"], "file_size": hb["file_size"]}])
+            self.assertNotEqual(ha["data_start"], hb["data_start"])
+
+    def test_sparse_header_file_per_shard(self):
+        from opt import memory
+
+        class Src:
+            def __init__(self, path):
+                self.b = open(path, "rb").read()
+
+            def read_at(self, off, n):
+                return self.b[off:off + n]
+
+        with tempfile.TemporaryDirectory() as d:
+            a = os.path.join(d, "a.gguf")
+            tiny_gguf(a)
+            h = gguf.read_local(a)
+            out = os.path.join(d, "sparse", "m-00002-of-00002.gguf")
+            memory.sparse_header_file(Src(a), {"data_start": h["data_start"], "file_size": 1 << 30}, out)
+            self.assertEqual(os.path.getsize(out), 1 << 30)
+            with open(out, "rb") as f:
+                self.assertEqual(f.read(h["data_start"]), open(a, "rb").read()[:h["data_start"]])
+
+    def test_placement_bytes_moe(self):
+        from opt import modelsflow as mf
+        t = lambda name, size: [name, [1], 0, 0, size]  # noqa: E731
+        h = {"tensors": [t("token_embd.weight", 1000), t("per_layer_token_embd.weight", 5000), t("output.weight", 300),
+                         t("blk.0.attn_qkv.weight", 100), t("blk.0.ffn_up_exps.weight", 800),
+                         t("blk.1.attn_qkv.weight", 100), t("blk.1.ffn_up_exps.weight", 800),
+                         t("blk.2.nextn.eh_proj.weight", 50), t("blk.2.ffn_up_exps.weight", 800)]}
+        f = {"n_main": 2, "n_expert": 8, "n_expert_used": 2}
+        allg = mf.placement_bytes(h, f, ["-ngl", "999"])
+        self.assertEqual((allg["gpu_resident"], allg["cpu_resident"], allg["lookup"]), (2100, 0, 6000))
+        self.assertAlmostEqual(allg["gpu_read"], 300 + 200 + 1600 * 0.25)
+        cm = mf.placement_bytes(h, f, ["-ngl", "999", "-cmoe"])
+        self.assertEqual((cm["gpu_resident"], cm["cpu_resident"], cm["cpu_routed"]), (500, 1600, 1600))
+        self.assertAlmostEqual(cm["cpu_read"], 400)
+        n1 = mf.placement_bytes(h, f, ["-ngl", "999", "-ncmoe", "1"])
+        self.assertEqual((n1["cpu_routed"], n1["gpu_routed"]), (800, 800))
+        ot = mf.placement_bytes(h, f, ["-ngl", "999", "-ot", '"blk\\.1\\.ffn_(up|down)_exps=CPU"'])
+        self.assertEqual((ot["cpu_routed"], ot["gpu_routed"]), (800, 800))
+        self.assertEqual(mf.placement_bytes(h, f, ["-ngl", "1"])["gpu_resident"], 300)
+
+    def test_tree_pagination_link(self):
+        from opt.hf import API, HF
+        nxt = API + "/api/models/o/r/tree/main?expand=true&recursive=true&limit=50&cursor=abc"
+        self.assertEqual(HF._next_link({"Link": '<%s>; rel="next"' % nxt}), nxt)
+        self.assertIsNone(HF._next_link({"Link": '<https://example.com/x>; rel="next"'}))
+        self.assertIsNone(HF._next_link({}))
+
+
 if __name__ == "__main__":
     unittest.main()

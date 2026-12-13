@@ -138,7 +138,15 @@ class HF:
     def _cache_path(self, url):
         return os.path.join(self.cache_dir, "api", hashlib.sha1(url.encode()).hexdigest()[:24] + ".json")
 
-    def _get_json(self, path, cache=True, params=None):
+    @staticmethod
+    def _next_link(headers):
+        """The rel="next" URL of a paginated API answer (Link header), only on the Hugging Face host."""
+        m = re.search(r'<([^>]+)>\s*;\s*rel="next"', headers.get("Link") or "")
+        return m.group(1) if m and m.group(1).startswith(API + "/") else None
+
+    def _get_json(self, path, cache=True, params=None, paginate=False):
+        """GET a JSON API path. paginate: follow the Link rel="next" pages and join the lists (the tree API answers
+        at most 50 entries per page with expand=true)."""
         url = API + path
         if params:
             url += ("&" if "?" in url else "?") + urllib.parse.urlencode(params, doseq=True)
@@ -156,6 +164,12 @@ class HF:
         try:
             with self._open(urllib.request.Request(url, headers=self._headers(url))) as r:
                 d = json.loads(r.read())
+                nxt = self._next_link(r.headers) if paginate else None
+            while nxt and isinstance(d, list):
+                self.stats["api_calls"] += 1
+                with self._open(urllib.request.Request(nxt, headers=self._headers(nxt))) as r:
+                    d += json.loads(r.read())
+                    nxt = self._next_link(r.headers)
         except HFError as e:
             if cache and e.code in (401, 403, 404):
                 with open(cp, "w") as f:
@@ -174,8 +188,9 @@ class HF:
                                                       "lastModified", "author", "gguf", "safetensors", "createdAt"]})
 
     def tree(self, repo, revision="main"):
+        # every page (an explicit limit also keys the cache apart from older first-page-only answers)
         return self._get_json("/api/models/%s/tree/%s" % (repo, urllib.parse.quote(revision, safe="")),
-                              params={"recursive": "true", "expand": "true"})
+                              params={"recursive": "true", "expand": "true", "limit": 50}, paginate=True)
 
     def search(self, search=None, author=None, filter_tags=None, limit=50, sort="downloads"):
         params = {"limit": limit, "sort": sort, "direction": -1}

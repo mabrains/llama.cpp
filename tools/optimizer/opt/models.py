@@ -249,7 +249,7 @@ class Analyzer:
         key = hashlib.sha1(("%s|%s|%s" % (repo, revision, files[0][0])).encode()).hexdigest()[:20]
         cp = os.path.join(self.hdr_dir, key + ".json")
         h = read_json(cp)
-        if h:
+        if h and (len(files) == 1 or h.get("shard_files")):
             return h
         hs = []
         for path, size, _ in files:

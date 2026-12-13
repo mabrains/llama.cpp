@@ -13,6 +13,7 @@
      presets), ranked by the user's priority (quality proxy / speed / context).
 """
 import os
+import re
 
 from . import capabilities, config, estimate, gguf, memory, modelinfo, models, phantom, probe, quiet
 from .common import GIB, MIB, TREE_DIR, log, now_iso, read_json, write_json
@@ -200,13 +201,17 @@ def analyse(s, entries=None):
         bo.update({r: b for r, _ in vrepos})
         s.state["_base_of"] = bo
         variants, drafters, projectors = [], [], []
+        oq = s.cfg.get("only_quants") or {}
         for repo, src in vrepos:
             vinfo = an.info(repo)
             rev = vinfo.get("sha") or "main"
             groups = an.gguf_files(repo, rev)
             if "__error__" in groups:
                 continue
+            only = oq.get(repo) or oq.get(b) or oq.get("*")
             for q, g in sorted(groups.items(), key=lambda kv: kv[1]["bytes"]):
+                if only and g["kind"] != "mmproj" and q not in only:
+                    continue
                 if g["kind"] == "mmproj":
                     projectors.append({"repo": repo, "revision": rev, "quant": q, "files": [x[0] for x in g["files"]], "bytes": g["bytes"]})
                     continue
@@ -267,26 +272,147 @@ def base_archs(variants):
 
 
 def _bin(s):
+    if s.cfg.get("bin_dir"):
+        return s.cfg["bin_dir"]
     b = s.state.get("union_build") or (s.state.get("builds") or {}).get("base") or {}
     return b.get("bin_dir") or os.path.join(TREE_DIR, "build", "bin")
 
 
+def _placement(args):
+    """(n_gpu_layers, n_cpu_moe, cpu_moe, [(regex, buffer type)]) from llama.cpp placement arguments."""
+    a = [str(x) for x in args]
+    ngl, ncmoe, cmoe, ot = 999, 0, False, []
+    i = 0
+    while i < len(a):
+        x, nxt = a[i], (a[i + 1] if i + 1 < len(a) else None)
+        if x in ("-ngl", "--n-gpu-layers", "--gpu-layers") and nxt is not None:
+            ngl = 999 if nxt in ("all", "auto", "-1") else int(nxt)
+            i += 2
+        elif x in ("-ncmoe", "--n-cpu-moe") and nxt is not None:
+            ncmoe = int(nxt)
+            i += 2
+        elif x in ("-cmoe", "--cpu-moe"):
+            cmoe = True
+            i += 1
+        elif x in ("-ot", "--override-tensor") and nxt is not None:
+            for part in nxt.strip("\"'").split(","):
+                if "=" in part:
+                    pat, buft = part.rsplit("=", 1)
+                    ot.append((re.compile(pat), buft))
+            i += 2
+        else:
+            i += 1
+    return ngl, ncmoe, cmoe, ot
+
+
+def placement_bytes(h, f, args):
+    """Bytes per device for llama.cpp placement arguments, resident and read per decoded token.
+
+    Routed experts are read in the share n_expert_used / n_expert per token (uniform routing). Token and per-layer
+    embedding tables are row lookups on the CPU (mmapped or read lazily), a few rows per token: counted as 'lookup',
+    neither resident nor read. MTP layers load only for MTP drafting and are left out. Placement rules as llama.cpp:
+    the last n_gpu_layers layers (and the output layer) on the GPU, --cpu-moe / --n-cpu-moe keep routed experts in
+    RAM, and the first matching --override-tensor pattern wins."""
+    ngl, ncmoe, cmoe, ot = _placement(args)
+    n_main = f.get("n_main") or 0
+    E, k = f.get("n_expert") or 0, f.get("n_expert_used") or 0
+    act = float(k) / E if E else 1.0
+    gpu_start = max(n_main + 1 - ngl, 0)
+    out = dict(gpu_read=0.0, cpu_read=0.0, gpu_resident=0, cpu_resident=0, gpu_routed=0, cpu_routed=0, lookup=0)
+    for t in h["tensors"]:
+        name, sz = t[0], t[4]
+        m = re.match(r"blk\.(\d+)\.", name)
+        layer = int(m.group(1)) if m else None
+        c = modelinfo.classify(name, layer, n_main)
+        if c in ("mtp", "mtp_routed"):
+            continue
+        if c in ("token_embd", "per_layer_embd"):
+            out["lookup"] += sz
+            continue
+        on_gpu = layer >= gpu_start if layer is not None else ngl >= 1
+        if c == "routed" and (cmoe or (layer is not None and layer < ncmoe)):
+            on_gpu = False
+        for rx, buft in ot:
+            if rx.search(name):
+                on_gpu = not (buft.upper().startswith("CPU") or "HOST" in buft.upper())
+                break
+        dev = "gpu" if on_gpu else "cpu"
+        out[dev + "_resident"] += sz
+        out[dev + "_read"] += sz * (act if c == "routed" else 1.0)
+        if c == "routed":
+            out[dev + "_routed"] += sz
+    return out
+
+
+def moe_offload(s, bin_dir, sp, h, f, budget, unacc, native):
+    """For a MoE that does not fit in VRAM: per KV type, the context that fits with every routed expert in RAM, and
+    at each configured context the expert layers that still fit on the GPU (checked with llama.cpp's own dry run of
+    that placement, `-ngl 999 -ncmoe <n>`) and the RAM those placements keep resident."""
+    n_moe = f.get("moe_layers") or 0
+    routed = (f.get("groups") or {}).get("routed", 0)
+    if not (f.get("n_expert") and n_moe and routed and budget):
+        return None
+    per_layer = routed / float(n_moe)
+    native = native or max(int(c) for c in s.cfg.get("moe_ctx_targets") or [0])
+    out = {"expert_layers": n_moe, "expert_mib_per_layer": round(per_layer / MIB, 1), "by_kv": {}}
+    for kv in ("f16", "q8_0", "q4_0"):
+        base = ["-ngl", "999", "-fa", "on", "-ctk", kv, "-ctv", kv]
+        sl = memory.context_slope(bin_dir, sp, base + ["-cmoe"], *s.cfg["slope_ctx_points"])
+        if not sl or not sl["mib_per_token"]:
+            out["by_kv"][kv] = None
+            continue
+        icpt = sl["context_mib_at_a"] - sl["mib_per_token"] * sl["ctx_a"]
+        room = budget - sl["model_mib"] - sl["compute_mib"] - icpt - unacc
+        row = {"ctx_experts_in_ram": max(0, min(native, int(room / sl["mib_per_token"]) // 256 * 256)),
+               "gpu_model_mib_experts_in_ram": sl["model_mib"], "compute_mib": sl["compute_mib"],
+               "mib_per_token": round(sl["mib_per_token"], 5), "context_mib_fixed": round(icpt, 1), "at_ctx": {}}
+        for c in sorted({min(int(x), native) for x in s.cfg.get("moe_ctx_targets") or []}):
+            if room - c * sl["mib_per_token"] < 0:
+                row["at_ctx"][str(c)] = {"fits": False}
+                continue
+            k = min(n_moe, int((room - c * sl["mib_per_token"]) * MIB / per_layer))
+            ok = None
+            while k >= 0:
+                pj = memory.project(bin_dir, sp, base + ["-ncmoe", n_moe - k, "-c", c])
+                d = memory.gpu_device(pj)
+                if not d:
+                    break
+                used = sum(pj["devices"][d][x] for x in ("model_mib", "context_mib", "compute_mib"))
+                if used + unacc <= budget:
+                    ok = {"fits": True, "expert_layers_on_gpu": k, "placement": "-ngl 999 -ncmoe %d" % (n_moe - k),
+                          "gpu_mib_projected": used, "unaccounted_mib": unacc}
+                    break
+                k -= 1
+            if ok:
+                pb = placement_bytes(h, f, ["-ngl", "999", "-ncmoe", n_moe - k])
+                ok["ram_resident_mib"] = round(pb["cpu_resident"] / MIB)
+                ok["read_per_token_mib"] = {"gpu": round(pb["gpu_read"] / MIB, 1), "cpu": round(pb["cpu_read"] / MIB, 1)}
+            row["at_ctx"][str(c)] = ok or {"fits": False, "note": "no placement passed the dry run"}
+        out["by_kv"][kv] = row
+    return out
+
+
 def fit_row(s, an, repo, rev, g, h, f, mach, cal, dry_run=True):
-    """Fit, context and speed for one variant on this machine (no download). Memory: llama.cpp's dry run on a sparse
-    header-only file (first shard header + the full size); speed: calibrated or roofline (labelled)."""
+    """Fit, context and speed for one variant on this machine (no download). Memory: llama.cpp's dry run on sparse
+    header-only files (each shard's real header + a hole to its real size, side by side under the shard names);
+    speed: calibrated or roofline (labelled)."""
     bin_dir = _bin(s)
-    sp = os.path.join(s.work, "sparse", repo.replace("/", "__"), os.path.basename(g["files"][0][0]))
-    if len(g["files"]) > 1:
-        return {"note": "split GGUF: dry-run projection needs every shard header (not done for splits yet)"}
-    src = RemoteSource(an.hf, repo, g["files"][0][0], rev, g["files"][0][1])
+    sp_dir = os.path.join(s.work, "sparse", repo.replace("/", "__"))
+    sp = os.path.join(sp_dir, os.path.basename(g["files"][0][0]))
+    shards = h.get("shard_files") if len(g["files"]) > 1 else [{"data_start": h["data_start"], "file_size": h["file_size"]}]
+    if not shards or len(shards) != len(g["files"]):
+        return {"note": "split GGUF: the per-shard header sizes are missing; re-read the headers"}
     try:
-        memory.sparse_header_file(src, h, sp)
+        for fl, info in zip(g["files"], shards):
+            memory.sparse_header_file(RemoteSource(an.hf, repo, fl[0], rev, fl[1]), info,
+                                      os.path.join(sp_dir, os.path.basename(fl[0])))
     except (HFError, OSError) as e:
         return {"error": str(e)[:200]}
     if not dry_run:
         return {"deferred": True, "sparse_file": sp, "bytes": g["bytes"]}
     budget = mach.get("vram_budget_mib") or 0
     rows = {}
+    unacc_used = 0
     ub_default = int(probe.bench_default(bin_dir, "-ub") or 0)
     from .runtune import ub_ladder
     ubs = ub_ladder(bin_dir, s.cfg.get("ub_lowest") or 64)
@@ -315,6 +441,7 @@ def fit_row(s, an, repo, rev, g, h, f, mach, cal, dry_run=True):
             unacc = (cb or {}).get("unaccounted_mib") or 0
             unacc_src = "build-tuning reference run of %s (%s)" % (cb["model"], lvl) if cb and cb.get("unaccounted_mib") is not None else "none measured"
         room -= unacc
+        unacc_used = unacc
         ctx = int(room / sl["mib_per_token"]) // 256 * 256 if sl["mib_per_token"] else 0
         native = f.get("native_ctx") or ctx
         by_ub = {}
@@ -351,8 +478,14 @@ def fit_row(s, an, repo, rev, g, h, f, mach, cal, dry_run=True):
     fits_vram = any(r and r["vram_only_ctx"] >= min_ctx for r in rows.values())
     tier = "vram" if fits_vram else "vram+ram"
     ram_budget = mach.get("ram_budget_bytes") or 0
-    if not fits_vram and ram_budget and g["bytes"] > ram_budget + budget * MIB:
+    grp = f.get("groups") or {}
+    # resident weights: the embedding tables are row lookups and MTP layers load only for drafting
+    resident = g["bytes"] - sum(grp.get(c, 0) for c in ("token_embd", "per_layer_embd", "mtp", "mtp_routed"))
+    if not fits_vram and ram_budget and resident > ram_budget + budget * MIB:
         tier = "ssd (mmap paging today; O_DIRECT tier planned)"
+    moe = moe_offload(s, bin_dir, sp, h, f, budget, unacc_used, f.get("native_ctx")) if (f.get("n_expert") and not fits_vram) else None
+    E_, k_ = f.get("n_expert") or 0, f.get("n_expert_used") or 0
+    act = float(k_) / E_ if E_ else 1.0
     # speed: a phantom measurement of this very file wins; else a calibration of the same base model; else same arch
     fname = os.path.basename(g["files"][0][0])
     mine = [c for c in cal if c.get("repo") == repo and c.get("quant") and fname.find(c["quant"]) >= 0]
@@ -374,6 +507,8 @@ def fit_row(s, an, repo, rev, g, h, f, mach, cal, dry_run=True):
     speed = None
     if fits_vram and bw:
         w = (q8.get("model_mib_gpu") or 0) * MIB
+        if E_ or grp.get("per_layer_embd"):
+            w = placement_bytes(h, f, ["-ngl", "999"])["gpu_read"]
         e = (calib or {}).get("e_gpu_decode")
         if exact:
             speed = {"decode_tps_short": exact["tg"], "prefill_tps": exact.get("pp"),
@@ -392,11 +527,23 @@ def fit_row(s, an, repo, rev, g, h, f, mach, cal, dry_run=True):
         if d and ram_bw:
             wg = pj["devices"][d]["model_mib"] * MIB
             wc = max(0, g["bytes"] - wg - f["groups"].get("token_embd", 0))
+            rg, rc = wg, wc
+            if E_ or grp.get("per_layer_embd"):
+                # a MoE reads only the routed experts it picks, and the lookup tables only a few rows per token
+                pb = placement_bytes(h, f, place)
+                rg, rc, wc = pb["gpu_read"], pb["cpu_read"], pb["cpu_resident"]
             e = (calib or {}).get("e_gpu_decode") or 1.0
             ec = spill_cal[0]["e_cpu_decode"] if spill_cal else 1.0
-            t = wg / (bw * e) + wc / (ram_bw * ec)
+            t = rg / (bw * e) + rc / (ram_bw * ec)
+            if moe:
+                for kv_row in moe["by_kv"].values():
+                    for v in (kv_row or {}).get("at_ctx", {}).values():
+                        if v.get("read_per_token_mib"):
+                            tt = v["read_per_token_mib"]["gpu"] * MIB / (bw * e) + v["read_per_token_mib"]["cpu"] * MIB / (ram_bw * ec)
+                            v["decode_tps_short_estimate"] = round(1 / tt, 1) if tt else None
             speed = {"decode_tps_short": round(1 / t, 1), "placement": " ".join(place),
                      "gpu_weights_mib": round(wg / MIB), "cpu_weights_mib": round(wc / MIB),
+                     "read_per_token_mib": {"gpu": round(rg / MIB, 1), "cpu": round(rc / MIB, 1)},
                      "kind": "estimated: GPU part %s, CPU part %s" % (
                          "calibrated with %s" % calib["model"] if calib else "roofline",
                          "calibrated with the measured spill run of %s %s (e_cpu %.2f)" % (spill_cal[0]["repo"], spill_cal[0]["quant"], ec)
@@ -410,19 +557,20 @@ def fit_row(s, an, repo, rev, g, h, f, mach, cal, dry_run=True):
         # planned O_DIRECT tier; both rates come from the profile's SSD probe on the model storage path
         ssd = (prof_ssd(s) or {})
         ram_b = ram_budget or 0
-        spill = max(0, g["bytes"] - budget * MIB - ram_b)
+        spill = max(0, resident - budget * MIB - ram_b)
         rates = {"mmap_random_today": ssd.get("mmap_random_gbps"), "pread_random_planned_odirect": ssd.get("pread_random_gbps")}
         sp_rows = {}
         for k, r in rates.items():
             if r:
-                t = spill / (r * 1e9)
+                # the spilled bytes are routed experts for a MoE: a token reads its active share of them
+                t = spill * act / (r * 1e9)
                 sp_rows[k] = {"decode_tps_upper_bound": round(1 / t, 2) if t else None, "ssd_gbps": r}
             else:
                 sp_rows[k] = {"decode_tps_upper_bound": None, "note": "rate not measured (detect --measure full measures mmap patterns)"}
         speed = {"ssd_tier": sp_rows, "spill_bytes": spill,
                  "kind": "estimated: SSD-bound upper bound (only the SSD term); 'planned' needs the O_DIRECT tier (later phase)"}
-    return {"tier": tier, "ctx_by_kv": rows, "speed": speed, "sparse_file": sp,
-            "memory_source": "llama-fit-params dry run on a sparse header-only file"}
+    return {"tier": tier, "ctx_by_kv": rows, "speed": speed, "sparse_file": sp, "moe_offload": moe,
+            "memory_source": "llama-fit-params dry run on sparse header-only files"}
 
 
 def _fit_margin_mib(rows, mach):

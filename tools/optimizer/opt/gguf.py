@@ -235,6 +235,8 @@ def merge_shards(headers):
     out["file_size"] = sum(h["file_size"] or 0 for h in headers)
     out["fetched"] = sum(h.get("fetched") or 0 for h in headers)
     out["shards"] = len(headers)
+    # each shard's own header length and size: a header-only copy of a split model needs one file per shard
+    out["shard_files"] = [{"data_start": h["data_start"], "file_size": h["file_size"]} for h in headers]
     return out
 
 

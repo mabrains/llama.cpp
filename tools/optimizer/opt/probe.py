@@ -10,6 +10,7 @@ The same probe settings are then used for every build variant, so the comparison
 """
 import os
 import re
+import shlex
 
 from . import bench
 from .common import log, run
@@ -45,7 +46,8 @@ def fitted_placement(bin_dir, model_path, ctx, margin_mib, extra=()):
     cmd = [os.path.join(bin_dir, "llama-fit-params"), "-m", model_path, "-c", str(ctx), "-fitt", str(margin_mib)] + list(extra)
     rc, out, err = run(cmd, timeout=300)
     line = (out or "").strip().splitlines()[-1] if (out or "").strip() else ""
-    args = line.split() if line.startswith("-") else []
+    # shell-quoted (the -ot patterns): split like a shell, or the quotes become part of the pattern
+    args = shlex.split(line) if line.startswith("-") else []
     return args, {"cmd": cmd, "rc": rc, "fitted": line}
 
 

@@ -52,6 +52,9 @@ class Session:
 
     def profile(self):
         p = self.state.get("profile_path")
+        if not (p and os.path.exists(p)) and os.path.exists(os.path.join(self.work, "profile.json")):
+            # a moved work directory: the profile is where step_detect writes it
+            p = os.path.join(self.work, "profile.json")
         return read_json(p) if p else None
 
 

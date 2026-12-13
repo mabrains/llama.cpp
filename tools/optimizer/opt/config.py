@@ -30,6 +30,8 @@ DEFAULTS = {
     "hf_cache_ttl_s": 86400,
     "derivative_name_words": ["abliterat", "uncensor", "heretic", "merge", "finetune", "fine-tune", "distill", "roleplay"],
     "max_variants_per_base": 40,
+    "only_quants": {},            # {base repo, variant repo or "*": [quant group names]}: analyse only these groups (each
+                                  # analysed group costs a header read, up to ~12 MiB for a large vocabulary)
 
     # --- builds ---
     "build_jobs": "auto",         # auto = min(logical CPUs, available RAM GiB // build_gib_per_job)
@@ -64,6 +66,10 @@ DEFAULTS = {
     "phantom_validate_warmup": True,  # one unrecorded run before the real/phantom comparison
     "vram_margin_frac": 0.02,     # VRAM kept free on top of a plan, as a fraction of the measured free VRAM
     "slope_ctx_points": [4096, 32768],  # the two contexts of the dry runs that give KV bytes per token (linear fit)
+    # the contexts at which a MoE that does not fit in VRAM gets its expert placement planned (capped at the native one)
+    "moe_ctx_targets": [32768, 131072, 262144, 1048576],
+    "bin_dir": None,              # llama.cpp bin directory for the models step's dry runs (default: this session's
+                                  # union build); e.g. an installed tree's bin/
     "ub_lowest": 64,              # smallest ubatch tried: the ladder halves llama-bench's default down to this
     "min_ctx": 16384,             # the planner's context floor (user decision 2026-11-30): a variant is in the VRAM tier
                                   # only when it holds this many tokens VRAM-only; it is also the ranking floor and the
