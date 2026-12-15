@@ -36,7 +36,9 @@ python3 -I tools/optimizer/optimize.py router-test                # one server, 
 ```
 
 The work directory must be outside the source tree (machine profiles carry host and user names); the tool refuses a
-work directory inside the tree. Nothing it writes belongs in a commit.
+work directory inside the tree. Nothing it writes belongs in a commit. When neither `--work-dir` nor
+`LLAMA_OPTIMIZER_HOME` is given, the tool uses the user cache directory and prints that path on stderr; workspaces that
+must not write to the home folder pass `--work-dir`.
 
 ## Modes
 

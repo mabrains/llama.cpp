@@ -234,6 +234,9 @@ def resolve_work_dir(arg=None, allow_in_tree=False):
         base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
         w = os.path.join(base, "llama-optimizer")
     w = os.path.abspath(w)
+    if not arg and not os.environ.get("LLAMA_OPTIMIZER_HOME"):
+        print("work dir: %s (default; pass --work-dir or set LLAMA_OPTIMIZER_HOME to choose another)" % w,
+              file=sys.stderr)
     if _inside(w, TREE_DIR) and not allow_in_tree:
         raise SystemExit("work dir %s is inside the llama.cpp source tree; machine profiles must stay out of the repo. "
                          "Pass --work-dir elsewhere (or --allow-in-tree if you know it is git-ignored)." % w)
