@@ -149,22 +149,63 @@ def judge_ops(rc, out):
     return False, "exit %d: no 'N/N tests passed' line; %s" % (rc, last_line(text))
 
 
-def kill_group(proc):
-    """SIGTERM, then SIGKILL, the whole process group of proc (its children, e.g. llama-server, included)."""
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        try:
-            os.killpg(proc.pid, sig)
-        except OSError:
-            return
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
+def descendants(pid):
+    """All descendants of pid, from the ppid links in /proc/*/stat (a snapshot; sessions and groups are ignored, so a
+    server that started its own session is found too)."""
+    kids = {}
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
             continue
         try:
-            os.killpg(proc.pid, 0)
+            with open("/proc/%s/stat" % name, "rb") as f:
+                stat = f.read()
+            ppid = int(stat[stat.rindex(b")") + 2:].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        kids.setdefault(ppid, []).append(int(name))
+    found, todo = [], [pid]
+    while todo:
+        for k in kids.get(todo.pop(), []):
+            if k not in found:
+                found.append(k)
+                todo.append(k)
+    return found
+
+
+def _signal_all(pids, group, sig):
+    for p in pids:
+        try:
+            os.kill(p, sig)
         except OSError:
-            return
-        time.sleep(0.2)
+            pass
+    try:
+        os.killpg(group, sig)
+    except OSError:
+        pass
+
+
+def kill_tree(proc, grace=3.0):
+    """SIGTERM, then after a grace period SIGKILL, the child, its process group and every descendant found before the
+    first signal (llama-server runs in its own session, so the group alone misses it)."""
+    pids = [proc.pid] + descendants(proc.pid)
+    _signal_all(pids, proc.pid, signal.SIGTERM)
+    end = time.time() + grace
+    while time.time() < end and any(os.path.exists("/proc/%d" % p) and not _zombie(p) for p in pids):
+        time.sleep(0.1)
+    _signal_all(pids + descendants(proc.pid), proc.pid, signal.SIGKILL)
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _zombie(pid):
+    try:
+        with open("/proc/%d/stat" % pid, "rb") as f:
+            stat = f.read()
+        return stat[stat.rindex(b")") + 2:][:1] == b"Z"
+    except (OSError, ValueError):
+        return True
 
 
 def run_group(argv, env=None, cwd=None, timeout=None):
@@ -174,11 +215,14 @@ def run_group(argv, env=None, cwd=None, timeout=None):
     try:
         out, _ = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        kill_group(proc)
-        proc.communicate()
+        kill_tree(proc)
+        try:
+            proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass  # an orphan outside the tree still holds the pipe: do not wait for it
         raise
     except BaseException:
-        kill_group(proc)
+        kill_tree(proc)
         raise
     # a finished child may have left a grandchild behind (a server it started): clean it too
     try:
@@ -194,7 +238,7 @@ def record(name, argv, log, judge, env=None, cwd=None, timeout=None):
         rc, out = run_group(argv, env=env, cwd=cwd, timeout=timeout)
         ok, summary = judge(rc, out)
     except subprocess.TimeoutExpired:
-        out, ok, summary = "", False, "timed out after %s s (process group killed)" % timeout
+        out, ok, summary = "", False, "timed out after %s s (process tree killed)" % timeout
     except (OSError, ValueError) as e:
         out, ok, summary = "", False, "could not run %s: %s" % (argv[0], e)
     except Exception as e:  # noqa: BLE001  a judge bug must not lose the other results

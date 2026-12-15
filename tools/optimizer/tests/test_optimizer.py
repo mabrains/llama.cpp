@@ -1297,6 +1297,25 @@ class TRunGate(unittest.TestCase):
                           "--work-dir", self.work])
         self.assertEqual(e.exception.code, 2)  # no session.json in the work dir
 
+    def test_timeout_kills_a_session_leader_grandchild(self):
+        pidfile = os.path.join(self.tmp, "sl.pid")
+        argv = ["sh", "-c", "setsid sh -c 'echo $$ > \"%s\"; exec sleep 60' & while [ ! -s \"%s\" ]; do sleep 0.1; done; wait"
+                % (pidfile, pidfile)]
+        import time
+        t0 = time.time()
+        c = self.rg.record("slow", argv, os.path.join(self.tmp, "sl.log"), self.rg.judge_exit, timeout=2)
+        self.assertLess(time.time() - t0, 20)
+        self.assertFalse(c["ok"])
+        with open(pidfile) as f:
+            pid = int(f.read())
+        for _ in range(50):
+            if not os.path.exists("/proc/%d" % pid) or self.rg._zombie(pid):
+                break
+            time.sleep(0.1)
+        else:
+            os.kill(pid, 9)
+            self.fail("session-leader grandchild survived")
+
     def test_timeout_kills_the_grandchild(self):
         pidfile = os.path.join(self.tmp, "gc.pid")
         c = self.rg.record("slow", ["sh", "-c", "sleep 60 & echo $! > '%s'; wait" % pidfile],
