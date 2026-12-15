@@ -1,0 +1,4 @@
+# ext options checked by check_ext_off.py: one name per line; OFF = not defined
+# blank lines and lines starting with # are ignored
+# never define an option as 0: the OFF state is "not defined", which is upstream
+LLAMA_EXT_MODEL_TUNE
