@@ -61,8 +61,8 @@ DEFAULTS = {
     "disk_floor_gib": 10,         # free disk that must always remain on the work-dir filesystem (shared disks)
     "phantom_reserve_gib": 5,     # extra free disk kept while a phantom exists; a phantom may be as large as the model
                                   # file if free disk stays above disk_floor_gib + phantom_reserve_gib (user, 2026-11-30)
-    "keep_phantoms": False,
-    "oom_retries": 4,             # measure-variants: retries with one GPU layer fewer after an out-of-memory       # keep phantom files after measuring (they cost their full size on disk)
+    "keep_phantoms": False,       # keep phantom files after measuring (they cost their full size on disk)
+    "oom_retries": 4,             # measure-variants: retries with one GPU layer fewer after an out-of-memory
     "phantom_validate_warmup": True,  # one unrecorded run before the real/phantom comparison
     "vram_margin_frac": 0.02,     # VRAM kept free on top of a plan, as a fraction of the measured free VRAM
     "slope_ctx_points": [4096, 32768],  # the two contexts of the dry runs that give KV bytes per token (linear fit)
@@ -101,7 +101,7 @@ DEFAULTS = {
                                         # still at the cap is labelled a lower bound
     "probe_seed": 1,              # request seed for every probe (reproducible runs)
     "probe_timeout_s": 3600,      # longest wait for one reasoning-task request in stage K
-    "reasoning_change_frac": 0.1, # a reasoning control counts as honoured when the trace length changes by more than this        # auto = 1 .. build default + 2
+    "reasoning_change_frac": 0.1, # a reasoning control counts as honoured when the trace length changes by more than this
     "server_port": 18089,
     "preset_separator": "@",      # <model><sep><outcome>; not ':' because the router reads ':<tag>' as a quant tag
 }
