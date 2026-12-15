@@ -261,6 +261,33 @@ using the `RateLimit` header. The token is optional (anonymous works), read from
 or `$HF_HOME/token`, never printed or logged, and sent only to huggingface.co. Gated repos are used only with access;
 otherwise the tool prints the URL to accept the terms. Weights are downloaded only after you confirm.
 
+## Lint (gate step 3)
+
+One command runs the lint step of the push gate, offline:
+
+```sh
+bash tools/optimizer/tests/lint.sh --base origin/build-optimizer   # the files changed since that revision
+bash tools/optimizer/tests/lint.sh --all                            # every Python and shell file under tools/optimizer
+```
+
+It runs four steps, each printed as `== <step> ==`:
+
+1. **flake8** on `tools/optimizer`, with `max-line-length` and `ignore` read from the tree's `.flake8`. The tree's
+   `.flake8` excludes `tools/`, so the script passes `--isolated` and the two settings explicitly.
+2. **editorconfig-checker 3.0.3** on the changed files.
+3. **clang-format 18.1.8** on the changed C/C++/CUDA hunks only. Each hunk is checked with `clang-format --lines`
+   (the range is formatted, and the output must equal the file). It prints `clang-format ok: <file>:<range>` or
+   `clang-format DIFFERS: <file>:<range>`. Upstream's hand-aligned tables (`src/llama-arch.*`) are not reformatted: a
+   `DIFFERS` there is reported and must be explained, not fixed.
+4. **shellcheck** on the changed shell scripts (all of them with `--all`).
+
+Expected on a clean tree: every step prints `ok` (or `no changed files`) and the last line is `lint: all steps
+passed`, exit code 0. On failure the exit code is 1 and the last line is `lint FAILED: <step names>`.
+
+The tools run through `uvx --offline`, so nothing is downloaded. They must already be in the uv cache; if the cache is
+empty, the first run needs the user's approval. Set `UV_CACHE_DIR` to the uv cache that holds the tools if it is
+not the default one. The script writes no files.
+
 ## Files
 
 | Path | What |
