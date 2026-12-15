@@ -76,31 +76,52 @@ def load_compile_commands(build_dir):
 
 
 def entry_flags(entry):
-    """The -D/-I/-isystem/-std flags of a compile command."""
+    """The flags of a compile command that change what the preprocessor sees: -D, -U, -I, -isystem, -include, -std,
+    -m* (-march=native, -mavx2, ...), -fopenmp and -pthread. For nvcc, the host compiler's -Xcompiler values count too."""
     directory, toks = entry
+    toks = list(toks)
+    host = []
+    i = 0
+    while i < len(toks):                      # unpack -Xcompiler[=] VALUE (VALUE may hold several flags)
+        t = toks[i]
+        if t == "-Xcompiler" and i + 1 < len(toks):
+            host += re.split(r"[\s,]+", toks[i + 1].strip())
+            i += 2
+            continue
+        if t.startswith("-Xcompiler="):
+            host += re.split(r"[\s,]+", t[len("-Xcompiler="):].strip())
+            i += 1
+            continue
+        host.append(t)
+        i += 1
     flags = []
     i = 0
-    while i < len(toks):
-        t = toks[i]
-        if t in ("-I", "-isystem", "-D") and i + 1 < len(toks):
-            kind, val = t, toks[i + 1]
+    while i < len(host):
+        t = host[i]
+        if t in ("-I", "-isystem", "-D", "-U", "-include") and i + 1 < len(host):
+            kind, val = t, host[i + 1]
+            i += 2
+        elif t.startswith("-isystem"):
+            kind, val = "-isystem", t[8:]
             i += 1
-        elif t.startswith("-isystem") or t.startswith(("-I", "-D")):
-            kind, val = (t[:8], t[8:]) if t.startswith("-isystem") else (t[:2], t[2:])
-        elif t.startswith("-std="):
+        elif t.startswith(("-I", "-D", "-U")):
+            kind, val = t[:2], t[2:]
+            i += 1
+        elif t.startswith("-std=") or t.startswith("-m") or t in ("-fopenmp", "-pthread"):
             flags.append(t)
             i += 1
             continue
         else:
             i += 1
             continue
-        i += 1
-        if kind == "-D":
-            flags.append("-D" + val)
-        elif kind == "-I":
+        if kind == "-I":
             flags.append("-I" + os.path.join(directory, val))
-        else:
+        elif kind == "-isystem":
             flags += ["-isystem", os.path.join(directory, val)]
+        elif kind == "-include":
+            flags += ["-include", os.path.join(directory, val)]
+        else:
+            flags.append(kind + val)
     return flags
 
 
