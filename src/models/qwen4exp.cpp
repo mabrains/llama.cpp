@@ -631,8 +631,14 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     auto * inp_hyb = build_inp_mem_hybrid();
     const auto * mctx_hyb = static_cast<const llama_memory_hybrid_idx_context *>(inp_hyb->mctx);
 
-    // the draft memory has no recurrent layer, but its input still has to be allocated
-    ggml_build_forward_expand(gf, inp_hyb->get_recr()->s_copy);
+    // the draft memory has no recurrent layer, but its inputs still have to be allocated
+    // (with rs_replay, set_input_rep also writes the replay inputs)
+    auto * inp_rs = inp_hyb->get_recr();
+    ggml_build_forward_expand(gf, inp_rs->s_copy);
+    if (inp_rs->has_rep) {
+        ggml_build_forward_expand(gf, inp_rs->rep_n);
+        ggml_build_forward_expand(gf, inp_rs->rep_cols);
+    }
 
     llm_graph_input_kpool * inp_kpool = nullptr;
     if (mctx_hyb->get_idx() && hparams.indexer_kpool > 0) {

@@ -556,7 +556,14 @@ llama_model_glm5_next::graph_mtp::graph_mtp(const llm_graph_params & params) :
     auto * inp_attn  = inp_hyb->get_attn();
     auto * inp_kpool = build_inp_kpool(mctx_hyb);
 
-    ggml_build_forward_expand(gf, inp_hyb->get_recr()->s_copy);
+    // the draft memory has no recurrent layer, but its inputs still have to be allocated
+    // (with rs_replay, set_input_rep also writes the replay inputs)
+    auto * inp_rs = inp_hyb->get_recr();
+    ggml_build_forward_expand(gf, inp_rs->s_copy);
+    if (inp_rs->has_rep) {
+        ggml_build_forward_expand(gf, inp_rs->rep_n);
+        ggml_build_forward_expand(gf, inp_rs->rep_cols);
+    }
 
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
