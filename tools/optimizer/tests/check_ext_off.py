@@ -4,14 +4,19 @@
 The options come from a registry file next to this script (ext_options.txt: one name per line, '#' comments allowed).
 Add a name with --option NAME (repeatable); the list is the registry plus the --option names, de-duplicated, in order.
 
-For every tracked or untracked source file that mentions one of the options (and exists in the base revision),
-preprocess the base revision's text and the working copy with the options undefined, normalise __FILE__/__LINE__ in
-the output, and compare. Files new since the base revision must compile to nothing with the options OFF.
+For every tracked or untracked source file that mentions one of the options, preprocess the base revision's text and
+the working copy with the options undefined and compare. Files that do not exist in the base revision must compile to
+nothing with the options OFF. __FILE__ is reduced to the file name and __LINE__ is 0, so no output text is rewritten.
 
-Every source file is preprocessed: .cpp and headers with --cxx, .c with --cc (-std=c11), .cu/.cuh with --cxx as C++17
-with -D__CUDACC__ and --nvcc-include (plus the ggml include dirs for files under ggml/). A file that cannot be
-preprocessed is printed with its error and counted as DIFFERS. CMake files that mention an option are listed but not
-checked. The run ends with a summary line and exits 1 if any file differs.
+Every source file is preprocessed: .cpp and headers with --cxx, .c with --cc, .cu/.cuh (and headers under
+ggml/src/ggml-cuda) with --cxx as C++17 with -D__CUDACC__ and --nvcc-include. The -D, -I, -isystem and -std flags come
+from <build-dir>/compile_commands.json when the file has an entry (a header borrows the entry of a file in its folder
+or the nearest parent folder), so CMake-defined macros such as GGML_USE_CUDA are set as in that build; the build must be
+an OFF build (a -D of a checked option is refused). Files without an entry get fixed include dirs. CUDA files are
+preprocessed once as host code and once per arch of the build (CMAKE_CUDA_ARCHITECTURES in CMakeCache.txt, 120a-real
+is 1200) with -D__CUDA_ARCH__; every pass must match. A file that cannot be preprocessed is printed with its error and
+counted as DIFFERS. CMake files that mention an option are listed but not checked. The run ends with a summary line and
+exits 1 if any file differs.
 
 A file matches when it mentions an option name, or a longer name that starts with it (NAME_TABLE for NAME).
 
@@ -21,8 +26,10 @@ A file matches when it mentions an option name, or a longer name that starts wit
 Writes temporary copies into --scratch (default: a directory under the system temp dir is NOT used; pass one).
 """
 import argparse
+import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 
@@ -44,26 +51,109 @@ class PreprocessError(Exception):
     pass
 
 
-def preprocess(cmd, path, flags):
-    p = subprocess.run(cmd + ["-E", "-P", "-DNDEBUG"] + flags + [path], capture_output=True, text=True)
+def preprocess(cmd, path, flags, maps):
+    """Preprocessed lines of one file. maps = [(from, to)] path prefixes for __FILE__ and assert strings, and
+    __LINE__ is 0, so no output text is rewritten."""
+    extra = ["-fmacro-prefix-map=%s=%s" % m for m in maps] + ["-U__LINE__", "-D__LINE__=0", "-w"]
+    p = subprocess.run(cmd + ["-E", "-P", "-DNDEBUG"] + extra + flags + [path], capture_output=True, text=True)
     if p.returncode != 0:
         raise PreprocessError(p.stderr[-2000:])
-    out = [ln for ln in p.stdout.splitlines() if ln.strip()]
-    return [re.sub(r'"[^"]*", \d+', '"F", L', ln) for ln in out]
+    return [ln for ln in p.stdout.splitlines() if ln.strip()]
 
 
-def compiler(f, a, incs):
-    """The preprocessor command and its flags for source file f."""
+def load_compile_commands(build_dir):
+    """{real path of source: (directory, tokens)} from <build_dir>/compile_commands.json, or {} if there is none."""
+    try:
+        with open(os.path.join(build_dir, "compile_commands.json"), encoding="utf-8") as fh:
+            entries = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    out = {}
+    for e in entries:
+        src = os.path.realpath(os.path.join(e["directory"], e["file"]))
+        out[src] = (e["directory"], shlex.split(e["command"]))
+    return out
+
+
+def entry_flags(entry, options):
+    """The -D/-I/-isystem/-std flags of a compile command; refuses a command that defines a checked option."""
+    directory, toks = entry
+    flags = []
+    i = 0
+    while i < len(toks):
+        t = toks[i]
+        if t in ("-I", "-isystem", "-D") and i + 1 < len(toks):
+            kind, val = t, toks[i + 1]
+            i += 1
+        elif t.startswith("-isystem") or t.startswith(("-I", "-D")):
+            kind, val = (t[:8], t[8:]) if t.startswith("-isystem") else (t[:2], t[2:])
+        elif t.startswith("-std="):
+            flags.append(t)
+            i += 1
+            continue
+        else:
+            i += 1
+            continue
+        i += 1
+        if kind == "-D":
+            if val.split("=")[0] in options:
+                raise SystemExit("the build's compile_commands.json defines %s: use an OFF build" % val.split("=")[0])
+            flags.append("-D" + val)
+        elif kind == "-I":
+            flags.append("-I" + os.path.join(directory, val))
+        else:
+            flags += ["-isystem", os.path.join(directory, val)]
+    return flags
+
+
+def find_entry(commands, path):
+    """(entry, note) for a file: its own entry, else one from its folder or the nearest parent folder with entries."""
+    real = os.path.realpath(path)
+    if real in commands:
+        return commands[real], "compile_commands"
+    d = os.path.dirname(real)
+    tree = os.path.realpath(TREE)
+    while d.startswith(tree + os.sep):
+        near = sorted(k for k in commands if os.path.dirname(k) == d)
+        if near:
+            return commands[near[0]], "flags borrowed from %s" % os.path.relpath(near[0], tree)
+        d = os.path.dirname(d)
+    return None, "fixed include dirs"
+
+
+def cuda_archs(build_dir):
+    """Device arch macro values (e.g. 1200) from CMAKE_CUDA_ARCHITECTURES in the build's CMakeCache.txt."""
+    try:
+        with open(os.path.join(build_dir, "CMakeCache.txt"), encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError:
+        return []
+    m = re.search(r"^CMAKE_CUDA_ARCHITECTURES:[A-Z]+=(.*)$", text, re.M)
+    archs = []
+    for part in (m.group(1).split(";") if m else []):
+        d = re.match(r"\d+", part.strip())
+        if d and int(d.group(0)) * 10 not in archs:
+            archs.append(int(d.group(0)) * 10)
+    return archs
+
+
+def is_cuda(f):
+    return f.endswith((".cu", ".cuh")) or (f.startswith("ggml/src/ggml-cuda/") and f.endswith((".h", ".hpp")))
+
+
+def passes(f, a, incs, entry, archs):
+    """[(pass name, command, flags)] for source file f: one pass, or host plus one per CUDA arch."""
+    flags = (entry_flags(entry, a.options_list) if entry else []) + incs
+    if f.startswith("ggml/"):
+        flags += ["-I" + os.path.join(TREE, d) for d in ("ggml/src", "ggml/src/ggml-cuda", "ggml/src/ggml-cuda/vendors")]
+        flags.append("-I" + os.path.join(TREE, a.build_dir, "ggml/src"))
     if f.endswith(".c"):
-        return [a.cc, "-std=c11"], incs
-    if f.endswith((".cu", ".cuh")):
-        flags = ["-D__CUDACC__"] + incs
-        if a.nvcc_include:
-            flags.append("-I" + a.nvcc_include)
-        if f.startswith("ggml/"):
-            flags += ["-I" + os.path.join(TREE, d) for d in ("ggml/src", "ggml/src/ggml-cuda", "ggml/src/ggml-cuda/vendors")]
-        return [a.cxx, "-x", "c++", "-std=c++17"], flags
-    return [a.cxx, "-std=c++17"], incs
+        return [("host", [a.cc], ["-std=c11"] + flags)]
+    if is_cuda(f):
+        flags = ["-D__CUDACC__"] + flags + (["-I" + a.nvcc_include] if a.nvcc_include else [])
+        cmd = [a.cxx, "-x", "c++", "-std=c++17"]
+        return [("host", cmd, flags)] + [("__CUDA_ARCH__=%d" % n, cmd, flags + ["-D__CUDA_ARCH__=%d" % n]) for n in archs]
+    return [("host", [a.cxx], ["-std=c++17"] + flags)]
 
 
 def read_registry(path):
@@ -120,6 +210,7 @@ def main():
 
     # \b at the start only: a file that mentions just NAME_SUFFIX (a longer name) is found as well
     pattern = r"\b(" + "|".join(re.escape(o) for o in options) + r")"
+    a.scratch = os.path.abspath(a.scratch)
     os.makedirs(a.scratch, exist_ok=True)
     files = grep_files(pattern, SOURCE_PATHSPECS, SOURCE_SUFFIXES)
     cmake_files = grep_files(pattern, CMAKE_PATHSPECS, CMAKE_SUFFIXES)
@@ -130,33 +221,65 @@ def main():
         inc.append("-I" + os.path.join(TREE, d))
     for d in ("common", "tools/server"):
         inc.append("-I" + os.path.join(bd, d))
+    commands = load_compile_commands(bd)
+    archs = cuda_archs(bd)
+    a.options_list = options
     counts = {"identical": 0, "empty": 0, "differ": 0}
-    for f in files:
+    for idx, f in enumerate(files):
         base = sh(["git", "show", "%s:%s" % (a.base, f)])
         mod_path = os.path.join(TREE, f)
         incs = inc + ["-I" + os.path.join(TREE, os.path.dirname(f))]
-        cmd, flags = compiler(f, a, incs)
-        try:
-            mod = preprocess(cmd, mod_path, flags)
-            if base.returncode != 0:
-                ok = not mod or all(not ln.strip() for ln in mod)
-                print("%-40s new file: %s with the switch OFF" % (f, "compiles to nothing" if ok else "NOT EMPTY"))
-                counts["empty" if ok else "differ"] += 1
+        entry, note = find_entry(commands, mod_path)
+        # Both texts are preprocessed as copies in folders that also hold links to the file's siblings, so quote includes
+        # resolve (and #pragma once behaves) the same for both; each folder is mapped back to the file's tree folder.
+        rel_dir = os.path.dirname(f)
+        tree_map = (TREE + "/", "")
+        copies = []
+        for tag, text in (("new", None), ("old", base.stdout if base.returncode == 0 else None)):
+            if tag == "new":
+                with open(mod_path, encoding="utf-8", errors="surrogateescape") as fh:
+                    text = fh.read()
+            if text is None:
+                copies.append(None)
                 continue
-            # one folder per file, so a copied base header never shadows the real one for a later file's quote includes
-            tmp_dir = os.path.join(a.scratch, "f%d" % files.index(f))
+            tmp_dir = os.path.join(a.scratch, "f%d" % idx, tag)
             os.makedirs(tmp_dir, exist_ok=True)
             tmp = os.path.join(tmp_dir, os.path.basename(f))
-            with open(tmp, "w") as fh:
-                fh.write(base.stdout)
-            orig = preprocess(cmd, tmp, flags)
-        except PreprocessError as e:
-            print("%-40s DIFFERS (cannot be preprocessed):\n%s" % (f, e))
+            with open(tmp, "w", encoding="utf-8", errors="surrogateescape") as fh:
+                fh.write(text)
+            real_dir = os.path.dirname(mod_path)
+            for sib in os.listdir(real_dir):
+                if sib != os.path.basename(f):
+                    os.symlink(os.path.join(real_dir, sib), os.path.join(tmp_dir, sib))
+            copies.append((tmp, [(tmp_dir + "/", rel_dir + "/" if rel_dir else ""), tree_map]))
+        new_copy, old_copy = copies
+        status = None
+        total = 0
+        for name, cmd, flags in passes(f, a, incs, entry, archs):
+            try:
+                mod = preprocess(cmd, new_copy[0], flags, new_copy[1])
+                orig = preprocess(cmd, old_copy[0], flags, old_copy[1]) if old_copy else None
+            except PreprocessError as e:
+                status = "DIFFERS (cannot be preprocessed, %s pass):\n%s" % (name, e)
+                break
+            total += len(mod)
+            if orig is None and mod:
+                status = "new file: DIFFERS (NOT EMPTY with the switch OFF, %s pass)" % name
+                break
+            if orig is not None and orig != mod:
+                first = next((i for i, (x, y) in enumerate(zip(orig, mod)) if x != y), min(len(orig), len(mod)))
+                status = "DIFFERS (%s pass), first difference:\n  base: %s\n  now:  %s" % (
+                    name, orig[first][:200] if first < len(orig) else "(end)", mod[first][:200] if first < len(mod) else "(end)")
+                break
+        if status is None and old_copy is None:
+            print("%-40s new file: compiles to nothing with the switch OFF [%s]" % (f, note))
+            counts["empty"] += 1
+        elif status is None:
+            print("%-40s identical with the switch OFF (%d lines) [%s]" % (f, total, note))
+            counts["identical"] += 1
+        else:
+            print("%-40s %s [%s]" % (f, status, note))
             counts["differ"] += 1
-            continue
-        same = orig == mod
-        print("%-40s %s (%d lines)" % (f, "identical with the switch OFF" if same else "DIFFERS", len(mod)))
-        counts["identical" if same else "differ"] += 1
     for f in cmake_files:
         try:
             with open(os.path.join(TREE, f), encoding="utf-8", errors="replace") as fh:
