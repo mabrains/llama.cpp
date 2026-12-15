@@ -75,8 +75,8 @@ def load_compile_commands(build_dir):
     return out
 
 
-def entry_flags(entry, options):
-    """The -D/-I/-isystem/-std flags of a compile command; refuses a command that defines a checked option."""
+def entry_flags(entry):
+    """The -D/-I/-isystem/-std flags of a compile command."""
     directory, toks = entry
     flags = []
     i = 0
@@ -96,14 +96,31 @@ def entry_flags(entry, options):
             continue
         i += 1
         if kind == "-D":
-            if val.split("=")[0] in options:
-                raise SystemExit("the build's compile_commands.json defines %s: use an OFF build" % val.split("=")[0])
             flags.append("-D" + val)
         elif kind == "-I":
             flags.append("-I" + os.path.join(directory, val))
         else:
             flags += ["-isystem", os.path.join(directory, val)]
     return flags
+
+
+def refuse(msg):
+    sys.stderr.write("check_ext_off: %s\n" % msg)
+    sys.exit(2)
+
+
+def check_build(commands, options, allow_foreign):
+    """Exit 2 unless the build's compile commands are for this tree and define none of the options (or a longer name)."""
+    tree = os.path.realpath(TREE) + os.sep
+    if not any(k.startswith(tree) for k in commands) and not allow_foreign:
+        refuse("compile_commands.json is missing or names another source tree: every file would silently fall back to "
+               "fixed include dirs and CMake macros would not be set (pass --allow-foreign-build to accept that)")
+    for directory, toks in commands.values():
+        for i, t in enumerate(toks):
+            val = toks[i + 1] if t == "-D" and i + 1 < len(toks) else t[2:] if t.startswith("-D") else None
+            name = val.split("=")[0] if val else ""
+            if any(name.startswith(o) for o in options):
+                refuse("the build's compile_commands.json defines %s: use an OFF build" % name)
 
 
 def find_entry(commands, path):
@@ -143,7 +160,7 @@ def is_cuda(f):
 
 def passes(f, a, incs, entry, archs):
     """[(pass name, command, flags)] for source file f: one pass, or host plus one per CUDA arch."""
-    flags = (entry_flags(entry, a.options_list) if entry else []) + incs
+    flags = (entry_flags(entry) if entry else []) + incs
     if f.startswith("ggml/"):
         flags += ["-I" + os.path.join(TREE, d) for d in ("ggml/src", "ggml/src/ggml-cuda", "ggml/src/ggml-cuda/vendors")]
         flags.append("-I" + os.path.join(TREE, a.build_dir, "ggml/src"))
@@ -192,6 +209,10 @@ def main():
                     help="option registry, one name per line (default: ext_options.txt next to this script)")
     ap.add_argument("--option", action="append", default=[], metavar="NAME",
                     help="an extra option name to check (repeatable); OFF means not defined")
+    ap.add_argument("--allow-foreign-build", action="store_true",
+                    help="accept a --build-dir whose compile_commands.json is missing or names another source tree")
+    ap.add_argument("--no-arch-pass", action="store_true",
+                    help="accept that device code is not checked when the build has no CMAKE_CUDA_ARCHITECTURES")
     ap.add_argument("--scratch", required=True, help="directory for temporary copies (outside the tree)")
     a = ap.parse_args()
 
@@ -223,7 +244,15 @@ def main():
         inc.append("-I" + os.path.join(bd, d))
     commands = load_compile_commands(bd)
     archs = cuda_archs(bd)
-    a.options_list = options
+    check_build(commands, options, a.allow_foreign_build)
+    if any(is_cuda(f) for f in files):
+        if archs:
+            print("CUDA device passes: %s" % ", ".join("__CUDA_ARCH__=%d" % n for n in archs))
+        elif a.no_arch_pass:
+            print("CUDA device code NOT checked (--no-arch-pass): the build has no CMAKE_CUDA_ARCHITECTURES")
+        else:
+            refuse("CUDA files are checked but %s has no CMAKE_CUDA_ARCHITECTURES (no CMakeCache.txt?): the device code "
+                   "would not be checked (pass --no-arch-pass to accept that)" % bd)
     counts = {"identical": 0, "empty": 0, "differ": 0}
     for idx, f in enumerate(files):
         base = sh(["git", "show", "%s:%s" % (a.base, f)])
@@ -238,7 +267,7 @@ def main():
         for tag, text in (("new", None), ("old", base.stdout if base.returncode == 0 else None)):
             if tag == "new":
                 with open(mod_path, encoding="utf-8", errors="surrogateescape") as fh:
-                    text = fh.read()
+                    text = new_text = fh.read()
             if text is None:
                 copies.append(None)
                 continue
@@ -271,6 +300,9 @@ def main():
                 status = "DIFFERS (%s pass), first difference:\n  base: %s\n  now:  %s" % (
                     name, orig[first][:200] if first < len(orig) else "(end)", mod[first][:200] if first < len(mod) else "(end)")
                 break
+        if status is None and old_copy is not None and total == 0 and base.stdout != new_text:
+            status = "DIFFERS (0 lines in both versions but the text changed: not checkable standalone, e.g. a header whose " \
+                     "code is under a macro its includers define)"
         if status is None and old_copy is None:
             print("%-40s new file: compiles to nothing with the switch OFF [%s]" % (f, note))
             counts["empty"] += 1
