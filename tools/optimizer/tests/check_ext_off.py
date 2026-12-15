@@ -8,11 +8,16 @@ For every tracked or untracked source file that mentions one of the options (and
 preprocess the base revision's text and the working copy with the options undefined, normalise __FILE__/__LINE__ in
 the output, and compare. Files new since the base revision must compile to nothing with the options OFF.
 
-Only .cpp files are preprocessed. Other source files that mention an option are listed as skipped; CMake files that
-mention an option are listed but not checked.
+Every source file is preprocessed: .cpp and headers with --cxx, .c with --cc (-std=c11), .cu/.cuh with --cxx as C++17
+with -D__CUDACC__ and --nvcc-include (plus the ggml include dirs for files under ggml/). A file that cannot be
+preprocessed is printed with its error and counted as DIFFERS. CMake files that mention an option are listed but not
+checked. The run ends with a summary line and exits 1 if any file differs.
 
-  python3 -I tools/optimizer/tests/check_ext_off.py [--base HEAD] [--build-dir build] [--cxx g++]
-                                                    [--options FILE] [--option NAME ...] --scratch DIR
+A file matches when it mentions an option name, or a longer name that starts with it (NAME_TABLE for NAME).
+
+  python3 -I tools/optimizer/tests/check_ext_off.py [--base HEAD] [--build-dir build] [--cxx g++] [--cc gcc]
+                                                    [--nvcc-include DIR] [--options FILE] [--option NAME ...]
+                                                    --scratch DIR
 Writes temporary copies into --scratch (default: a directory under the system temp dir is NOT used; pass one).
 """
 import argparse
@@ -27,6 +32,7 @@ SOURCE_PATHSPECS = ["*.cpp", "*.h", "*.hpp", "*.c", "*.cu", "*.cuh"]
 SOURCE_SUFFIXES = (".cpp", ".h", ".hpp", ".c", ".cu", ".cuh")
 CMAKE_PATHSPECS = ["*CMakeLists.txt", "*.cmake"]
 CMAKE_SUFFIXES = ("CMakeLists.txt", ".cmake")
+DEFAULT_NVCC_INCLUDE = "/usr/local/cuda/include" if os.path.isdir("/usr/local/cuda/include") else None
 NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
@@ -34,12 +40,30 @@ def sh(cmd, **kw):
     return subprocess.run(cmd, capture_output=True, text=True, cwd=TREE, **kw)
 
 
-def preprocess(cxx, path, includes):
-    p = subprocess.run([cxx, "-std=c++17", "-E", "-P", "-DNDEBUG"] + includes + [path], capture_output=True, text=True)
+class PreprocessError(Exception):
+    pass
+
+
+def preprocess(cmd, path, flags):
+    p = subprocess.run(cmd + ["-E", "-P", "-DNDEBUG"] + flags + [path], capture_output=True, text=True)
     if p.returncode != 0:
-        raise SystemExit("preprocessing failed for %s:\n%s" % (path, p.stderr[-2000:]))
+        raise PreprocessError(p.stderr[-2000:])
     out = [ln for ln in p.stdout.splitlines() if ln.strip()]
     return [re.sub(r'"[^"]*", \d+', '"F", L', ln) for ln in out]
+
+
+def compiler(f, a, incs):
+    """The preprocessor command and its flags for source file f."""
+    if f.endswith(".c"):
+        return [a.cc, "-std=c11"], incs
+    if f.endswith((".cu", ".cuh")):
+        flags = ["-D__CUDACC__"] + incs
+        if a.nvcc_include:
+            flags.append("-I" + a.nvcc_include)
+        if f.startswith("ggml/"):
+            flags += ["-I" + os.path.join(TREE, d) for d in ("ggml/src", "ggml/src/ggml-cuda", "ggml/src/ggml-cuda/vendors")]
+        return [a.cxx, "-x", "c++", "-std=c++17"], flags
+    return [a.cxx, "-std=c++17"], incs
 
 
 def read_registry(path):
@@ -70,7 +94,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--base", default="HEAD")
     ap.add_argument("--build-dir", default="build", help="a configured build dir (for generated headers)")
-    ap.add_argument("--cxx", default="g++")
+    ap.add_argument("--cxx", default="g++", help="C++ preprocessor (.cpp, headers, .cu, .cuh)")
+    ap.add_argument("--cc", default="gcc", help="C preprocessor (.c)")
+    ap.add_argument("--nvcc-include", default=DEFAULT_NVCC_INCLUDE, metavar="DIR",
+                    help="CUDA toolkit include dir for .cu/.cuh (default: /usr/local/cuda/include if it exists)")
     ap.add_argument("--options", default=REGISTRY, metavar="FILE",
                     help="option registry, one name per line (default: ext_options.txt next to this script)")
     ap.add_argument("--option", action="append", default=[], metavar="NAME",
@@ -91,7 +118,8 @@ def main():
     if not options:
         ap.error("no ext options to check (registry %s is empty and no --option was given)" % a.options)
 
-    pattern = r"\b(" + "|".join(re.escape(o) for o in options) + r")\b"
+    # \b at the start only: a file that mentions just NAME_SUFFIX (a longer name) is found as well
+    pattern = r"\b(" + "|".join(re.escape(o) for o in options) + r")"
     os.makedirs(a.scratch, exist_ok=True)
     files = grep_files(pattern, SOURCE_PATHSPECS, SOURCE_SUFFIXES)
     cmake_files = grep_files(pattern, CMAKE_PATHSPECS, CMAKE_SUFFIXES)
@@ -102,27 +130,33 @@ def main():
         inc.append("-I" + os.path.join(TREE, d))
     for d in ("common", "tools/server"):
         inc.append("-I" + os.path.join(bd, d))
-    bad = 0
+    counts = {"identical": 0, "empty": 0, "differ": 0}
     for f in files:
-        if not f.endswith(".cpp"):
-            print("skipped (not yet preprocessed): %s" % f)
-            continue
         base = sh(["git", "show", "%s:%s" % (a.base, f)])
         mod_path = os.path.join(TREE, f)
         incs = inc + ["-I" + os.path.join(TREE, os.path.dirname(f))]
-        mod = preprocess(a.cxx, mod_path, incs)
-        if base.returncode != 0:
-            ok = not mod or all(not ln.strip() for ln in mod)
-            print("%-40s new file: %s with the switch OFF" % (f, "compiles to nothing" if ok else "NOT EMPTY"))
-            bad += not ok
+        cmd, flags = compiler(f, a, incs)
+        try:
+            mod = preprocess(cmd, mod_path, flags)
+            if base.returncode != 0:
+                ok = not mod or all(not ln.strip() for ln in mod)
+                print("%-40s new file: %s with the switch OFF" % (f, "compiles to nothing" if ok else "NOT EMPTY"))
+                counts["empty" if ok else "differ"] += 1
+                continue
+            # one folder per file, so a copied base header never shadows the real one for a later file's quote includes
+            tmp_dir = os.path.join(a.scratch, "f%d" % files.index(f))
+            os.makedirs(tmp_dir, exist_ok=True)
+            tmp = os.path.join(tmp_dir, os.path.basename(f))
+            with open(tmp, "w") as fh:
+                fh.write(base.stdout)
+            orig = preprocess(cmd, tmp, flags)
+        except PreprocessError as e:
+            print("%-40s DIFFERS (cannot be preprocessed):\n%s" % (f, e))
+            counts["differ"] += 1
             continue
-        tmp = os.path.join(a.scratch, os.path.basename(f))
-        with open(tmp, "w") as fh:
-            fh.write(base.stdout)
-        orig = preprocess(a.cxx, tmp, incs)
         same = orig == mod
         print("%-40s %s (%d lines)" % (f, "identical with the switch OFF" if same else "DIFFERS", len(mod)))
-        bad += not same
+        counts["identical" if same else "differ"] += 1
     for f in cmake_files:
         try:
             with open(os.path.join(TREE, f), encoding="utf-8", errors="replace") as fh:
@@ -130,9 +164,11 @@ def main():
         except OSError:
             continue
         for opt in options:
-            if re.search(r"\b%s\b" % re.escape(opt), text):
+            if re.search(r"\b%s" % re.escape(opt), text):
                 print("cmake file mentions %s: %s (not checked by preprocessing)" % (opt, f))
-    sys.exit(1 if bad else 0)
+    print("checked %d files for %d options: %d identical, %d new-and-empty, %d differ"
+          % (len(files), len(options), counts["identical"], counts["empty"], counts["differ"]))
+    sys.exit(1 if counts["differ"] else 0)
 
 
 if __name__ == "__main__":
