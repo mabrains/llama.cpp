@@ -1121,5 +1121,94 @@ class TCheckExtOff(unittest.TestCase):
         self.assertIn("stale", out)
 
 
+class TRunGate(unittest.TestCase):
+    """run_gate.py with subprocess.run replaced by a fake: every check's verdict comes from canned output."""
+
+    def setUp(self):
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import run_gate
+        self.rg = run_gate
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="run_gate_"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        for d in ("on/bin", "off"):
+            os.makedirs(os.path.join(self.tmp, d))
+        tbo = os.path.join(self.tmp, "on", "bin", "test-backend-ops")
+        with open(tbo, "w") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(tbo, 0o755)
+        self.targets = os.path.join(self.tmp, "t.args")
+        with open(self.targets, "w") as f:
+            f.write("--target a=/m/a.gguf --target 'b=/m/b c.gguf'\n")
+        self.out = os.path.join(self.tmp, "gate.json")
+        self.calls = []
+
+    def fake(self, bad=None, raises=None):
+        def run(argv, **kw):
+            self.calls.append(argv)
+            joined = " ".join(argv)
+            if raises and raises in joined:
+                raise OSError("boom")
+            ok = not (bad and bad in joined)
+            if "test_optimizer.py" in joined:
+                return subprocess.CompletedProcess(argv, 0 if ok else 1, "",
+                                                   "Ran 61 tests in 1s\n\n" + ("OK" if ok else "FAILED (failures=1)"))
+            if "lint.sh" in joined:
+                return subprocess.CompletedProcess(argv, 0 if ok else 1, "lint: all steps passed\n" if ok else "lint: failed: flake8\n", "")
+            if "test-backend-ops" in joined:
+                n = "10/10" if ok else "9/10"
+                return subprocess.CompletedProcess(argv, 0 if ok else 1,
+                                                   "\x1b[1;32mOK\x1b[0m\n  %s tests passed\n  Backend CUDA0: \x1b[1;32mOK\x1b[0m\n" % n, "")
+            return subprocess.CompletedProcess(argv, 0 if ok else 2, "done\n", "" if ok else "refused: bad build\n")
+        return run
+
+    def run_gate(self, **kw):
+        from unittest import mock
+        args = self.rg.argparse.Namespace(on=os.path.join(self.tmp, "on"), off=os.path.join(self.tmp, "off"), base="B",
+                                          ops="RMS_NORM,MUL", targets_args=self.targets, out=self.out, skip_build=False,
+                                          work_dir=None, timeout=5)
+        with mock.patch("subprocess.run", self.fake(**kw)):
+            return self.rg.run_gate(args)
+
+    def test_all_pass(self):
+        res = self.run_gate()
+        self.assertTrue(res["all_ok"], res)
+        names = [c["name"] for c in res["checks"]]
+        self.assertEqual(names, ["unit tests", "ext-off check", "lint", "test-backend-ops RMS_NORM",
+                                 "test-backend-ops MUL", "optimize.py hook-test", "optimize.py check-load"])
+        with open(self.out) as f:
+            on_disk = json.load(f)
+        self.assertEqual(on_disk["base"], "B")
+        self.assertTrue(all(os.path.exists(c["log"]) and c["ok"] for c in on_disk["checks"]))
+        hook = [c for c in self.calls if "hook-test" in c][0]
+        self.assertIn("b=/m/b c.gguf", hook)
+
+    def test_failing_op_flips_all_ok(self):
+        res = self.run_gate(bad="-o MUL")
+        self.assertFalse(res["all_ok"])
+        bad = [c for c in res["checks"] if not c["ok"]]
+        self.assertEqual([c["name"] for c in bad], ["test-backend-ops MUL"])
+        self.assertIn("9/10", bad[0]["summary"])
+
+    def test_exit_2_of_ext_off_is_a_failure_with_message(self):
+        res = self.run_gate(bad="check_ext_off.py")
+        c = [x for x in res["checks"] if x["name"] == "ext-off check"][0]
+        self.assertFalse(c["ok"])
+        self.assertIn("refused: bad build", c["summary"])
+
+    def test_unstartable_check_is_recorded_not_raised(self):
+        res = self.run_gate(raises="lint.sh")
+        self.assertFalse(res["all_ok"])
+        c = [x for x in res["checks"] if x["name"] == "lint"][0]
+        self.assertIn("could not run", c["summary"])
+        self.assertTrue(os.path.exists(self.out))
+
+    def test_ansi_stripped_and_missing_binary(self):
+        self.assertEqual(self.rg.strip_ansi("\x1b[1;31mFAIL\x1b[0m"), "FAIL")
+        os.remove(os.path.join(self.tmp, "on", "bin", "test-backend-ops"))
+        res = self.run_gate()
+        self.assertFalse(res["all_ok"])
+        self.assertIn("not found", [c for c in res["checks"] if "MUL" == c["name"][-3:]][0]["summary"])
+
+
 if __name__ == "__main__":
     unittest.main()
