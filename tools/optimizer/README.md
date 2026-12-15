@@ -286,7 +286,13 @@ name for one run.
 A changed source file that mentions no option is not preprocessed, so a guard removed entirely would go unseen. Such a
 file (a fix that applies to every build, or a test) must be listed in `tools/optimizer/tests/ext_unconditional.txt` as
 `path  # reason`; the reason is required. Any other changed file fails with `UNCHECKED`. A listed file that is no longer
-changed is reported as stale.
+changed is reported as stale. The list is per file: a later ext-only edit to a listed file is not preprocessed either,
+so remove the entry (or guard the edit and let the file mention the option) when such a file gets option-specific code.
+
+Limits: each file is preprocessed with the tree's copies of the headers it includes, so an unguarded change inside a
+header that only shows through its includers is caught only when the header itself preprocesses differently (a header
+whose text changed but that preprocesses to nothing counts as differing). Only the build's own view is checked (its
+`-march`/CPU flags and its CUDA architectures), not other CPU variants or a scalar build.
 
 Exit codes: 0 when every file is identical or new and empty and nothing is unchecked; 1 when a file differs or a changed
 file is unchecked; 2 for usage errors and refusals. The unit tests of the script are in `test_optimizer.py`
