@@ -3,8 +3,13 @@
 A reading taken while another job holds memory or CPU would make the RAM tier too small (or too large once that job
 ends), so the reading waits for the quiet check and cannot be forced with --ignore-load. The amount to leave for other
 apps is the user's: asked in interactive mode, read from the config (`ram_leave_gib`) in batch mode.
+
+A memory limit on this process's cgroup (a systemd user slice, a service's MemoryHigh/MemoryMax, a container) caps
+the budget too: page cache of mmapped weights counts against it, so experts placed in RAM beyond it are evicted and
+read from the SSD again on every pass. The limit's room (limit minus what the group holds besides reclaimable page
+cache) is the cap.
 """
-from .common import GIB, log, now_iso
+from .common import GIB, cgroup_memory, log, now_iso
 from . import quiet
 
 
@@ -46,10 +51,18 @@ def measure(s):
     cap = ((s.state.get("caps") or {}).get("ram_gib") or (s.cfg.get("caps") or {}).get("ram_gib"))
     if cap:
         budget = min(budget, int(float(cap) * GIB))
+    cg = cgroup_memory()
+    cgt = (cg or {}).get("tightest")
+    limited_by = "free RAM"
+    if cgt and cgt["room_bytes"] < budget:
+        budget, limited_by = int(cgt["room_bytes"]), "cgroup %s memory limit" % cgt["cgroup"]
     rec = {"at": now_iso(), "available_bytes": avail, "total_bytes": total, "leave_gib": float(leave), "cap_gib": cap,
-           "budget_bytes": budget, "quiet": tag, "kind": "measured on a quiet machine"}
+           "cgroup": cgt, "limited_by": limited_by, "budget_bytes": budget, "quiet": tag, "kind": "measured on a quiet machine"}
     s.state["ram_budget"] = rec
     s.save()
-    log("RAM budget: %.1f GiB (free %.1f GiB on a quiet machine, %.1f GiB left for other apps%s)" % (
-        budget / GIB, avail / GIB, float(leave), ", cap %s GiB" % cap if cap else ""))
+    log("RAM budget: %.1f GiB (free %.1f GiB on a quiet machine, %.1f GiB left for other apps%s%s)" % (
+        budget / GIB, avail / GIB, float(leave), ", cap %s GiB" % cap if cap else "",
+        "; limited by the %s: %.1f GiB (memory.high %s, memory.max %s), %.1f GiB of it in use" % (
+            limited_by, cgt["limit_bytes"] / GIB, cgt["high_bytes"], cgt["max_bytes"], cgt["in_use_bytes"] / GIB)
+        if limited_by != "free RAM" else ""))
     return rec

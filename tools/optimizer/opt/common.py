@@ -36,6 +36,59 @@ def run(cmd, timeout=60, env=None, cwd=None):
         return None, "", "timeout"
 
 
+def cgroup_memory(proc_cgroup="/proc/self/cgroup", root="/sys/fs/cgroup"):
+    """Memory limits of this process's cgroup (v2) and its ancestors, or None without one.
+
+    A limit caps what the process can keep in RAM, page cache of mmapped model files included: beyond it the kernel
+    evicts weight pages and they are read from the SSD again. memory.high (reclaim and throttling start) counts before
+    memory.max (the hard limit). 'in_use' leaves out the reclaimable page cache already charged to the group, so an
+    earlier run's cached files do not shrink the room. 'tightest' is the level with the least room."""
+    try:
+        with open(proc_cgroup) as f:
+            path = next((ln.split("::", 1)[1].strip() for ln in f if ln.startswith("0::")), None)
+    except OSError:
+        return None
+    if path is None:
+        return None
+
+    def rd(p):
+        try:
+            with open(p) as f:
+                return f.read()
+        except OSError:
+            return None
+    levels, d = [], path
+    while True:
+        full = os.path.join(root, d.lstrip("/"))
+        lim = {}
+        for k in ("max", "high", "current", "swap.max"):
+            v = (rd(os.path.join(full, "memory." + k)) or "").strip()
+            if v and v != "max":
+                try:
+                    lim[k.replace(".", "_")] = int(v)
+                except ValueError:
+                    pass
+        if lim.get("max") is not None or lim.get("high") is not None:
+            st = {}
+            for ln in (rd(os.path.join(full, "memory.stat")) or "").splitlines():
+                k, _, v = ln.partition(" ")
+                if v.strip().isdigit():
+                    st[k] = int(v)
+            cache = st.get("active_file", 0) + st.get("inactive_file", 0)
+            limit = min(x for x in (lim.get("high"), lim.get("max")) if x is not None)
+            in_use = max(0, (lim.get("current") or 0) - cache)
+            levels.append({"cgroup": d or "/", "high_bytes": lim.get("high"), "max_bytes": lim.get("max"),
+                           "swap_max_bytes": lim.get("swap_max"), "current_bytes": lim.get("current"),
+                           "page_cache_bytes": cache, "limit_bytes": limit, "in_use_bytes": in_use,
+                           "room_bytes": max(0, limit - in_use)})
+        if d in ("", "/"):
+            break
+        d = os.path.dirname(d)
+    if not levels:
+        return None
+    return {"levels": levels, "tightest": min(levels, key=lambda r: r["room_bytes"])}
+
+
 def read_json(path, default=None):
     try:
         with open(path) as f:

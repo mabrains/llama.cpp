@@ -68,6 +68,9 @@ Before any measurement the tool checks the load average, the top CPU consumers, 
 holding the GPU, and memory pressure (PSI). Interactive mode warns and offers to wait, run anyway or abort; batch mode
 waits up to `max_wait_s` and then needs `--ignore-load`. **A benchmark never starts while another process holds the
 GPU**; `--ignore-load` only waives the CPU and memory conditions. The thresholds are config keys (`quiet`).
+A check that follows the tool's own run (the sweep's checks between its benchmarks) judges CPU load by the CPUs busy
+during a one-second sample instead of the 1-minute load average, which still counts the finished run for a minute or
+two; the tag stored with the result says which reading decided (`judged_by`).
 
 ### Measurement store and speed history
 
@@ -112,6 +115,13 @@ The RAM tier is planned from free RAM read **only on a quiet machine** (load, bu
 must pass the quiet check; `--ignore-load` does not apply to this reading), minus the RAM you leave for other apps
 (asked, or `ram_leave_gib`), within `caps.ram_gib`. It is re-read at every planning step (`ram-budget`, `models`,
 `measure-variants`). The free-RAM figure in the machine profile is a snapshot and is not used for planning.
+
+A **cgroup memory limit** on the process (a systemd user slice or service with `MemoryHigh`/`MemoryMax`, a container)
+caps the budget as well: the page cache of a memory-mapped model is charged to the group, so weights placed in RAM
+beyond the limit are evicted and read from the SSD again. The budget is the tightest level's room: `memory.high` (or
+`memory.max`) minus what the group holds besides reclaimable page cache. A MoE placement whose RAM part exceeds the
+budget is flagged (`ram_overflow_mib`, `ssd_paged_share`) and its decode estimate adds that share at the SSD paging
+rate. The profile records the limits under `memory.cgroup_memory_limits`.
 
 ## Steps
 
@@ -165,6 +175,53 @@ must pass the quiet check; `--ignore-load` does not apply to this reading), minu
    longest context with the others under "other options", and writes the INI and the switch table you approve.
 8. **router-test** starts one `llama-server --models-preset ... --models-max 1` and alternates requests between
    models, comparing each model's speed after a swap with its tuned value.
+
+## Measured speed without the weights
+
+Three measurements answer "how fast on this machine" for models that are not downloaded:
+
+- **Transfer paths** (`bench/paths.cu`, run by **detect** with `--measure full` and `--ssd-file <a large file>`):
+  SSD to RAM and SSD to VRAM with O_DIRECT (1 and 4 threads, 8 MiB reads, double-buffered uploads), pinned RAM to
+  VRAM in expert-sized pieces (1 to 8 MiB), and RAM to VRAM while 8 CPU threads stream RAM (with the CPU stream's own
+  rate during the copies). The last one shows how much CPU-side expert work slows weight uploads. The results go in
+  `profile.json` under `measurements.paths`; the planner's SSD tier uses the O_DIRECT rate.
+- **probe-compute** (`--variants <base>:<quant>,...` or `--types q4_k,iq3_s,...`): llama.cpp's own kernels per weight
+  type and backend, timed by `test-backend-ops perf`: MUL_MAT (dense) and MUL_MAT_ID (experts) at the decode width
+  (n=1) and a prompt width (n=512). The weight bytes per run give the read rate (decode), the FLOPs per run the compute
+  rate (prompt). test-backend-ops repeats each op on the same weights, so a matrix that fits in the last-level cache
+  (GPU L2, CPU L3) is timed at cache speed; those rows are flagged `cache_resident`. Output: `<work>/compute.json`.
+- **sweep** (`--variants ...`, `--kv q8_0,...`, `--ctx 32768,...`): end-to-end tok/s on a **synthetic model**. The real
+  header (from the models step) is written with random but valid blocks of each tensor's type, made by ggml's own
+  `ggml_quantize_chunk` (`opt/synth.py`). Float tensors get values by role (`FLOAT_ROLES`): norms near 1.0, a
+  recurrent layer's stored decay negative, dt biases, short conv kernels, routers with no common term. The model computes
+  garbage, but its kernels, memory traffic and placement are the real model's, and its activations stay finite, so
+  tokens spread over the experts as in a real model. Lookup
+  tables (token and per-layer embeddings) stay holes, as they are read by rows only. At every point the models step
+  planned (per KV type and context: the MoE placement `-ngl 999 -ncmoe <n>` with the most expert layers on the GPU, or
+  all on the GPU for a model that fits), it runs an unrecorded warm-up, then `llama-bench` prompt and decode at depth 0
+  (with repetitions), then `llama-batched-bench`: parallel requests at a short prompt (`sweep_parallel`, aggregate
+  decode tok/s), and the context's KV size shared by n parallel long requests (n from `sweep_parallel`, each prompt
+  ctx/n tokens: prefill rate, time to first token, then decode; n = 1 is one request filling the context), so every
+  n fits the placement planned for that context. llama-batched-bench keeps no copy of the context state, unlike
+  `llama-bench -d`, whose copy (gigabytes at long contexts) would take RAM from the weights. It writes
+  `<work>/sweep.json`: every run plus, per context, the fastest setup for one long request, the highest-quality one
+  (bits per weight) within `sweep_quality_slack` of it, and the setup with the most aggregate decode throughput over
+  parallel long requests. Runs are stored as `synthetic-measured`. The synthetic files are deleted afterwards
+  (`keep_synthetic` keeps them); they are written with O_DIRECT in 64 MiB windows, then read once so the page cache
+  holds them as a served model's would.
+  - **Routing check** (`opt/routecheck.py`, `bench/routestat.cpp`, on by default: `sweep_route_check`). Before a file's
+    points, routestat decodes random tokens at depths 0 and 4096. It reads the router's top-k and logits through an
+    eval callback and reports the distinct experts chosen against uniform routing, the top-k overlap of consecutive
+    tokens, and output logits that are not finite. A synthetic copy whose activations overflow, or whose routing
+    collapses to a few experts, is not measured. Such a copy decodes without touching the experts paged out of RAM,
+    so it would measure too fast. routestat is built against the headers and libraries of the binaries being measured.
+  - **Real files** (`sweep_local_files`: variant to the local first shard). A downloaded variant is measured on its
+    real file (never deleted; stored as `measured`). Its runs are kept apart from a synthetic twin's (`fill`), so the
+    two can be compared, and the per-context picks use the real one.
+  - **Calibration.** MoE runs whose CPU experts all stay in RAM give the CPU decode efficiency (from
+    llama-batched-bench's short decode, which decodes as a server does). Runs with experts paged from the SSD then give
+    the effective paging rate. The estimate uses it for the paged share in place of the profile's mmap probe.
+  - Speculative drafting (MTP, DFlash) cannot be measured this way: random weights give no draft acceptance.
 
 ## The quality axis
 

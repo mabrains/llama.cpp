@@ -18,6 +18,7 @@ def machine(profile, caps=None, margin_frac=0.0, ram=None):
     mm = mem.get("measured") or {}
     ssd = (profile.get("measurements") or {}).get("ssd") or {}
     vram_free = gm.get("vram_free_mib_with_context")
+    paths = ((profile.get("measurements") or {}).get("paths") or {}).get("gbps") or {}
     m = {
         "gpu_name": (gpu or {}).get("name"),
         "vram_free_mib": vram_free,
@@ -29,6 +30,13 @@ def machine(profile, caps=None, margin_frac=0.0, ram=None):
         "ram_total_bytes": mem.get("total_bytes"),
         "ram_available_bytes": mem.get("available_bytes"),
         "ssd_gbps": ssd.get("cold_random_1mib_8threads_gbps") or ((ssd.get("gbps") or {}).get("random 1 MiB x 8 threads")),
+        # bench/paths: the transfer paths an offloaded model uses (None when not measured)
+        "ssd_odirect_gbps": paths.get("SSD->RAM O_DIRECT 4 threads"),
+        "ssd_to_vram_gbps": paths.get("SSD->VRAM O_DIRECT 4 threads"),
+        "h2d_pinned_alone_gbps": paths.get("RAM->VRAM pinned alone"),
+        "h2d_under_cpu_load_gbps": paths.get("RAM->VRAM pinned under 8-thread RAM stream"),
+        "ram_stream_during_h2d_gbps": paths.get("RAM stream 8 threads during RAM->VRAM"),
+        "h2d_expert_piece_gbps": {k.split()[2]: v for k, v in paths.items() if k.startswith("RAM->VRAM pinned") and "pieces" in k},
         "p_cores": len(((profile.get("cpu") or {}).get("hybrid") or {}).get("p_cores") or []) or (profile.get("cpu") or {}).get("physical_cores"),
         "cores": (profile.get("cpu") or {}).get("physical_cores"),
     }

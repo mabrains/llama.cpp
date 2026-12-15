@@ -17,6 +17,8 @@ Measurement tools (built from tools/optimizer/bench/*.c|cu into --bench-dir with
   cpu_dot  (gcc -O3 -march=native)   int8 dot GOPS per CPU set (P-cores, E-cores, all; L2-resident and RAM-streamed)
   membw    (nvcc -O3 -arch=sm_XX)    VRAM read, D2D copy, PCIe H2D/D2H pinned and pageable, free VRAM after context
   ssdread  (gcc -O2 -pthread)        cold sequential / random reads of a large file (needs --ssd-file)
+  paths    (nvcc -O3 -arch=sm_XX)    SSD->RAM and SSD->VRAM with O_DIRECT, expert-sized RAM->VRAM copies, RAM->VRAM
+                                     while the CPU streams RAM (needs --ssd-file and an NVIDIA GPU)
   ov_probe.py (OpenVINO python)      NPU / iGPU properties, matmul latency at expert shapes, launch latency, host tensors
 
 Every figure in the profile is tagged with how it was obtained: "measured" (run here), "reported" (driver / sysfs /
@@ -347,6 +349,19 @@ def probe_memory():
             pass
         # DIMM info is root-only (dmidecode); report the sysfs edac/memory type if visible
         rec["dimm_info"] = "needs root (dmidecode); not read"
+        # memory limits of this process's cgroup v2 and its ancestors: they cap the RAM a model server started from
+        # here can keep resident, page cache of mmapped weights included
+        cg = (read("/proc/self/cgroup", "") or "").splitlines()
+        path = next((ln.split("::", 1)[1] for ln in cg if ln.startswith("0::")), None)
+        limits = []
+        while path is not None:
+            d = "/sys/fs/cgroup" + (path if path != "/" else "")
+            lim = {k: read(f"{d}/memory.{k}") for k in ("max", "high", "current", "swap.max")}
+            lim = {k.replace(".", "_"): int(v) for k, v in lim.items() if v and v != "max" and v.isdigit()}
+            if "max" in lim or "high" in lim:
+                limits.append(dict(cgroup=path or "/", **{k + "_bytes": v for k, v in lim.items()}))
+            path = None if path in ("", "/") else os.path.dirname(path)
+        rec["cgroup_memory_limits"] = limits
     elif IS_MAC:
         rc, out = run(["sysctl", "-n", "hw.memsize"])
         rec["total_bytes"] = int(out) if rc == 0 else None
@@ -848,6 +863,7 @@ def build_bench(bench_src, bench_dir, nvcc_arch, log):
                  ("cpu_dot", "cpu_dot.c", [gcc, "-O3", "-march=native", "-fopenmp"])]
     if nvcc and nvcc_arch:
         jobs.append(("membw", "membw.cu", [nvcc, "-O3", f"-arch=sm_{nvcc_arch}"]))
+        jobs.append(("paths", "paths.cu", [nvcc, "-O3", "-std=c++17", f"-arch=sm_{nvcc_arch}"]))
     for name, src, cc in jobs:
         srcp, exe = os.path.join(bench_src, src), os.path.join(bench_dir, name)
         if not os.path.exists(srcp):
@@ -856,7 +872,7 @@ def build_bench(bench_src, bench_dir, nvcc_arch, log):
         if os.path.exists(exe) and os.path.getmtime(exe) >= os.path.getmtime(srcp):
             built[name] = "up to date"
             continue
-        cmd = cc + ["-o", exe, srcp] + (["-lpthread"] if name == "cpu_dot" else [])
+        cmd = cc + ["-o", exe, srcp] + (["-lpthread"] if name in ("cpu_dot", "paths") else [])
         try:
             p = subprocess.run(cmd, cwd=bench_dir, capture_output=True, text=True, timeout=600)
             built[name] = "built" if p.returncode == 0 else f"failed: {p.stderr.strip()[:300]}"
@@ -977,6 +993,31 @@ def measure_gpu(bench_dir, mode, gpus):
         if m:
             rec[f"h2d_{kind}_gbps"] = float(m.group(1))
             rec[f"d2h_{kind}_gbps"] = float(m.group(2))
+    return rec
+
+
+def measure_paths(bench_dir, mode, ssd_file, gpus):
+    """The transfer paths of an offloaded model (bench/paths): SSD->RAM and SSD->VRAM with O_DIRECT, expert-sized
+    pinned RAM->VRAM copies, and RAM->VRAM while 8 CPU threads stream RAM (and the CPU rate during the copies)."""
+    exe = os.path.join(bench_dir, "paths")
+    if not os.path.exists(exe):
+        return {"available": False, "reason": "paths binary missing (build with --build-bench; needs nvcc)"}
+    if not any(g.get("vendor") == "NVIDIA" for g in gpus):
+        return {"available": False, "reason": "no NVIDIA GPU"}
+    if not ssd_file or not os.path.exists(ssd_file):
+        return {"available": False, "reason": "no --ssd-file (a large file on the model storage path)"}
+    rc, out = run([exe, ssd_file, "1024" if mode == "quick" else "2048"], timeout=1800)
+    if rc != 0:
+        return {"available": False, "reason": f"paths rc={rc}: {(out or '')[:200]}"}
+    rec = {"available": True, "file": ssd_file, "method": "bench/paths (O_DIRECT reads into pinned buffers, cudaMemcpyAsync "
+           "overlapped with the next read; pinned copies of 1-8 MiB; 8 CPU threads streaming 1 GiB during copies)",
+           "raw": out.strip().splitlines(), "gbps": {}, "us_per_copy": {}}
+    for line in rec["raw"]:
+        m = re.match(r"(.+?)\s{2,}(-?[\d.]+) GB/s(?:\s+([\d.]+) us/copy)?", line)
+        if m:
+            rec["gbps"][m.group(1).strip()] = float(m.group(2))
+            if m.group(3):
+                rec["us_per_copy"][m.group(1).strip()] = float(m.group(3))
     return rec
 
 
@@ -1158,6 +1199,7 @@ def main():
             meas["cpu_dot"] = measure_cpu_dot(args.bench_dir, profile["cpu"], args.measure)
             meas["gpu"] = measure_gpu(args.bench_dir, args.measure, gpus)
             meas["ssd"] = measure_ssd(args.bench_dir, args.measure, args.ssd_file, args.scratch)
+            meas["paths"] = measure_paths(args.bench_dir, args.measure, args.ssd_file, gpus)
             meas["igpu_zero_copy"] = measure_igpu_zero_copy(args.measure, args.bench_dir, gpus)
             if args.ov_bench == "auto":
                 meas["openvino"] = measure_openvino(python_ov, args.measure, os.path.join(args.scratch, "ov_cache"), npus, gpus)

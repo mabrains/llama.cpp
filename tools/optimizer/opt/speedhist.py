@@ -41,6 +41,10 @@ def tuned_settings(s, name):
     ent = next((e for e in cj.get("entries") or [] if e.get("label", "").split(_sep(s))[0] == name), None)
     ngl = (rec.get("placement") or {}).get("args") or ["-ngl", "999"]
     th = rec.get("threads")
+    if not th:
+        # a record without a thread count (e.g. a stage-A-only run): the machine's thread rule, as tune-run uses
+        from .probe import threads_rule
+        th = threads_rule(s.profile() or {})[0]
     if ent:
         d = ent["defaults"]
         bench = (list(ngl) + ["-fa", "on", "-t", d.get("n_threads") or th, "-ub", d["n_ubatch"], "-ctk", d["cache_type_k"],
@@ -53,9 +57,10 @@ def tuned_settings(s, name):
         bench = (list(ngl) + ["-fa", "on", "-t", th, "-ub", b["ub"], "-ctk", b["kv"], "-ctv", b["kv"]], dict(b.get("env") or {}),
                  "best stage-A point (no model-tune entry)")
     # server: the drafter's point (or the server point) at the server context
-    from .flow import best_drafter
+    from .flow import best_drafter, drafter_placement
     D = (rec.get("server") or {}).get("D") or {}
     key, extra, pk = best_drafter(D, rec.get("features") or {})
+    dpl = drafter_placement(D, key)
     ctx = rec.get("server_ctx")
     sp = rec.get("server_point")
     pt = None
@@ -67,7 +72,9 @@ def tuned_settings(s, name):
     if pt and ctx:
         server = {"args": [str(x) for x in point_args(ngl, th, pt, ctx)], "env": dict(pt.get("env") or {}), "point": point_key(pt),
                   "drafting": {"key": key, "extra": [str(x) for x in extra],
-                               "acceptance": ((D.get(key) or {}).get("summary") or {}).get("acceptance")} if key else None}
+                               "acceptance": ((D.get(key) or {}).get("summary") or {}).get("acceptance"),
+                               # a split model's drafter runs on a placement of its own (more weights on the CPU)
+                               "args": [str(x) for x in point_args(dpl, th, pt, ctx)] if dpl else None} if key else None}
     return {"bench": {"args": [str(x) for x in bench[0]], "env": bench[1], "source": bench[2]}, "server": server}
 
 
@@ -175,7 +182,8 @@ def measure(s, build_dirs, targets, csv_path, repin=False, protocol=None):
                     log("speed-history %s %s: no measured drafter, drafting-on run skipped" % (bname, t["name"]))
                     continue
                 quiet.wait_quiet(s.ui, ignore_load=s.cfg.get("ignore_load"), max_wait_s=s.cfg.get("max_wait_s", 1800))
-                r = runtune.server_run(bin_dir, t["path"], list(srv["args"]) + list(extra), srv["env"], prompts, s.cfg.get("server_port", 18089),
+                sargs = (dr or {}).get("args") if mode == "on" and (dr or {}).get("args") else srv["args"]
+                r = runtune.server_run(bin_dir, t["path"], list(sargs) + list(extra), srv["env"], prompts, s.cfg.get("server_port", 18089),
                                        os.path.join(wd, "%s_server_draft_%s.log" % (tagname, mode)), 192, seed=s.cfg["probe_seed"])
                 want = set(r.get("store_ids") or [])
                 rows += row_for_server([x for x in store.records() if x.get("id") in want], t["name"], mode, dr,

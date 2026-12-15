@@ -5,7 +5,7 @@ it is kept with everything needed to reuse it later under other settings (user r
 llama.cpp's dry-run projections are not measurements and are never stored here.
 
 Record (schema 1):
-  id, ts, schema, kind (measured | phantom-measured), tool_version, source (tool | import:<file>), partial
+  id, ts, schema, kind (measured | phantom-measured | synthetic-measured: opt.synth random blocks), tool_version, source (tool | import:<file>), partial
   machine   {fingerprint (the profile's redacted hash), state: load, quiet, GPU power limit, clocks, temperature,
              free VRAM, free RAM}
   build     {bin_dir, build_dir, commit, build_number, cmake_options {...}, cmake_hash, binary {path, sha256}}
@@ -127,7 +127,8 @@ def model_id(model_path):
     s = ACTIVE["s"]
     rp = os.path.realpath(model_path)
     if rp in PHANTOMS:
-        return dict(PHANTOMS[rp], path=model_path, file=os.path.basename(model_path)), "phantom-measured"
+        kind = "synthetic-measured" if PHANTOMS[rp].get("fill") == "synthetic" else "phantom-measured"
+        return dict(PHANTOMS[rp], path=model_path, file=os.path.basename(model_path)), kind
     for t in (s.state.get("phantom_targets") or []):
         if os.path.realpath(t["path"]) == rp:
             mj = read_json(s.state.get("models", "")) or {}
@@ -301,8 +302,13 @@ def base_record(kind, bin_dir, model_path, argv, env, workload, tag=None, log_pa
     b = build_id(bin_dir) if bin_dir else {}
     mach = mach or machine(tag)
     sett = {"argv": [str(x) for x in argv], "env": dict(env or {}), "parsed": parse_argv(argv)}
-    key = _key(mach.get("fingerprint"), b.get("commit"), b.get("cmake_hash"), m.get("sha256"), m.get("file") if not m.get("sha256") else None,
-               sett["argv"], sett["env"], workload)
+    parts = [mach.get("fingerprint"), b.get("commit"), b.get("cmake_hash"), m.get("sha256"), m.get("file") if not m.get("sha256") else None,
+             sett["argv"], sett["env"], workload]
+    if mk == "synthetic-measured":
+        # random weights route tokens uniformly across experts, real weights do not: a run on the real file (same
+        # SHA-256, same settings) must not reuse a synthetic result, nor the reverse (other keys stay as they were)
+        parts.append("synthetic")
+    key = _key(*parts)
     return {"id": uuid.uuid4().hex, "ts": now_iso(), "schema": SCHEMA, "kind": kind or mk, "tool_version": tool_version(),
             "source": source, "partial": False, "machine": mach, "build": b, "model": m, "settings": sett,
             "workload": workload, "log_path": log_path, "key": key}

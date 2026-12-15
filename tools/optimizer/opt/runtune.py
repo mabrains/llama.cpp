@@ -327,7 +327,9 @@ def server_run(bin_dir, model, args, env, prompts, port, logp, n_predict, timeou
                 r = _chat(srv, p["messages"], p.get("n_predict", n_predict), p.get("extra"), sampling, seed, timeout)
             except Exception as e:  # noqa: BLE001
                 out["results"].append({"id": p["id"], "error": str(e)})
-                if not srv.alive():
+                # a crashing server outlives the failed request by seconds (crash handler): wait for it before the
+                # next request; a live server only costs the wait
+                if not srv.alive() or srv.wait_exit():
                     out["failure"] = "server died"
                     break
                 continue
@@ -342,9 +344,22 @@ def server_run(bin_dir, model, args, env, prompts, port, logp, n_predict, timeou
                                    "wall_s": round(r.get("_wall_s") or 0, 1)})
         out["vram_peak_mib"] = srv.vs.peak() if srv.vs else None
         out["vram_baseline_mib"] = srv.vs.baseline() if srv.vs else None
-        if not srv.alive() and not out.get("failure"):
+        failed = any(x.get("error") for x in out["results"])
+        if failed and srv.alive():
+            # a crashing server outlives its failed request while the crash handler runs
+            srv.wait_exit()
+        if (failed or not srv.alive()) and (not out.get("failure") or out.get("failure") == "server died"):
+            # a request failed or the server died: keep the log's end and say why (callers retry out-of-memory runs
+            # with more room; an assert is a fault, not a matter of room)
             tail = srv.log_tail(3000)
-            out["failure"] = "oom" if "out of memory" in tail.lower() else "server exited"
+            out["log_tail"] = tail
+            if bench.is_oom_text(tail):
+                out["failure"] = "oom"
+            elif "GGML_ASSERT" in tail or "GGML_ABORT" in tail:
+                m = re.search(r"[^\s/]+:\d+: (GGML_ASSERT\([^)]*\)|GGML_ABORT)[^\n]*", tail)
+                out["failure"] = "assert: " + (m.group(0) if m else "GGML_ASSERT")
+            else:
+                out["failure"] = "server exited" if not srv.alive() else "requests failed"
     out["store_ids"] = [r["id"] for r in store.server_record(bin_dir, model, args, env, prompts, sampling, seed, out, logp, mach=mach)]
     return out
 

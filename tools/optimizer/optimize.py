@@ -73,6 +73,15 @@ def main():
     mv = sub.add_parser("measure-variants", help="phantom measurement of chosen variants (VRAM-only or spill placement); "
                                                  "calibrates the estimator, then run models --refit")
     mv.add_argument("--variants", help="comma-separated '<base or repo>:<quant>' (default: config measure_variants)")
+    pc = sub.add_parser("probe-compute", help="processing speed of llama.cpp's kernels per weight type and backend "
+                                              "(test-backend-ops perf, decode and prompt widths)")
+    pc.add_argument("--variants", help="comma-separated '<base or repo>:<quant>': probe the weight types they use")
+    pc.add_argument("--types", help="comma-separated ggml type names (added to the variants' types)")
+    sw = sub.add_parser("sweep", help="measured tok/s per variant, KV type and context on synthetic models (random weights, "
+                                      "no download): the placements of the models step, then the best setup per context")
+    sw.add_argument("--variants", help="comma-separated '<base or repo>:<quant>' (default: config sweep_variants)")
+    sw.add_argument("--kv", help="comma-separated KV types (default: config sweep_kv, else q8_0)")
+    sw.add_argument("--ctx", help="comma-separated contexts (default: config sweep_ctx, else every planned one)")
     tr = sub.add_parser("tune-run", help="measure run configurations per target model")
     tr.add_argument("--stages", default="A,S,C,D,V,R,K", help="stages to run (A needs the rest of the record; e.g. C,R re-runs those; K measures the thinking reserve; G recomputes the drafting agreement from saved outputs)")
     pr = sub.add_parser("presets", help="questionnaire, preset INI, model tune table, request recipes")
@@ -195,6 +204,34 @@ def _run(cmd, s, args, targets):
     if cmd == "measure-variants":
         from opt import modelsflow
         modelsflow.measure_variants(s, [x.strip() for x in (args.variants or "").split(",") if x.strip()])
+        return
+    if cmd == "probe-compute":
+        import os
+        from opt import compute, modelsflow
+        from opt.common import read_json, write_json
+        mj = read_json(s.state.get("models", "")) or {}
+        types = {t.strip().lower() for t in (args.types or "").split(",") if t.strip()}
+        for pick in [x.strip() for x in (args.variants or "").split(",") if x.strip()]:
+            _, v = modelsflow._find_variant(mj, pick)
+            types |= {t.lower() for t in ((v or {}).get("types") or {}) if not t.upper().startswith("I") or t.upper().startswith("IQ")}
+        if not types:
+            raise SystemExit("probe-compute: give --variants or --types")
+        prof = s.profile() or {}
+        backends = (["CUDA0"] if any(g.get("vendor") == "NVIDIA" for g in prof.get("gpus", [])) else []) + ["CPU"]
+        res = compute.probe(modelsflow._bin(s), types, backends, compute.llc_sizes(prof))
+        path = os.path.join(s.work, "compute.json")
+        write_json(path, res)
+        s.state["compute"] = path
+        s.save()
+        for k, x in sorted(res["summary"].items()):
+            print("%-6s %-10s %-8s decode %7s GB/s%s | prompt %6s TFLOPS" % (
+                x["backend"], x["op"], x["type"], x.get("decode_read_gbps"), " (cache)" if x.get("decode_cache_resident") else "",
+                x.get("prompt_tflops")))
+        return
+    if cmd == "sweep":
+        from opt import sweep
+        split = lambda x: [y.strip() for y in (x or "").split(",") if y.strip()]  # noqa: E731
+        sweep.run(s, split(args.variants), split(args.kv), [int(c) for c in split(args.ctx)])
         return
     if cmd == "phantoms":
         from opt import modelsflow

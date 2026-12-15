@@ -75,6 +75,14 @@ DEFAULTS = {
                                   # only when it holds this many tokens VRAM-only; it is also the ranking floor and the
                                   # floor for run configurations; requirements.<base or model>.min_ctx overrides it
     "measure_variants": [],       # variants measured on phantoms by measure-variants: "<base or repo>:<quant>"
+    "sweep_variants": [],         # variants measured by the sweep on synthetic copies: "<base or repo>:<quant>"
+    "sweep_kv": ["q8_0"],         # KV types the sweep measures
+    "sweep_ctx": [],              # contexts the sweep measures (empty: every context the models step planned)
+    "sweep_parallel": [1, 2, 4],  # parallel requests measured at a short prompt (aggregate decode tok/s)
+    "sweep_quality_slack": 0.10,  # the best-quality pick per context may be this much slower than the fastest
+    "keep_synthetic": False,      # keep the synthetic copies after the sweep (each costs its file size minus holes)
+    "sweep_local_files": {},      # variant -> path of a real local copy (first shard): measured instead of a synthetic one
+    "sweep_route_check": True,    # check routing and finite activations before measuring a file (opt.routecheck)
     "measure_ctx": "auto",        # context for the spill placement of measure-variants (auto = min_ctx)
 
     # --- configurations / presets ---

@@ -103,6 +103,18 @@ OOM_PATTERNS = ("out of memory", "cudaMalloc failed", "failed to allocate", "CUD
                 "failed to create context", "ggml_backend_cuda_buffer_type_alloc_buffer")
 
 
+# Out-of-memory markers in a server log (narrower than OOM_PATTERNS: a bare "CUDA error" can be another fault). cuBLAS
+# reports a failed lazy workspace allocation as "the resource allocation failed" (CUBLAS_STATUS_ALLOC_FAILED); the
+# server then dies on its first request, after passing /health.
+SERVER_OOM_PATTERNS = ("out of memory", "cudamalloc failed", "failed to allocate", "unable to allocate",
+                       "resource allocation failed", "ggml_backend_cuda_buffer_type_alloc_buffer")
+
+
+def is_oom_text(txt):
+    low = (txt or "").lower()
+    return any(p in low for p in SERVER_OOM_PATTERNS)
+
+
 def classify_failure(rc, err):
     low = (err or "").lower()
     if any(p.lower() in low for p in OOM_PATTERNS):
@@ -188,6 +200,17 @@ def run_measured(cmd, env=None, timeout=1800, gpu_index=0, log_path=None):
 
 
 # ------------------------------------------------------------------------------------------------ llama-bench
+def bench_argv(args):
+    """Placement args in the CLI form (llama-fit-params, llama-server: -ot 'a=CPU,b=CPU') -> llama-bench's form.
+    llama-bench reads ',' in -ot as a separator between test configurations and ';' between the overrides of one, so
+    the CLI form would run one test per pattern, the first with a single override. The CLI splits -ot on ',' too,
+    so its patterns hold no comma and the swap keeps their meaning."""
+    out, a = [], [str(x) for x in args]
+    for i, x in enumerate(a):
+        out.append(x.replace(",", ";") if i and a[i - 1] in ("-ot", "--override-tensor") else x)
+    return out
+
+
 def llama_bench(bin_dir, model, args, env=None, timeout=1800, log_path=None, reuse=True):
     """Run llama-bench with -o jsonl; returns (rows, run_record). rows: one dict per test with avg_ts / stddev_ts.
     Every test is stored in the measurement store (opt.store); a stored match is reused unless reuse=False (repeats
@@ -199,7 +222,8 @@ def llama_bench(bin_dir, model, args, env=None, timeout=1800, log_path=None, reu
             log("reusing %d stored measurement(s) for %s %s" % (len(found), os.path.basename(model), " ".join(str(a) for a in args)))
             return store.bench_from_store(found)
     mach = store.machine() if store.enabled() else None
-    cmd = [os.path.join(bin_dir, "llama-bench"), "-m", model, "-o", "jsonl"] + [str(a) for a in args]
+    # the store keys the CLI form (the placement as llama.cpp's fit and llama-server write it); llama-bench gets its own
+    cmd = [os.path.join(bin_dir, "llama-bench"), "-m", model, "-o", "jsonl"] + bench_argv(args)
     rec = run_measured(cmd, env=env, timeout=timeout, log_path=log_path)
     rows = []
     for line in (rec["stdout"] or "").splitlines():
@@ -213,6 +237,39 @@ def llama_bench(bin_dir, model, args, env=None, timeout=1800, log_path=None, reu
     if rec["rc"] != 0 and rows:
         rec["partial"] = True
     rec["store_ids"] = [r["id"] for r in store.bench_record(bin_dir, model, args, env, rows, rec, log_path, mach=mach)]
+    return rows, rec
+
+
+def batched_bench(bin_dir, model, args, npp, ntg, npl, ctx, env=None, timeout=7200, log_path=None):
+    """Run llama-batched-bench (JSONL): per (prompt, gen, parallel) one prefill of `prompt` tokens per sequence, then
+    `gen` decoded tokens per sequence, timed separately. One pass, no repetitions. Unlike llama-bench -d it keeps no
+    copy of the context state, so a long-context point keeps its RAM for the weights. A unified KV buffer (-kvu) lets
+    one sequence use the whole context. Returns (rows, run_record); every row goes to the measurement store."""
+    from . import store
+    argv = ["-c", str(ctx), "-kvu", "--output-format", "jsonl", "-npp", ",".join(str(x) for x in npp),
+            "-ntg", ",".join(str(x) for x in ntg), "-npl", ",".join(str(x) for x in npl)] + [str(a) for a in args]
+    cmd = [os.path.join(bin_dir, "llama-batched-bench"), "-m", model] + argv
+    rec = run_measured(cmd, env=env, timeout=timeout, log_path=log_path)
+    rows = []
+    for line in (rec["stdout"] or "").splitlines():
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                pass
+    ids = []
+    for r in rows:
+        e = store.event(None, bin_dir, model, argv, env,
+                        {"tool": "llama-batched-bench", "test": "pp%d+tg%d" % (r.get("pp", 0), r.get("tg", 0)),
+                         "parallel": r.get("pl"), "depth": r.get("pp"), "reps": 1},
+                        {"mean": r.get("speed_tg"), "unit": "tok/s", "speed_pp": r.get("speed_pp"), "speed_tg": r.get("speed_tg"),
+                         "t_pp": r.get("t_pp"), "t_tg": r.get("t_tg"), "n_kv": r.get("n_kv")},
+                        {"vram_peak_mib": rec.get("vram_peak_mib"), "rss_peak_mib": rec.get("rss_peak_mib")},
+                        ok=rec["rc"] == 0, failure=rec["failure"], log_path=log_path)
+        if e:
+            ids.append(e["id"])
+    rec["store_ids"] = ids
     return rows, rec
 
 
@@ -321,6 +378,17 @@ class Server:
 
     def alive(self):
         return self.p is not None and self.p.poll() is None
+
+    def wait_exit(self, timeout=30):
+        """After a failed request: give a crashing server time to exit (llama.cpp's crash handler first tries to
+        attach a debugger for a backtrace, so the process outlives the failed request by seconds). True when it exited."""
+        if self.p is None:
+            return True
+        try:
+            self.p.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return False
+        return True
 
     def log_tail(self, n=4000):
         if not self.log_path:

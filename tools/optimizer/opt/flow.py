@@ -26,6 +26,14 @@ def model_extras(path, facts):
         if os.path.isdir(sd):
             cands += [os.path.join(sd, f) for f in os.listdir(sd) if f.endswith(".gguf")]
     parent = os.path.dirname(d)
+    if re.search(r"-\d{5}-of-\d{5}\.gguf$", os.path.basename(path)) and os.path.basename(d) in os.path.basename(path):
+        # a publisher's split layout: <repo>/<quant>/<name>-<quant>-0000N-of-0000M.gguf, with the projector and the MTP/
+        # folder at the repo root; other quants' folders there hold no drafters (same arch, not NextN-only: skipped below)
+        cands += [os.path.join(parent, f) for f in os.listdir(parent) if f.endswith(".gguf")]
+        for sub in os.listdir(parent):
+            sd = os.path.join(parent, sub)
+            if sd != d and os.path.isdir(sd):
+                cands += [os.path.join(sd, f) for f in os.listdir(sd) if f.endswith(".gguf")]
     # sibling directories named like this one up to its last dash-separated part (e.g. <name>-<quant> and
     # <name>-<drafter>); a drafter must also share the tokenizer (checked below)
     stem = os.path.basename(d).rsplit("-", 1)[0] if "-" in os.path.basename(d) else os.path.basename(d)
@@ -115,6 +123,26 @@ def point_key(p):
     return "ub%s_%s%s" % (p["ub"], p["kv"], "".join("_%s%s" % kv for kv in sorted((p.get("env") or {}).items())))
 
 
+def drafter_id(d, drafters):
+    """A drafter's name in stage-D keys: its kind; when several drafters share a kind (a model's own MTP layer and an
+    MTP sidecar file), a drafter file adds its short name."""
+    if d.get("model") and sum(1 for x in drafters if x["kind"] == d["kind"]) > 1:
+        return "%s@%s" % (d["kind"], short_name(d["model"]))
+    return d["kind"]
+
+
+def drafter_for_key(key, feats):
+    """(kind, n-max, drafter) of a stage-D key such as 'draft-mtp:n2' or 'draft-mtp@mtp-x-q4_k:n2'."""
+    did, n = key.rsplit(":n", 1)
+    ds = (feats.get("drafting") or {}).get("drafters", [])
+    return did.split("@")[0], n, next((x for x in ds if drafter_id(x, ds) == did), None)
+
+
+def drafter_placement(D, key):
+    """The placement args a measured drafter ran on when it needed a placement of its own (a split model), else None."""
+    return (((D or {}).get(key) or {}).get("placement") or {}).get("args")
+
+
 def point_args(ngl, th, p, ctx):
     """llama-server arguments of one measured point (ubatch, KV type) at a context, one slot, no refit."""
     return server_placement(ngl) + ["-fa", "on", "-t", th, "-ub", p["ub"], "-b", max(p["ub"], 2048), "-ctk", p["kv"], "-ctv", p["kv"],
@@ -143,11 +171,86 @@ def point_holding(rec, c, pts=None):
 
 
 def _oom(r):
-    txt = ((r.get("log_tail") or "") + " " + str(r.get("failure") or "")).lower()
-    return "out of memory" in txt or "failed to allocate" in txt or r.get("failure") == "oom"
+    return bench.is_oom_text((r.get("log_tail") or "") + " " + str(r.get("failure") or "")) or r.get("failure") == "oom"
 
 
 # ------------------------------------------------------------------------------------------------ tune-run
+FIT_RETRIES = 3              # re-fits after a split placement ran out of VRAM at every stage-A point
+FIT_RETRY_STEP_MIB = 512     # more free VRAM per re-fit
+
+
+def placement_args(place):
+    """llama-fit-params' line -> its placement part (GPU layers, tensor overrides); its context choice is dropped."""
+    ngl, i = [], 0
+    while i < len(place):
+        if place[i] in ("-ngl", "-ot", "-ncmoe"):
+            ngl += [place[i], place[i + 1]]
+            i += 2
+        else:
+            i += 1
+    return ngl or ["-ngl", "999"]
+
+
+def is_split(ngl, n_layer):
+    """True when the placement keeps weights on the CPU: tensor overrides, CPU experts, or fewer GPU layers than the
+    model has (its layers plus the output layer)."""
+    if any(a in ("-ot", "-ncmoe") for a in ngl):
+        return True
+    if "-ngl" in ngl:
+        v = str(ngl[ngl.index("-ngl") + 1])
+        return v not in ("999", "-1", "all") and bool(n_layer) and int(v) < n_layer + 1
+    return False
+
+
+def unaccounted_vram(s, arch):
+    """VRAM llama.cpp does not account for in its fit (lazy cuBLAS workspaces, the CUDA pool), as stage A of this
+    machine's run-tuned models measured it (peak minus projection): the same architecture's largest value, else the
+    median of each model's largest. Returns (MiB, source)."""
+    same, per_model = [], []
+    for name, p in sorted((s.state.get("runtune") or {}).items()):
+        rec = read_json(p) or {}
+        u = [r["unaccounted_mib"] for r in (rec.get("stages") or {}).get("A", [])
+             if not r.get("failure") and r.get("unaccounted_mib") is not None]
+        if not u:
+            continue
+        per_model.append(max(u))
+        try:
+            if arch and gguf.read_local(rec["path"])["kv"].get("general.architecture") == arch:
+                same.append((max(u), name))
+        except (OSError, ValueError, EOFError, KeyError):
+            pass
+    if same:
+        v, name = max(same)
+        return int(v), "measured in stage A of %s (same architecture)" % name
+    if per_model:
+        return int(statistics.median(per_model)), "median of the largest stage-A values of %d run-tuned models" % len(per_model)
+    return 0, "none measured"
+
+
+def tune_placement(s, bin_dir, path, facts, prof, fit_ctx, margin=None):
+    """llama.cpp's own fit at the bench context. A placement that splits the model is fitted again leaving the VRAM
+    the fit does not see free: the measured unaccounted VRAM plus the configured margin (as the models step does).
+    A placement that keeps the whole model on the GPU stays as fitted: stage A's ubatch ladder handles its memory.
+    Returns (placement args, fit record)."""
+    place, rec = probe.fitted_placement(bin_dir, path, fit_ctx, 0)
+    ngl = placement_args(place)
+    rec = dict(rec, margin_mib=0, split=is_split(ngl, facts.get("n_layer")))
+    if not rec["split"] and margin is None:
+        return ngl, rec
+    if margin is None:
+        un, src = unaccounted_vram(s, facts.get("arch"))
+        gpu = next((g for g in (prof or {}).get("gpus", []) if g.get("vendor") == "NVIDIA"), {})
+        free = (gpu.get("measured") or {}).get("vram_free_mib_with_context") or 0
+        keep = max(0, int(free - budget_mib(s, prof or {}))) if free else 0
+        margin = (un + keep, "unaccounted VRAM %d MiB (%s) + configured margin %d MiB" % (un, src, keep))
+    place2, rec2 = probe.fitted_placement(bin_dir, path, fit_ctx, margin[0])
+    if not place2:
+        return ngl, dict(rec, refit_failed=rec2)
+    ngl2 = placement_args(place2)
+    return ngl2, dict(rec2, margin_mib=margin[0], margin_source=margin[1], split=is_split(ngl2, facts.get("n_layer")),
+                      fit_without_margin=rec.get("fitted"))
+
+
 def step_tune_run(s, targets, stages=("A", "S", "C", "D", "V", "R", "K")):
     prof = s.profile()
     bin_dir = chosen_bin(s)
@@ -162,23 +265,32 @@ def step_tune_run(s, targets, stages=("A", "S", "C", "D", "V", "R", "K")):
                                      "extension": t.get("extension")})
         kvs = buildopts.kv_candidates(caps["kv_types"], f, fa, probe.kv_bits)
         th, th_why = probe.threads_rule(prof)
-        place, fit_rec = probe.fitted_placement(bin_dir, t["path"], s.cfg["bench_prompt"] + s.cfg["bench_gen"], 0)
-        ngl = []
-        i = 0
-        while i < len(place):
-            if place[i] in ("-ngl", "-ot", "-ncmoe"):
-                ngl += [place[i], place[i + 1]]
-                i += 2
-            else:
-                i += 1
-        ngl = ngl or ["-ngl", "999"]
+        fit_ctx = s.cfg["bench_prompt"] + s.cfg["bench_gen"]
+        old = None if "A" in stages else read_json(os.path.join(s.work, "runtune", t["name"], "runtune.json"))
+        if old and (old.get("placement") or {}).get("args"):
+            # later stages run on the placement stage A measured
+            ngl, fit_rec = old["placement"]["args"], old["placement"].get("fit")
+        else:
+            ngl, fit_rec = tune_placement(s, bin_dir, t["path"], f, prof, fit_ctx)
         ctx = {"name": t["name"], "path": t["path"], "facts": f, "bin_dir": bin_dir, "profile": prof, "cfg": s.cfg, "ui": s.ui,
                "work": s.work, "budget_mib": budget_mib(s, prof), "ngl": ngl, "threads": th, "kv_types": kvs}
         log("tune-run %s: kv candidates %s, threads %s (%s), placement %s" % (t["name"], kvs, th, th_why, " ".join(ngl)))
         if "A" in stages:
             rec = runtune.tune_model(ctx)
+            # a split placement that left too little VRAM free fails every stage-A point at load or at its first cuBLAS
+            # call: re-fit with more room, in steps, a bounded number of times
+            tries = 0
+            while (fit_rec or {}).get("split") and tries < FIT_RETRIES and not any(
+                    r.get("tg") and not r.get("failure") for r in rec["stages"].get("A", [])) and all(
+                    _oom(r) for r in rec["stages"].get("A", [])):
+                tries += 1
+                more = (fit_rec.get("margin_mib") or 0) + FIT_RETRY_STEP_MIB
+                log("tune-run %s: every stage-A point ran out of VRAM at fit margin %s MiB; re-fit with %d MiB" % (t["name"], fit_rec.get("margin_mib"), more))
+                ngl, fit_rec = tune_placement(s, bin_dir, t["path"], f, prof, fit_ctx, margin=(more, "retry %d after out-of-memory" % tries))
+                ctx["ngl"] = ngl
+                rec = runtune.tune_model(ctx)
         else:
-            rec = read_json(os.path.join(s.work, "runtune", t["name"], "runtune.json"))
+            rec = old or read_json(os.path.join(s.work, "runtune", t["name"], "runtune.json"))
             if (rec.get("threads_choice") or {}).get("chosen"):
                 ctx["threads"] = rec["threads_choice"]["chosen"]
             if "C" in stages:
@@ -275,39 +387,78 @@ def server_stages(s, t, rec, feats, proj, drafters, bin_dir, th, ngl, stages):
     if "D" in stages and "drafting" in feats and feats["drafting"].get("drafters"):
         D = {"no-draft": dict(run("nodraft", []), point=point_key(fast))}
         ladder = draft_ladder(s.cfg, bin_dir)
+        dlist = feats["drafting"]["drafters"]
         # a drafter that does not fit next to the model at the server point is retried at the points with the most
         # room at the same context (stage C), each with its own no-draft reference (config draft_fit_points)
         roomier = [p_ for p_, v_ in held_points(rec) if v_ >= c and point_key(p_) != point_key(fast)]
-        for d in feats["drafting"]["drafters"]:
+        fit0 = (rec.get("placement") or {}).get("fit") or {}
+
+        def ladder_at(d, did, pk, pargs, penv, ref, tag_sfx, more=None):
+            """The n-max ladder of one drafter at one point and placement. True when its first run did not serve a
+            request because it ran out of memory (a load failure repeats for every n-max)."""
+            for n in ladder:
+                extra = ["--spec-type", d["kind"], "--spec-draft-n-max", n]
+                if d.get("model"):
+                    extra += ["-md", d["model"], "-ngld", "999"]
+                key = "%s:n%d" % (did, n)
+                tag = key.replace(":", "_").replace("@", "_") + tag_sfx
+                r = dict(run(tag, extra, args=pargs, env_base=penv), point=pk, ref=ref, **(more or {}))
+                if key in D and not D[key].get("summary"):
+                    was = {"point": D[key].get("point"), "failure": D[key].get("failure"),
+                           "placement_margin_mib": (D[key].get("placement") or {}).get("margin_mib")}
+                    r["failed_before"] = (D[key].get("failed_before") or []) + [was]
+                D[key] = r
+                own = D.get(r.get("ref_same_placement") or ref) or {}
+                if r.get("summary") and own.get("results"):
+                    a = [_generated(x) for x in own["results"]]
+                    b = [_generated(x) for x in r["results"]]
+                    r["agreement"] = runtune.tokens_agreement(bin_dir, t["path"], a, b)
+                if n == ladder[0] and not r.get("summary") and not any(x.get("predicted_tps") for x in r.get("results") or []):
+                    r["skipped_n"] = ladder[1:]
+                    return _oom(r)
+            return False
+
+        for d in dlist:
+            did = drafter_id(d, dlist)
+            oom_everywhere = False
             for pt in [fast] + roomier[:int(s.cfg.get("draft_fit_points") or 0)]:
                 pk = point_key(pt)
                 ref = "no-draft" if pt is fast else "no-draft@" + pk
                 pargs, penv = point_args(ngl, th, pt, c), dict(pt.get("env") or {})
                 if ref not in D:
                     D[ref] = dict(run(ref.replace("@", "_"), [], args=pargs, env_base=penv), point=pk)
-                first_oom = False
-                for n in ladder:
-                    extra = ["--spec-type", d["kind"], "--spec-draft-n-max", n]
-                    if d.get("model"):
-                        extra += ["-md", d["model"], "-ngld", "999"]
-                    key = "%s:n%d" % (d["kind"], n)
-                    tag = key.replace(":", "_") + ("" if pt is fast else "_" + pk)
-                    r = dict(run(tag, extra, args=pargs, env_base=penv), point=pk, ref=ref)
-                    if key in D and not D[key].get("summary"):
-                        r["failed_before"] = (D[key].get("failed_before") or []) + [{"point": D[key].get("point"), "failure": D[key].get("failure")}]
-                    D[key] = r
-                    if r.get("summary") and D[ref].get("results"):
-                        a = [_generated(x) for x in D[ref]["results"]]
-                        b = [_generated(x) for x in r["results"]]
-                        r["agreement"] = runtune.tokens_agreement(bin_dir, t["path"], a, b)
-                    if n == ladder[0] and not r.get("summary") and not any(x.get("predicted_tps") for x in r.get("results") or []):
-                        # the server did not serve one request: a load failure repeats for every n-max
-                        first_oom = _oom(r)
-                        r["skipped_n"] = ladder[1:]
-                        break
-                if not first_oom:
+                oom_everywhere = ladder_at(d, did, pk, pargs, penv, ref, "" if pt is fast else "_" + pk)
+                if not oom_everywhere:
                     break
-                log("server %s %s: does not fit at %s (out of memory); trying a point with more room" % (t["name"], d["kind"], pk))
+                log("server %s %s: does not fit at %s (out of memory); trying a point with more room" % (t["name"], did, pk))
+            if oom_everywhere and fit0.get("split"):
+                # a split model: a roomier KV/ubatch point frees little, moving weights to the CPU frees more. Fit the
+                # placement again leaving the drafter's room free too (its file, or one step for a layer inside the
+                # model file), in steps. Its speed counts against the no-draft run on the normal placement (the
+                # moved weights slow decode); the preset with this drafter carries its placement.
+                need = int(os.path.getsize(d["model"]) / 2 ** 20) if d.get("model") and os.path.exists(d["model"]) else FIT_RETRY_STEP_MIB
+                fit_ctx = s.cfg["bench_prompt"] + s.cfg["bench_gen"]
+                for i in range(FIT_RETRIES):
+                    m = (fit0.get("margin_mib") or 0) + need + i * FIT_RETRY_STEP_MIB
+                    ngl2, fit2 = tune_placement(s, bin_dir, t["path"], t["facts"], s.profile(), fit_ctx,
+                                                margin=(m, "placement margin %s MiB + %d MiB for drafter %s%s" % (
+                                                    fit0.get("margin_mib") or 0, need, did, " + %d MiB after out-of-memory" % (i * FIT_RETRY_STEP_MIB) if i else "")))
+                    if fit2.get("refit_failed") or ngl2 == ngl:
+                        log("server %s %s: no placement with %d MiB free; drafting left unmeasured" % (t["name"], did, m))
+                        break
+                    pl = {"args": ngl2, "fit": fit2, "margin_mib": m}
+                    pk = point_key(fast)
+                    own = "no-draft@%s_m%d" % (pk, m)
+                    pargs = point_args(ngl2, th, fast, c)
+                    log("server %s %s: placement fitted again with %d MiB free for the drafter: %s" % (t["name"], did, m, " ".join(ngl2)))
+                    if own not in D:
+                        D[own] = dict(run(own.replace("@", "_"), [], args=pargs, env_base=env), point=pk, placement=pl)
+                    if not D[own].get("summary"):
+                        if _oom(D[own]):
+                            continue
+                        break
+                    if not ladder_at(d, did, pk, pargs, env, "no-draft", "_m%d" % m, more={"placement": pl, "ref_same_placement": own}):
+                        break
         out["D"] = D
     if "V" in stages and "vision" in feats:
         V = {}
@@ -347,11 +498,10 @@ def best_drafter(D, feats):
             best = k
     if not best:
         return None, [], None
-    kind, n = best.split(":n")
+    kind, n, d = drafter_for_key(best, feats)
     extra = ["--spec-type", kind, "--spec-draft-n-max", n]
-    dm = next((d.get("model") for d in (feats.get("drafting") or {}).get("drafters", []) if d["kind"] == kind), None)
-    if dm:
-        extra += ["-md", dm, "-ngld", "999"]
+    if (d or {}).get("model"):
+        extra += ["-md", d["model"], "-ngld", "999"]
     return best, extra, D[best].get("point")
 
 
@@ -368,13 +518,14 @@ def thinking_reserve(s, t, bin_dir, base, env, port, wd, rec, out, feats):
     D = out.get("D") or (rec.get("server") or {}).get("D") or {}
     best, extra, bpk = best_drafter(D, feats)
     ngl, th = (rec.get("placement") or {}).get("args") or ["-ngl", "999"], rec.get("threads")
+    dngl = drafter_placement(D, best) or ngl
     lt = max(len(" ".join(m["content"] for m in q["messages"])) for q in tasks) // 3 * 2
 
     def point_for(ctx, pk=None):
         if pk:
             for p_, v_ in held_points(rec):
                 if point_key(p_) == pk and v_ >= ctx:
-                    return point_args(ngl, th, p_, ctx), dict(p_.get("env") or {})
+                    return point_args(dngl, th, p_, ctx), dict(p_.get("env") or {})
         if ctx <= (rec.get("server_ctx") or 0):
             return list(base), dict(env)
         p_, c_ = point_holding(rec, ctx)
@@ -503,6 +654,14 @@ def noise_frac(rec):
     return statistics.median(rel) if rel else None
 
 
+def speed_tolerance(ms, noise, drift):
+    """Configurations within this speed fraction merge. merge_speed_frac "auto" (or unset): twice the measured noise
+    (stage-A repeat spread or the build-tune drift); without either, the 5% default."""
+    if ms in (None, "auto"):
+        return 2 * max(noise or 0, drift or 0) or 0.05
+    return float(ms or 0.05)
+
+
 def build_configs(s, name, rec, quant_bpw=None):
     """Outcome-level configurations: every verified context point x feature value, with measured speed, context
     and VRAM, and the quality proxy. Returns (kept, other) after the Pareto filter and the near-duplicate merge."""
@@ -521,11 +680,16 @@ def build_configs(s, name, rec, quant_bpw=None):
             # decode slows linearly with depth (KV read per token): extrapolate from the two measured depths
             d0, d1 = s.cfg["bench_prompt"], v["ctx"]
             slope = (v["tg"] - p["tg"]) / float(max(1, d1 - d0))
-            tg_at = max(0.0, v["tg"] + slope * (ctxv - d1))
+            # decode does not speed up with depth: a deeper reading above the shallow one is noise or warm-up (a split
+            # model's first short run pays page faults), so the deeper measured value stands, not extrapolated upward
+            tg_at = max(0.0, v["tg"] + min(0.0, slope) * (ctxv - d1))
+            tg_kind = ("extrapolated linearly in depth from two measured depths" if slope <= 0 else
+                       "measured at depth %d (the shorter-depth reading was slower: not extrapolated)" % d1)
+        else:
+            tg_kind = "measured at that depth"
         base_pts.append({"ub": p["ub"], "kv": p["kv"], "env": p["env"], "ctx": ctxv, "tg_short": p["tg"], "pp_short": p["pp"],
                          "tg_at_ctx": tg_at, "pp_at_ctx": v["pp"], "vram_peak_mib": v["vram_peak_mib"],
-                         "slope": c["slope_mib_per_token"], "ctx_kind": v.get("ctx_kind"),
-                         "tg_kind": "extrapolated linearly in depth from two measured depths" if v.get("computed_ctx") else "measured at that depth"})
+                         "slope": c["slope_mib_per_token"], "ctx_kind": v.get("ctx_kind"), "tg_kind": tg_kind})
     # feature variants
     draft_opts = [("off", None)]
     D = srv.get("D") or {}
@@ -543,7 +707,9 @@ def build_configs(s, name, rec, quant_bpw=None):
             gain = D[best]["summary"]["decode_tps"] / nd["decode_tps"] if nd.get("decode_tps") else None
             extra_vram = (D[best].get("vram_peak_mib") or 0) - (ref.get("vram_peak_mib") or 0)
             draft_opts.append(("on", {"key": best, "gain": gain, "extra_vram_mib": max(0, extra_vram), "point": D[best].get("point"),
-                                      "acceptance": D[best]["summary"].get("acceptance"), "agreement": D[best].get("agreement")}))
+                                      "acceptance": D[best]["summary"].get("acceptance"), "agreement": D[best].get("agreement"),
+                                      "placement_args": drafter_placement(D, best),
+                                      "placement_margin_mib": (D[best].get("placement") or {}).get("margin_mib")}))
     vis_opts = [("none", None)]
     V = srv.get("V") or {}
     if V and V.get("off") and V["off"].get("vram_peak_mib"):
@@ -603,7 +769,7 @@ def build_configs(s, name, rec, quant_bpw=None):
     bt = read_json(s.state.get("buildtune", "")) or {}
     drift = (((bt.get("decision") or {}).get("noise_rel") or {}).get(name) or {}).get("tg")
     ms = s.cfg.get("merge_speed_frac")
-    speed_tol = (2 * max(nf or 0, drift or 0)) if ms in (None, "auto") and (nf or drift) else float(ms or 0.05)
+    speed_tol = speed_tolerance(ms, nf, drift)
     # 3. the fastest point also as a short-context configuration (decode measured at short depth in stage A)
     sctx = rec.get("server_ctx")
     if sctx:
@@ -730,15 +896,18 @@ def name_configs(kept, feats):
 def _knob_lines(c, rec, layer_b):
     """INI lines for one configuration, each with a comment saying why (measured numbers)."""
     lines = []
-    a = rec.get("placement", {}).get("args") or []
+    dpl = (c.get("draft") or {}).get("placement_args") if c["drafting"] == "on" else None
+    a = dpl or rec.get("placement", {}).get("args") or []
+    why = ("llama.cpp's own fit on this machine, %s MiB left free for the drafter" % c["draft"].get("placement_margin_mib") if dpl
+           else "llama.cpp's own fit on this machine")
     for i in range(0, len(a) - 1, 2):
         k, v = a[i].lstrip("-"), a[i + 1]
         if k == "ngl" and v == "-1":
             # llama-fit-params printed -1: every layer fits on the device (llama-bench reads -1 as all layers);
             # llama-server reads -1 as 'auto', so the verified placement is pinned as 'all'
-            lines.append(("; placement: every layer on the GPU (llama.cpp's own fit on this machine)", "n-gpu-layers = all"))
+            lines.append(("; placement: every layer on the GPU (%s)" % why, "n-gpu-layers = all"))
         else:
-            lines.append(("; placement: llama.cpp's own fit on this machine", "%s = %s" % ({"ngl": "n-gpu-layers", "ot": "override-tensor"}.get(k, k), v)))
+            lines.append(("; placement: %s" % why, "%s = %s" % ({"ngl": "n-gpu-layers", "ot": "override-tensor"}.get(k, k), v)))
     lines.append(("; the context and placement below are verified: no refit at start", "fit = off"))
     lines.append(("; context %d: verified end to end (llama-bench filled the context) minus measured feature memory" % c["ctx"], "ctx-size = %d" % c["ctx"]))
     lines.append(("; ubatch %d: measured (scratch VRAM vs prompt speed trade-off)" % c["ub"], "ubatch-size = %d" % c["ub"]))
@@ -748,14 +917,13 @@ def _knob_lines(c, rec, layer_b):
     lines.append(("; threads: %s" % rec.get("threads_rule"), "threads = %s" % rec.get("threads")))
     lines.append(("; one slot (presets serve one user; the router swaps models)", "parallel = 1"))
     if c["drafting"] == "on" and c.get("draft"):
-        kind, n = c["draft"]["key"].split(":n")
+        kind, n, d = drafter_for_key(c["draft"]["key"], rec.get("features", {}))
         lines.append(("; drafting %s n-max %s: measured %.2fx decode, acceptance %s on the prompt set" %
                       (kind, n, c["draft"]["gain"] or 0, c["draft"].get("acceptance")), "spec-type = %s" % kind))
         lines.append(("", "spec-draft-n-max = %s" % n))
-        for d in (rec.get("features", {}).get("drafting") or {}).get("drafters", []):
-            if d["kind"] == kind and d.get("model"):
-                lines.append(("", "model-draft = %s" % d["model"]))
-                lines.append(("", "gpu-layers-draft = 999"))
+        if (d or {}).get("model"):
+            lines.append(("", "model-draft = %s" % d["model"]))
+            lines.append(("", "gpu-layers-draft = 999"))
     if c["vision"].startswith("on"):
         proj = (rec.get("features", {}).get("vision") or {}).get("requires", {}).get("on", {}).get("files", [])
         if proj:

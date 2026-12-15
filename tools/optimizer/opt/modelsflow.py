@@ -121,8 +121,93 @@ def calibrations(s):
     for c in (read_json(s.state.get("variant_measure", "")) or {}).get("runs", []):
         if c.get("tg") and not c.get("failure"):
             out.append(dict(c, kind="phantom"))
+    out += sweep_calibrations(s, out)
     if bw:
         out += [c for c in _calib_from_buildtune(s, bw) if c["model"] not in have]
+    return out
+
+
+def e_cpu_from_decode(tg, rd, bw, ram_bw, eg=1.0, frac=0.0, ssd_gbps=None):
+    """Inverse of the MoE decode estimate: the CPU efficiency that gives the measured tok/s `tg`, for a placement that
+    reads rd = {"gpu": MiB, "cpu": MiB} per token (bw, ram_bw in bytes/s; frac of the CPU part paged from the SSD)."""
+    t = 1.0 / tg - rd["gpu"] * MIB / (bw * eg)
+    if frac and ssd_gbps:
+        t -= rd["cpu"] * MIB * frac / (ssd_gbps * 1e9)
+    if t <= 0 or not rd["cpu"]:
+        return None
+    return round(rd["cpu"] * MIB * (1 - frac) / (ram_bw * t), 4)
+
+
+def paging_rate_from_decode(tg, rd, bw, ram_bw, eg, ec, frac):
+    """Inverse of the MoE decode estimate for the paged share: the SSD rate (GB/s) that gives the measured tok/s `tg`
+    when the GPU part runs at bw*eg and the RAM-resident CPU part at ram_bw*ec; None when the rest already takes longer
+    than the measured token time."""
+    if not (frac and rd.get("cpu") and tg and ec):
+        return None
+    t = 1.0 / tg - rd["gpu"] * MIB / (bw * eg) - rd["cpu"] * MIB * (1 - frac) / (ram_bw * ec)
+    if t <= 0:
+        return None
+    return round(rd["cpu"] * MIB * frac / t / 1e9, 3)
+
+
+SWEEP_FIT_SHARE = 0.02   # a sweep run with at most this share of its CPU experts paged counts as all in RAM
+
+
+def sweep_decode(r):
+    """(tok/s, source) of a sweep run's short decode: llama-batched-bench with one request after a 512-token prompt
+    (as a server decodes), else llama-bench's tg128 on a fresh context (lower: it pays first-touch costs)."""
+    b = ((r.get("parallel_short") or {}).get("1") or {}).get("decode_tok_s")
+    return (b, "batched-bench short decode") if b else (r.get("tg_short"), "llama-bench tg")
+
+
+def sweep_usable(r):
+    """A sweep run can calibrate when it measured a MoE plan and, on a synthetic copy, passed the routing check (runs
+    from before the check existed are left out: their activations may have overflowed)."""
+    if r.get("kind") != "moe-plan":
+        return False
+    rc = r.get("routing_check")
+    if str(r.get("fill") or "synthetic").startswith("synthetic"):
+        return bool(rc and rc.get("ok"))
+    return not (rc and rc.get("ok") is False)
+
+
+def sweep_calibrations(s, cal):
+    """Calibrations from the speed sweep (opt.sweep), with the split the estimate uses (GPU part at the VRAM read rate,
+    the RAM-resident CPU part at the RAM read rate, the share beyond the RAM budget at the SSD paging rate):
+      * runs whose CPU experts all stay in RAM give the CPU decode efficiency (e_cpu_decode);
+      * runs with experts paged from the SSD then give the effective paging rate (ssd_paging_gbps), with the e_cpu of
+        the same base model's all-in-RAM runs; they carry no e_cpu (it would absorb a wrong paging rate).
+    The GPU part uses the same base model's measured GPU efficiency when there is one (else 1.0, so e_cpu absorbs it)."""
+    m = estimate.machine(s.profile() or {})
+    bw, ram_bw = (m.get("vram_read_gbps") or 0) * 1e9, (m.get("ram_read_gbps_all") or 0) * 1e9
+    out, paged = [], []
+    for r in (read_json(s.state.get("sweep", "")) or {}).get("runs", []):
+        rd = r.get("read_per_token_mib")
+        tg, src = sweep_decode(r)
+        if not (rd and tg and bw and ram_bw) or not sweep_usable(r):
+            continue
+        same = [c for c in cal if c.get("base") == r.get("base") and c.get("e_gpu_decode")]
+        eg = same[0]["e_gpu_decode"] if same else 1.0
+        frac = r.get("ssd_paged_share") or 0.0
+        e = {"model": "%s %s (sweep %s %d, %s)" % (r["repo"], r["quant"], r["kv"], r["ctx"], r.get("fill") or "synthetic"),
+             "repo": r["repo"], "quant": r["quant"], "base": r.get("base"), "file_bytes": r.get("file_bytes"),
+             "kind": "sweep" if r.get("fill") == "real file" else "synthetic-sweep", "placement_kind": "sweep",
+             "placement": r.get("placement"), "ctx": r["ctx"], "tg": tg, "tg_source": src, "pp": r.get("pp"),
+             "e_gpu_decode_used": eg, "ssd_paged_share": frac, "key": r.get("key") or {}}
+        if frac > SWEEP_FIT_SHARE:
+            paged.append((e, rd))
+            continue
+        ec = e_cpu_from_decode(tg, rd, bw, ram_bw, eg)
+        if ec:
+            out.append(dict(e, e_cpu_decode=ec))
+    for e, rd in paged:
+        ecs = sorted(c["e_cpu_decode"] for c in out if c.get("base") == e.get("base"))
+        if not ecs:
+            continue
+        ec = ecs[len(ecs) // 2]
+        g = paging_rate_from_decode(e["tg"], rd, bw, ram_bw, e["e_gpu_decode_used"], ec, e["ssd_paged_share"])
+        if g:
+            out.append(dict(e, ssd_paging_gbps=g, e_cpu_decode_used=ec))
     return out
 
 
@@ -536,10 +621,36 @@ def fit_row(s, an, repo, rev, g, h, f, mach, cal, dry_run=True):
             ec = spill_cal[0]["e_cpu_decode"] if spill_cal else 1.0
             t = rg / (bw * e) + rc / (ram_bw * ec)
             if moe:
+                # experts placed in RAM beyond the RAM budget (e.g. a cgroup memory limit, which counts the page cache
+                # of the mapped file) do not stay resident: that share of the CPU experts is read from the SSD again
+                # (mmap paging) whenever a token routes to it
+                # the paging rate fitted from measured overflow runs (sweep) wins over the profile's mmap probe;
+                # this file's own runs are left out when others exist, so its estimate stays a prediction
+                pag = [c for c in cal if c.get("ssd_paging_gbps")]
+                pag = [c for c in pag if c.get("base") == base_ and c not in mine] or [c for c in pag if c not in mine] or pag
+                rates_cal = sorted(c["ssd_paging_gbps"] for c in pag)
+                if rates_cal:
+                    ssd_gbps = rates_cal[len(rates_cal) // 2]
+                    ssd_src = "fitted from %d measured overflow run(s)" % len(rates_cal)
+                else:
+                    ssd_gbps = (prof_ssd(s) or {}).get("mmap_random_gbps")
+                    ssd_src = "profile mmap random-read probe"
                 for kv_row in moe["by_kv"].values():
                     for v in (kv_row or {}).get("at_ctx", {}).values():
                         if v.get("read_per_token_mib"):
-                            tt = v["read_per_token_mib"]["gpu"] * MIB / (bw * e) + v["read_per_token_mib"]["cpu"] * MIB / (ram_bw * ec)
+                            res_b = (v.get("ram_resident_mib") or 0) * MIB
+                            over = max(0, res_b - ram_budget) if ram_budget else 0
+                            frac = over / res_b if res_b else 0.0
+                            cpu_b = v["read_per_token_mib"]["cpu"] * MIB
+                            tt = v["read_per_token_mib"]["gpu"] * MIB / (bw * e) + cpu_b * (1 - frac) / (ram_bw * ec)
+                            if frac:
+                                v["ram_overflow_mib"] = round(over / MIB)
+                                v["ssd_paged_share"] = round(frac, 3)
+                                if ssd_gbps:
+                                    tt += cpu_b * frac / (ssd_gbps * 1e9)
+                                    v["ssd_gbps_used"], v["ssd_rate_source"] = ssd_gbps, ssd_src
+                                else:
+                                    v["ssd_note"] = "SSD paging rate not measured (detect --measure full): estimate leaves it out"
                             v["decode_tps_short_estimate"] = round(1 / tt, 1) if tt else None
             speed = {"decode_tps_short": round(1 / t, 1), "placement": " ".join(place),
                      "gpu_weights_mib": round(wg / MIB), "cpu_weights_mib": round(wc / MIB),
@@ -559,16 +670,23 @@ def fit_row(s, an, repo, rev, g, h, f, mach, cal, dry_run=True):
         ram_b = ram_budget or 0
         spill = max(0, resident - budget * MIB - ram_b)
         rates = {"mmap_random_today": ssd.get("mmap_random_gbps"), "pread_random_planned_odirect": ssd.get("pread_random_gbps")}
+        # the GPU and RAM part of the partial-offload estimate above still apply: the SSD term adds to them
+        t_rest = 1.0 / speed["decode_tps_short"] if (speed or {}).get("decode_tps_short") else 0.0
         sp_rows = {}
         for k, r in rates.items():
             if r:
                 # the spilled bytes are routed experts for a MoE: a token reads its active share of them
                 t = spill * act / (r * 1e9)
-                sp_rows[k] = {"decode_tps_upper_bound": round(1 / t, 2) if t else None, "ssd_gbps": r}
+                sp_rows[k] = {"decode_tps_upper_bound": round(1 / t, 2) if t else None, "ssd_gbps": r,
+                              "decode_tps_with_gpu_ram_part": round(1 / (t + t_rest), 1) if t_rest and (t + t_rest) else None}
             else:
                 sp_rows[k] = {"decode_tps_upper_bound": None, "note": "rate not measured (detect --measure full measures mmap patterns)"}
-        speed = {"ssd_tier": sp_rows, "spill_bytes": spill,
-                 "kind": "estimated: SSD-bound upper bound (only the SSD term); 'planned' needs the O_DIRECT tier (later phase)"}
+        speed = dict(speed or {}, ssd_tier=sp_rows, spill_bytes=spill,
+                     kind=((speed or {}).get("kind", "") + "; ssd_tier: the SSD term alone (upper bound) and added to the GPU and "
+                           "RAM part; 'planned' needs the O_DIRECT tier (later phase)").lstrip("; "))
+        today = sp_rows.get("mmap_random_today", {}).get("decode_tps_with_gpu_ram_part")
+        if today:
+            speed["decode_tps_short"] = today
     return {"tier": tier, "ctx_by_kv": rows, "speed": speed, "sparse_file": sp, "moe_offload": moe,
             "memory_source": "llama-fit-params dry run on sparse header-only files"}
 
@@ -586,7 +704,10 @@ def prof_ssd(s):
     g = m.get("gbps") or {}
     mm = next((v for k, v in g.items() if "mmap" in k and "random" in k.lower()), None)
     pr = m.get("cold_random_1mib_8threads_gbps") or next((v for k, v in g.items() if "pread" in k and "random" in k.lower()), None)
-    return {"mmap_random_gbps": mm, "pread_random_gbps": pr, "file": m.get("file")}
+    # the planned O_DIRECT tier reads like bench/paths does: O_DIRECT into pinned buffers, 4 readers
+    od = (((s.profile() or {}).get("measurements") or {}).get("paths") or {}).get("gbps", {}).get("SSD->RAM O_DIRECT 4 threads")
+    return {"mmap_random_gbps": mm, "pread_random_gbps": od or pr, "file": m.get("file"),
+            "planned_rate_source": "bench/paths O_DIRECT 4 threads" if od else "random pread"}
 
 
 def _unaccounted(s, f):
