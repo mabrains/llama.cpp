@@ -10,7 +10,12 @@ It never builds, installs, pushes or deletes anything; --skip-build is accepted 
 changes nothing. A check that cannot start or times out is recorded as failed (the JSON is always written).
 Exit 0 when all_ok, 1 otherwise, 2 on a usage error.
 
---targets-args FILE holds `--target name=path` arguments (shell quoting allowed) for hook-test and check-load.
+--targets-args FILE holds `--target name=path` arguments (shell quoting allowed; at least one) for hook-test and
+check-load. They run in --work-dir, which must be an existing optimizer session (session.json present): hook-test
+compares what the hook matched with the session's tune table, so a fresh work dir (--fresh-work-dir, only for a
+smoke run of this script) cannot prove the hook. hook-test and check-load exit 0 whatever happens, so they are judged
+from hook_test.json and load_check.json (at least one model checked; every model ok).
+Each check runs in its own process group; on a timeout or Ctrl-C the whole group is killed (llama-server too).
 gate.json: {"on", "off", "base", "checks": [{"name", "ok", "log", "summary"}], "all_ok", "at"}
 """
 import argparse
@@ -19,7 +24,9 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
+import time
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -53,6 +60,77 @@ def judge_unit(rc, out):
     return False, "exit %d, %s tests, %s%s" % (rc, n, tail, (", first: " + fails[0]) if fails else "")
 
 
+def judge_ext_off(rc, out):
+    ok, summary = judge_exit(rc, out)
+    m = re.search(r"checked (\d+) files", out)
+    if ok and m and int(m.group(1)) == 0:
+        return False, "nothing checked: " + last_line(out)
+    return ok, summary
+
+
+def read_result(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f), None
+    except (OSError, ValueError) as e:
+        return None, "result file %s unreadable: %s" % (path, e)
+
+
+def judge_load(rc, out, path, tag):
+    """check-load: this run's models (key ends with @tag) must be at least one and all ok."""
+    if rc != 0:
+        return False, "exit %d: %s" % (rc, last_line(out))
+    data, err = read_result(path)
+    if err:
+        return False, err
+    models = {k: v for k, v in (data.get("models") or {}).items() if k.endswith("@" + tag)}
+    if not models:
+        return False, "no model checked (no entry tagged %s in %s)" % (tag, path)
+    bad = []
+    for name, m in sorted(models.items()):
+        for c in m.get("checks") or []:
+            if not c.get("ok"):
+                bad.append("%s %s: %s" % (name, c.get("check"), c.get("error")))
+        if not m.get("checks"):
+            bad.append("%s: no checks ran" % name)
+    if bad:
+        return False, "%d failed: %s" % (len(bad), "; ".join(bad)[:600])
+    return True, "%d models, every check ok" % len(models)
+
+
+def judge_hook(rc, out, path):
+    """hook-test: at least one model; each ready, equal fingerprints, right entry, request answered; at least one
+    model with an expected tune entry (else the hook was not exercised)."""
+    if rc != 0:
+        return False, "exit %d: %s" % (rc, last_line(out))
+    data, err = read_result(path)
+    if err:
+        return False, err
+    models = data.get("models") or {}
+    if not models:
+        return False, "no model checked"
+    bad, expected = [], 0
+    for name, m in sorted(models.items()):
+        why = []
+        if not m.get("ready"):
+            why.append("ready: false")
+        if not m.get("fingerprints_equal"):
+            why.append("fingerprints_equal: false")
+        if not m.get("picked_right_entry"):
+            why.append("picked_right_entry: false (matched %s, expected %s)" % (m.get("matched"), m.get("expected")))
+        if m.get("request_error") or not m.get("request_tps"):
+            why.append("request failed: %s" % (m.get("request_error") or "no timings"))
+        if m.get("expected") is not None:
+            expected += 1
+        if why:
+            bad.append("%s: %s" % (name, ", ".join(why)))
+    if bad:
+        return False, "; ".join(bad)[:600]
+    if expected == 0:
+        return False, "trivial: no target has an entry in the tune table, so the hook was not exercised"
+    return True, "%d models, %d with an expected tune entry, all matched" % (len(models), expected)
+
+
 def judge_lint(rc, out):
     if rc == 0 and "lint: all steps passed" in out:
         return True, "lint: all steps passed"
@@ -71,16 +149,56 @@ def judge_ops(rc, out):
     return False, "exit %d: no 'N/N tests passed' line; %s" % (rc, last_line(text))
 
 
-def record(name, argv, log, judge, env=None, cwd=None, timeout=None):
-    """Run argv, write its output to log, return a gate record. Never raises."""
+def kill_group(proc):
+    """SIGTERM, then SIGKILL, the whole process group of proc (its children, e.g. llama-server, included)."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(proc.pid, sig)
+        except OSError:
+            return
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            continue
+        try:
+            os.killpg(proc.pid, 0)
+        except OSError:
+            return
+        time.sleep(0.2)
+
+
+def run_group(argv, env=None, cwd=None, timeout=None):
+    """Run argv in its own process group; returns (rc, output). Raises TimeoutExpired after killing the group."""
+    proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env, cwd=cwd,
+                            start_new_session=True)
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, env=env, cwd=cwd, timeout=timeout)
-        out = (r.stdout or "") + (("\n" + r.stderr) if r.stderr else "")
-        ok, summary = judge(r.returncode, out)
+        out, _ = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        out, ok, summary = "", False, "timed out after %s s" % timeout
+        kill_group(proc)
+        proc.communicate()
+        raise
+    except BaseException:
+        kill_group(proc)
+        raise
+    # a finished child may have left a grandchild behind (a server it started): clean it too
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        pass
+    return proc.returncode, out or ""
+
+
+def record(name, argv, log, judge, env=None, cwd=None, timeout=None):
+    """Run argv, write its output to log, return a gate record. Never raises (except KeyboardInterrupt)."""
+    try:
+        rc, out = run_group(argv, env=env, cwd=cwd, timeout=timeout)
+        ok, summary = judge(rc, out)
+    except subprocess.TimeoutExpired:
+        out, ok, summary = "", False, "timed out after %s s (process group killed)" % timeout
     except (OSError, ValueError) as e:
         out, ok, summary = "", False, "could not run %s: %s" % (argv[0], e)
+    except Exception as e:  # noqa: BLE001  a judge bug must not lose the other results
+        out, ok, summary = "", False, "judging failed: %s: %s" % (type(e).__name__, e)
     try:
         os.makedirs(os.path.dirname(log), exist_ok=True)
         with open(log, "w", encoding="utf-8") as f:
@@ -116,7 +234,7 @@ def run_gate(a):
     if os.path.isdir(a.off):
         scratch = os.path.join(os.path.dirname(out), "ext_off_scratch")
         argv = py + [os.path.join(HERE, "check_ext_off.py"), "--base", a.base, "--build-dir", a.off, "--scratch", scratch]
-        checks.append(record("ext-off check", argv, log("ext-off check"), judge_exit, cwd=ROOT, timeout=a.timeout))
+        checks.append(record("ext-off check", argv, log("ext-off check"), judge_ext_off, cwd=ROOT, timeout=a.timeout))
     else:
         checks.append(failed("ext-off check", log("ext-off check"), "OFF build dir not found: %s" % a.off))
     checks.append(record("lint", ["bash", os.path.join(HERE, "lint.sh"), "--base", a.base], log("lint"), judge_lint,
@@ -133,13 +251,27 @@ def run_gate(a):
         targets = read_targets(a.targets_args)
     except (OSError, ValueError) as e:
         targets, terr = None, "targets file unreadable: %s" % e
+    tag = "gate-" + datetime.datetime.now().strftime("%Y%m%dT%H%M%S")
+    hook_json = os.path.join(work, "hook_test.json")
+    load_json = os.path.join(work, "load_check.json")
+    if targets is not None and "--target" not in targets:
+        targets, terr = None, "targets file holds no --target argument"
     for sub in ("hook-test", "check-load"):
         name = "optimize.py " + sub
         if targets is None:
             checks.append(failed(name, log(name), terr))
+            continue
+        argv = py + [opt, "--work-dir", work, sub, "--bin-dir", on_bin]
+        if sub == "hook-test":
+            try:
+                os.remove(hook_json)  # a stale result must not be judged
+            except OSError:
+                pass
+            judge = lambda rc, o: judge_hook(rc, o, hook_json)  # noqa: E731
         else:
-            checks.append(record(name, py + [opt, "--work-dir", work, sub, "--bin-dir", on_bin] + targets,
-                                 log(name), judge_exit, cwd=ROOT, timeout=a.timeout))
+            argv += ["--tag", tag]
+            judge = lambda rc, o: judge_load(rc, o, load_json, tag)  # noqa: E731
+        checks.append(record(name, argv + targets, log(name), judge, cwd=ROOT, timeout=a.timeout))
     res = {"on": a.on, "off": a.off, "base": a.base, "checks": checks, "all_ok": all(c["ok"] for c in checks),
            "at": datetime.datetime.now().astimezone().isoformat(timespec="seconds")}
     os.makedirs(os.path.dirname(out), exist_ok=True)
@@ -158,9 +290,17 @@ def main(argv=None):
     p.add_argument("--targets-args", required=True, help="file with the --target name=path arguments")
     p.add_argument("--out", required=True, help="gate.json path (logs go in gate_logs/ next to it)")
     p.add_argument("--skip-build", action="store_true", help="accepted, no effect: this script never builds")
-    p.add_argument("--work-dir", help="optimizer work dir for hook-test/check-load (default: gate_work/ next to --out)")
+    p.add_argument("--work-dir", help="an existing optimizer session (session.json present) for hook-test/check-load")
+    p.add_argument("--fresh-work-dir", action="store_true",
+                   help="use gate_work/ next to --out instead: a fresh session has no tune table, so it cannot prove the hook")
     p.add_argument("--timeout", type=int, default=7200, help="seconds allowed per check (default 7200)")
     a = p.parse_args(argv)
+    if not [x for x in a.ops.split(",") if x.strip()]:
+        p.error("--ops needs at least one operation")
+    if a.fresh_work_dir:
+        a.work_dir = None
+    elif not a.work_dir or not os.path.isfile(os.path.join(a.work_dir, "session.json")):
+        p.error("--work-dir must be an existing optimizer session (session.json present), or pass --fresh-work-dir")
     res = run_gate(a)
     for c in res["checks"]:
         print("%-4s %-28s %s" % ("ok" if c["ok"] else "FAIL", c["name"], c["summary"]))

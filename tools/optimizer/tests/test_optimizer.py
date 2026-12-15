@@ -1122,7 +1122,7 @@ class TCheckExtOff(unittest.TestCase):
 
 
 class TRunGate(unittest.TestCase):
-    """run_gate.py with subprocess.run replaced by a fake: every check's verdict comes from canned output."""
+    """run_gate.py with subprocess.Popen replaced by a fake: every verdict comes from canned output and result files."""
 
     def setUp(self):
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -1130,44 +1130,80 @@ class TRunGate(unittest.TestCase):
         self.rg = run_gate
         self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="run_gate_"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        for d in ("on/bin", "off"):
+        for d in ("on/bin", "off", "work"):
             os.makedirs(os.path.join(self.tmp, d))
         tbo = os.path.join(self.tmp, "on", "bin", "test-backend-ops")
         with open(tbo, "w") as f:
             f.write("#!/bin/sh\n")
         os.chmod(tbo, 0o755)
+        self.work = os.path.join(self.tmp, "work")
         self.targets = os.path.join(self.tmp, "t.args")
-        with open(self.targets, "w") as f:
-            f.write("--target a=/m/a.gguf --target 'b=/m/b c.gguf'\n")
+        self.set_targets("--target a=/m/a.gguf --target 'b=/m/b c.gguf'\n")
         self.out = os.path.join(self.tmp, "gate.json")
         self.calls = []
+        self.hook = {"models": {"a": dict(ready=True, request_tps=1.0, fingerprints_equal=True, picked_right_entry=True,
+                                          matched="e", expected="e")}}
+        self.load = {"a": {"checks": [{"check": "load", "ok": True}]}}
 
-    def fake(self, bad=None, raises=None):
-        def run(argv, **kw):
-            self.calls.append(argv)
-            joined = " ".join(argv)
-            if raises and raises in joined:
-                raise OSError("boom")
-            ok = not (bad and bad in joined)
-            if "test_optimizer.py" in joined:
-                return subprocess.CompletedProcess(argv, 0 if ok else 1, "",
-                                                   "Ran 61 tests in 1s\n\n" + ("OK" if ok else "FAILED (failures=1)"))
-            if "lint.sh" in joined:
-                return subprocess.CompletedProcess(argv, 0 if ok else 1, "lint: all steps passed\n" if ok else "lint: failed: flake8\n", "")
-            if "test-backend-ops" in joined:
-                n = "10/10" if ok else "9/10"
-                return subprocess.CompletedProcess(argv, 0 if ok else 1,
-                                                   "\x1b[1;32mOK\x1b[0m\n  %s tests passed\n  Backend CUDA0: \x1b[1;32mOK\x1b[0m\n" % n, "")
-            return subprocess.CompletedProcess(argv, 0 if ok else 2, "done\n", "" if ok else "refused: bad build\n")
-        return run
+    def set_targets(self, text):
+        with open(self.targets, "w") as f:
+            f.write(text)
+
+    def fake(self, bad=None, raises=None, outputs=None):
+        outputs = outputs or {}
+        test = self
+
+        class P:
+            pid = 99999999
+
+            def __init__(self, argv, **kw):
+                test.calls.append(argv)
+                joined = " ".join(argv)
+                if raises and raises in joined:
+                    raise OSError("boom")
+                ok = not (bad and bad in joined)
+                self.returncode, self.out = self.canned(argv, joined, ok)
+
+            def canned(self, argv, joined, ok):
+                for k, v in outputs.items():
+                    if k in joined:
+                        return 0, v
+                if "test_optimizer.py" in joined:
+                    return (0 if ok else 1), "Ran 61 tests in 1s\n\n" + ("OK" if ok else "FAILED (failures=1)")
+                if "lint.sh" in joined:
+                    return (0 if ok else 1), "lint: all steps passed\n" if ok else "lint: failed: flake8\n"
+                if "test-backend-ops" in joined:
+                    n = "10/10" if ok else "9/10"
+                    return (0 if ok else 1), "\x1b[1;32mOK\x1b[0m\n  %s tests passed\n  Backend CUDA0: \x1b[1;32mOK\x1b[0m\n" % n
+                if "hook-test" in joined:
+                    with open(os.path.join(test.work, "hook_test.json"), "w") as f:
+                        json.dump(test.hook, f)
+                if "check-load" in joined:
+                    tag = argv[argv.index("--tag") + 1]
+                    with open(os.path.join(test.work, "load_check.json"), "w") as f:
+                        json.dump({"models": {k + "@" + tag: v for k, v in test.load.items()}}, f)
+                if "check_ext_off" in joined:
+                    return 0 if ok else 2, "checked 8 files for 1 options\n" if ok else "refused: bad build\n"
+                return 0, "done\n"
+
+            def communicate(self, timeout=None):
+                return self.out, None
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+        return P
 
     def run_gate(self, **kw):
         from unittest import mock
         args = self.rg.argparse.Namespace(on=os.path.join(self.tmp, "on"), off=os.path.join(self.tmp, "off"), base="B",
                                           ops="RMS_NORM,MUL", targets_args=self.targets, out=self.out, skip_build=False,
-                                          work_dir=None, timeout=5)
-        with mock.patch("subprocess.run", self.fake(**kw)):
+                                          work_dir=self.work, timeout=5)
+        with mock.patch("subprocess.Popen", self.fake(**kw)), mock.patch("os.killpg"):
             return self.rg.run_gate(args)
+
+    def check(self, res, name):
+        return [c for c in res["checks"] if c["name"] == name][0]
 
     def test_all_pass(self):
         res = self.run_gate()
@@ -1190,24 +1226,95 @@ class TRunGate(unittest.TestCase):
         self.assertIn("9/10", bad[0]["summary"])
 
     def test_exit_2_of_ext_off_is_a_failure_with_message(self):
-        res = self.run_gate(bad="check_ext_off.py")
-        c = [x for x in res["checks"] if x["name"] == "ext-off check"][0]
+        c = self.check(self.run_gate(bad="check_ext_off.py"), "ext-off check")
         self.assertFalse(c["ok"])
         self.assertIn("refused: bad build", c["summary"])
+
+    def test_ext_off_that_checked_nothing_fails(self):
+        c = self.check(self.run_gate(outputs={"check_ext_off": "checked 0 files for 1 options\n"}), "ext-off check")
+        self.assertFalse(c["ok"])
+        self.assertIn("nothing checked", c["summary"])
 
     def test_unstartable_check_is_recorded_not_raised(self):
         res = self.run_gate(raises="lint.sh")
         self.assertFalse(res["all_ok"])
-        c = [x for x in res["checks"] if x["name"] == "lint"][0]
-        self.assertIn("could not run", c["summary"])
+        self.assertIn("could not run", self.check(res, "lint")["summary"])
         self.assertTrue(os.path.exists(self.out))
 
-    def test_ansi_stripped_and_missing_binary(self):
+    def test_ops_zero_of_zero_and_empty_output_fail(self):
+        for text in ("  0/0 tests passed\n  Backend CUDA0: OK\n", ""):
+            ok, why = self.rg.judge_ops(0, text)
+            self.assertFalse(ok, text)
         self.assertEqual(self.rg.strip_ansi("\x1b[1;31mFAIL\x1b[0m"), "FAIL")
+
+    def test_missing_binary(self):
         os.remove(os.path.join(self.tmp, "on", "bin", "test-backend-ops"))
         res = self.run_gate()
         self.assertFalse(res["all_ok"])
-        self.assertIn("not found", [c for c in res["checks"] if "MUL" == c["name"][-3:]][0]["summary"])
+        self.assertIn("not found", self.check(res, "test-backend-ops MUL")["summary"])
+
+    def test_hook_test_exit_0_with_failing_results_fails(self):
+        for key, val, text in (("ready", False, "ready: false"), ("fingerprints_equal", False, "fingerprints_equal: false"),
+                               ("picked_right_entry", False, "picked_right_entry: false"), ("request_tps", None, "request failed")):
+            self.hook["models"]["a"][key] = val
+            c = self.check(self.run_gate(), "optimize.py hook-test")
+            self.assertFalse(c["ok"], key)
+            self.assertIn(text, c["summary"])
+            self.hook["models"]["a"][key] = 1.0 if key == "request_tps" else True
+
+    def test_hook_test_without_expected_entry_is_trivial(self):
+        self.hook["models"]["a"].update(expected=None, matched=None)
+        c = self.check(self.run_gate(), "optimize.py hook-test")
+        self.assertFalse(c["ok"])
+        self.assertIn("trivial", c["summary"])
+        self.hook["models"] = {}
+        self.assertIn("no model checked", self.check(self.run_gate(), "optimize.py hook-test")["summary"])
+
+    def test_check_load_failure_and_no_model(self):
+        self.load["a"]["checks"].append({"check": "mtp", "ok": False, "error": "no acceptance"})
+        c = self.check(self.run_gate(), "optimize.py check-load")
+        self.assertFalse(c["ok"])
+        self.assertIn("no acceptance", c["summary"])
+        self.load = {}
+        c = self.check(self.run_gate(), "optimize.py check-load")
+        self.assertFalse(c["ok"])
+        self.assertIn("no model checked", c["summary"])
+
+    def test_empty_targets_file_fails_without_running(self):
+        self.set_targets("  \n")
+        res = self.run_gate()
+        for n in ("optimize.py hook-test", "optimize.py check-load"):
+            self.assertFalse(self.check(res, n)["ok"])
+        self.assertFalse([c for c in self.calls if "hook-test" in c])
+
+    def test_usage_errors(self):
+        with self.assertRaises(SystemExit) as e:
+            self.rg.main(["--on", "a", "--off", "b", "--base", "B", "--ops", " , ", "--targets-args", "t", "--out", "o",
+                          "--work-dir", self.work])
+        self.assertEqual(e.exception.code, 2)
+        with self.assertRaises(SystemExit) as e:
+            self.rg.main(["--on", "a", "--off", "b", "--base", "B", "--ops", "X", "--targets-args", "t", "--out", "o",
+                          "--work-dir", self.work])
+        self.assertEqual(e.exception.code, 2)  # no session.json in the work dir
+
+    def test_timeout_kills_the_grandchild(self):
+        pidfile = os.path.join(self.tmp, "gc.pid")
+        c = self.rg.record("slow", ["sh", "-c", "sleep 60 & echo $! > '%s'; wait" % pidfile],
+                           os.path.join(self.tmp, "slow.log"), self.rg.judge_exit, timeout=1)
+        self.assertFalse(c["ok"])
+        self.assertIn("timed out", c["summary"])
+        with open(pidfile) as f:
+            pid = int(f.read())
+        for _ in range(50):
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                break
+            import time
+            time.sleep(0.1)
+        else:
+            os.kill(pid, 9)
+            self.fail("grandchild survived the timeout")
 
 
 if __name__ == "__main__":
