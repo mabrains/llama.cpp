@@ -114,6 +114,63 @@ class T(unittest.TestCase):
         self.assertTrue(cq)
         self.assertFalse(gf)
 
+    def test_quiet_instant_ignores_own_load_average(self):
+        # right after our own run the 1-minute load average is still high; the CPUs busy now are what counts then
+        snap = {"loadavg": [8.0, 6.0, 4.0], "cpus": 24, "cpu_busy": 0.6, "top_cpu": [], "mem": None, "psi_memory": None, "gpus": []}
+        self.assertFalse(quiet.assess(snap)[0])
+        self.assertTrue(quiet.assess(snap, instant=True)[0])
+        busy = dict(snap, cpu_busy=6.0)
+        cq, _, why = quiet.assess(busy, instant=True)
+        self.assertFalse(cq)
+        self.assertIn("CPUs busy", why[0])
+
+    def test_sweep_best_per_context(self):
+        from opt import sweep
+        runs = [{"ctx": 32768, "quant": "A", "tg_at_ctx": 30.0, "quality_proxy": 3.5,
+                 "parallel_long": {"1": {"decode_tok_s": 30.0}, "4": {"decode_tok_s": 70.0, "prompt_tokens_each": 8064}}},
+                {"ctx": 32768, "quant": "B", "tg_at_ctx": 28.0, "quality_proxy": 4.5,
+                 "parallel_long": {"1": {"decode_tok_s": 28.0}, "4": {"decode_tok_s": 75.0, "prompt_tokens_each": 8064}}},
+                {"ctx": 32768, "quant": "C", "tg_at_ctx": 20.0, "quality_proxy": 5.0},
+                {"ctx": 131072, "quant": "A", "tg_at_ctx": None}]
+        b = sweep.best(runs, slack=0.10)
+        self.assertEqual(list(b), ["32768"])                                   # a context without a result is left out
+        self.assertEqual(b["32768"]["fastest"]["quant"], "A")
+        self.assertEqual(b["32768"]["best_quality_within_slack"]["quant"], "B")  # C is better but 33% slower
+        self.assertEqual((b["32768"]["most_throughput_parallel_long"]["quant"], b["32768"]["most_throughput_parallel_long"]["requests"]),
+                         ("B", 4))
+
+    def test_e_cpu_inverts_the_moe_estimate(self):
+        from opt.modelsflow import e_cpu_from_decode, MIB
+        rd, bw, ram_bw, eg, ec, frac, ssd = {"gpu": 900.0, "cpu": 300.0}, 280e9, 100e9, 0.6, 0.35, 0.2, 4.0
+        t = rd["gpu"] * MIB / (bw * eg) + rd["cpu"] * MIB * (1 - frac) / (ram_bw * ec) + rd["cpu"] * MIB * frac / (ssd * 1e9)
+        self.assertAlmostEqual(e_cpu_from_decode(1 / t, rd, bw, ram_bw, eg, frac, ssd), ec, places=3)
+        self.assertIsNone(e_cpu_from_decode(1e6, rd, bw, ram_bw, eg))      # faster than the GPU part alone: no answer
+
+    def test_cgroup_memory_tightest_level(self):
+        from opt.common import cgroup_memory
+        with tempfile.TemporaryDirectory() as d:
+            pc = os.path.join(d, "cgroup")
+            with open(pc, "w") as f:
+                f.write("0::/user.slice/user-1.slice/session-1.scope\n")
+            files = {"user.slice/user-1.slice/session-1.scope": {"memory.max": "max", "memory.high": "max", "memory.current": "100"},
+                     "user.slice/user-1.slice": {"memory.max": str(12 << 30), "memory.high": str(10 << 30),
+                                                 "memory.current": str(3 << 30),
+                                                 "memory.stat": "anon 1\nactive_file %d\ninactive_file %d\n" % (1 << 30, 1 << 30)},
+                     "user.slice": {"memory.max": "max", "memory.current": str(5 << 30)}}
+            for sub, kv in files.items():
+                os.makedirs(os.path.join(d, "root", sub), exist_ok=True)
+                for k, v in kv.items():
+                    with open(os.path.join(d, "root", sub, k), "w") as f:
+                        f.write(v + "\n")
+            cg = cgroup_memory(pc, os.path.join(d, "root"))
+            t = cg["tightest"]
+            self.assertEqual(t["cgroup"], "/user.slice/user-1.slice")
+            self.assertEqual(t["limit_bytes"], 10 << 30)        # memory.high counts before memory.max
+            self.assertEqual(t["in_use_bytes"], 1 << 30)        # 3 GiB charged, 2 GiB of it reclaimable page cache
+            self.assertEqual(t["room_bytes"], 9 << 30)
+            self.assertEqual(len(cg["levels"]), 1)              # levels without a limit are left out
+            self.assertIsNone(cgroup_memory(os.path.join(d, "missing"), d))
+
 
 class TMeasure(unittest.TestCase):
     def test_find_variant_and_generated_text(self):
@@ -255,6 +312,26 @@ class TFollowups(unittest.TestCase):
 
 
 class TStore(unittest.TestCase):
+    def test_synthetic_runs_have_their_own_key(self):
+        from opt import store
+
+        class S:
+            cfg, state, work = {}, {}, "."
+        store.ACTIVE["s"] = S()
+        mach, wl = {"fingerprint": "f", "state": {}}, {"tool": "llama-bench", "test": "tg128"}
+        try:
+            store.register_phantom("/x/a.gguf", {"sha256": "abc", "fill": "synthetic"})
+            store.register_phantom("/x/b.gguf", {"sha256": "abc"})
+            syn = store.base_record(None, None, "/x/a.gguf", ["-t", "8"], {}, wl, mach=mach)
+            ph = store.base_record(None, None, "/x/b.gguf", ["-t", "8"], {}, wl, mach=mach)
+            self.assertEqual((syn["kind"], ph["kind"]), ("synthetic-measured", "phantom-measured"))
+            self.assertNotEqual(syn["key"], ph["key"])
+            self.assertEqual(ph["key"], store._key("f", None, None, "abc", None, ["-t", "8"], {}, wl))   # other keys unchanged
+        finally:
+            store.PHANTOMS.pop("/x/a.gguf", None)
+            store.PHANTOMS.pop("/x/b.gguf", None)
+            store.ACTIVE["s"] = None
+
     def test_phantom_names(self):
         from opt import store
         self.assertTrue(store.is_phantom_name("/x/bonsai27b-phantom.gguf"))
@@ -363,6 +440,371 @@ class TSplitMoe(unittest.TestCase):
         ot = mf.placement_bytes(h, f, ["-ngl", "999", "-ot", '"blk\\.1\\.ffn_(up|down)_exps=CPU"'])
         self.assertEqual((ot["cpu_routed"], ot["gpu_routed"]), (800, 800))
         self.assertEqual(mf.placement_bytes(h, f, ["-ngl", "1"])["gpu_resident"], 300)
+
+    def test_synthetic_shard(self):
+        from opt import synth
+        with tempfile.TemporaryDirectory() as d:
+            a = os.path.join(d, "a.gguf")
+            tiny_gguf(a)
+            sh = synth.shard_headers(gguf.read_local(a))[0]
+            t0, t1 = sorted(sh["tensors"], key=lambda t: t[3])
+            pool = {0: bytes(range(256)) * 4}
+            out = os.path.join(d, "s.gguf")
+            w = synth.write_synthetic(synth.LocalSource(a), sh, out, {"disk_floor_gib": 0, "phantom_reserve_gib": 0},
+                                      pool, holes=[t1[0]])
+            with open(out, "rb") as fo, open(a, "rb") as fa:
+                data, orig = fo.read(), fa.read()
+            self.assertEqual((len(data), w["data_bytes"]), (sh["file_size"], t0[4]))
+            self.assertEqual(data[:sh["data_start"]], orig[:sh["data_start"]])
+            a0 = sh["data_start"] + t0[3]
+            self.assertEqual(data[a0:a0 + t0[4]], (pool[0] * (t0[4] // len(pool[0]) + 1))[:t0[4]])
+            a1 = sh["data_start"] + t1[3]
+            self.assertEqual(data[a1:a1 + t1[4]], bytes(t1[4]))
+
+    def test_synthetic_float_roles(self):
+        from opt import synth
+        role = synth.float_role
+        self.assertEqual(role("blk.3.ssm_a", 0), "decay")
+        self.assertEqual(role("blk.3.ssm_dt.bias", 0), "dt_bias")
+        self.assertEqual(role("blk.3.ssm_conv1d.weight", 0), "conv")
+        self.assertEqual(role("blk.0.ple_conv1d.weight", 1), "conv")
+        self.assertEqual(role("blk.3.ffn_gate_inp.weight", 0), "router")
+        self.assertEqual(role("blk.3.ffn_gate_inp_shexp.weight", 0), "small")
+        self.assertEqual(role("blk.3.attn_q.bias", 0), "small")
+        self.assertEqual(role("blk.3.attn_k_norm.weight", 0), "norm")
+        self.assertIsNone(role("blk.3.ffn_gate_inp.weight", 8))      # a quantized router: its type's pool
+        self.assertIsNone(role("token_embd.weight", 0))
+        self.assertEqual(synth.pool_key("blk.3.ssm_a", 0), (0, "decay"))
+        self.assertEqual(synth.pool_key("token_embd.weight", 0), 0)
+        # the routers of different layers start at different phases of the router pool
+        sh = {"data_start": 0, "tensors": [("blk.0.ffn_gate_inp.weight", [4, 4], 0, 0, 64),
+                                           ("blk.1.ffn_gate_inp.weight", [4, 4], 0, 64, 64)]}
+        tiles = {(0, "router"): b"x" * synth.POOL}
+        segs = synth._segments(sh, b"", tiles, ())
+        self.assertEqual([s[2] for s in segs[1:]], ["tile", "tile"])
+        self.assertNotEqual(segs[1][4], segs[2][4])
+        self.assertTrue(all(s[4] % 4 == 0 for s in segs[1:]))
+
+    def test_route_check_verdict(self):
+        from opt import routecheck as rc
+        good = ('{"depth": 0, "tokens": 64, "moe_layers": 40, "n_expert": 256, "n_used": 8, "distinct": 160.2, '
+                '"distinct_uniform": 223.4, "overlap": 0.08, "overlap_uniform": 0.031, "logit_sd": 0.67, '
+                '"prefill_distinct": null, "logits_nonfinite": 0}\nnoise line\n')
+        rows = rc.parse(good)
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(rc.verdict(rows)[0])
+        collapsed = dict(rows[0], distinct=8.0, overlap=1.0)
+        self.assertFalse(rc.verdict([collapsed])[0])
+        self.assertTrue(rc.verdict([collapsed], synthetic=False)[0])                      # a real file routes as it does
+        self.assertFalse(rc.verdict([dict(rows[0], logit_sd=None)], synthetic=False)[0])  # ... but must stay finite
+        self.assertFalse(rc.verdict([dict(rows[0], logit_sd=None)])[0])
+        self.assertFalse(rc.verdict([dict(rows[0], logits_nonfinite=3)])[0])
+        dense = {"depth": 0, "tokens": 64, "moe_layers": 0, "distinct": None, "logits_nonfinite": 0}
+        self.assertTrue(rc.verdict([dense])[0])
+        self.assertFalse(rc.verdict([])[0])
+        self.assertEqual(rc.placement(["-ngl", 999, "-ncmoe", 31, "-fa", "on"]), ("999", "31"))
+        self.assertEqual(rc.placement(["-ngl", "999", "-ub", "512"]), ("999", "0"))
+
+    def test_sweep_real_file_first(self):
+        from opt import sweep
+        base = {"repo": "r", "kv": "q8_0", "ctx": 32768, "parallel_long": {}}
+        runs = [dict(base, quant="Q3", fill="synthetic (opt.synth)", tg_at_ctx=40.0, quality_proxy=3.5),
+                dict(base, quant="Q3", fill="real file", tg_at_ctx=20.0, quality_proxy=3.5),
+                dict(base, quant="Q4", fill="synthetic (opt.synth)", tg_at_ctx=19.0, quality_proxy=4.5)]
+        b = sweep.best(runs, 0.10)["32768"]
+        self.assertEqual((b["fastest"]["quant"], b["fastest"]["fill"]), ("Q3", "real file"))
+        self.assertEqual(b["best_quality_within_slack"]["quant"], "Q4")
+        with tempfile.TemporaryDirectory() as d:
+            sh = [{"file_size": 10, "tensors": [("a", [1], 0, 0, 8)]}, {"file_size": 6, "tensors": [("tbl", [1], 0, 0, 6)]}]
+            for n, size in (("m-00001-of-00002.gguf", 10), ("m-00002-of-00002.gguf", 6)):
+                with open(os.path.join(d, n), "wb") as fh:
+                    fh.write(b"\0" * size)
+            files = ["Q/m-00001-of-00002.gguf", "Q/m-00002-of-00002.gguf"]
+            paths, why = sweep.local_shards(os.path.join(d, "m-00001-of-00002.gguf"), files, sh)
+            self.assertEqual([os.path.basename(p) for p in paths], ["m-00001-of-00002.gguf", "m-00002-of-00002.gguf"])
+            self.assertTrue(sweep.data_heavy(sh[0], ["tbl"]))
+            self.assertFalse(sweep.data_heavy(sh[1], ["tbl"]))
+            sh[1]["file_size"] = 7
+            self.assertIsNone(sweep.local_shards(os.path.join(d, "m-00001-of-00002.gguf"), files, sh)[0])
+            # a header without the listing's sizes: the copy must reach the end of its last tensor
+            sh = [{"data_start": 2, "file_size": None, "tensors": [("a", [1], 0, 0, 8)]},
+                  {"data_start": 0, "file_size": None, "tensors": [("tbl", [1], 0, 0, 6)]}]
+            paths, why = sweep.local_shards(os.path.join(d, "m-00001-of-00002.gguf"), files, sh)
+            self.assertIsNotNone(paths, why)
+            self.assertEqual([x["file_size"] for x in sh], [10, 6])
+            sh = [{"data_start": 4, "file_size": None, "tensors": [("a", [1], 0, 0, 8)]},
+                  {"data_start": 0, "file_size": None, "tensors": [("tbl", [1], 0, 0, 6)]}]
+            paths, why = sweep.local_shards(os.path.join(d, "m-00001-of-00002.gguf"), files, sh)
+            self.assertIsNone(paths)
+            self.assertIn("tensors end at byte 12", why)
+
+    def test_sweep_calibration_inputs(self):
+        from opt import modelsflow as mf
+        rd = {"gpu": 300.0, "cpu": 400.0}
+        bw, ram_bw = 280e9, 70e9
+        # forward model: GPU part + RAM-resident CPU part + paged share at 2 GB/s
+        ec, frac, g = 0.5, 0.2, 2.0
+        t = rd["gpu"] * mf.MIB / bw + rd["cpu"] * mf.MIB * (1 - frac) / (ram_bw * ec) + rd["cpu"] * mf.MIB * frac / (g * 1e9)
+        self.assertAlmostEqual(mf.paging_rate_from_decode(1 / t, rd, bw, ram_bw, 1.0, ec, frac), g, places=2)
+        self.assertIsNone(mf.paging_rate_from_decode(1 / t, rd, bw, ram_bw, 1.0, ec, 0.0))
+        self.assertIsNone(mf.paging_rate_from_decode(1000.0, rd, bw, ram_bw, 1.0, ec, frac))   # faster than the rest allows
+        t0 = rd["gpu"] * mf.MIB / bw + rd["cpu"] * mf.MIB / (ram_bw * ec)
+        self.assertAlmostEqual(mf.e_cpu_from_decode(1 / t0, rd, bw, ram_bw), ec, places=3)
+        r = {"kind": "moe-plan", "tg_short": 19.7, "parallel_short": {"1": {"decode_tok_s": 23.0}}}
+        self.assertEqual(mf.sweep_decode(r), (23.0, "batched-bench short decode"))
+        self.assertEqual(mf.sweep_decode({"tg_short": 19.7}), (19.7, "llama-bench tg"))
+        self.assertFalse(mf.sweep_usable(dict(r, fill="synthetic (opt.synth)")))                       # before the check
+        self.assertFalse(mf.sweep_usable(dict(r, fill="synthetic (opt.synth)", routing_check={"ok": False})))
+        self.assertTrue(mf.sweep_usable(dict(r, fill="synthetic (opt.synth)", routing_check={"ok": True})))
+        self.assertTrue(mf.sweep_usable(dict(r, fill="real file", routing_check={"ok": None})))
+        self.assertFalse(mf.sweep_usable(dict(r, kind="vram", fill="real file")))
+
+    def test_bench_argv_override_separator(self):
+        # llama.cpp's fit prints the CLI form; llama-bench splits test configurations on ',' and overrides on ';'
+        from opt import bench
+        fit = ["-ngl", "42", "-ot", r"blk\.12\.ffn_down.*=CPU,blk\.13\.ffn_(up|down|gate_up|gate)_(ch|)exps=CPU"]
+        self.assertEqual(bench.bench_argv(fit + ["-p", 512, "-n", "128,256"]),
+                         ["-ngl", "42", "-ot", r"blk\.12\.ffn_down.*=CPU;blk\.13\.ffn_(up|down|gate_up|gate)_(ch|)exps=CPU",
+                          "-p", "512", "-n", "128,256"])
+        self.assertEqual(bench.bench_argv(["-ngl", "999", "-ncmoe", "29"]), ["-ngl", "999", "-ncmoe", "29"])
+
+    def test_tune_placement_margin_for_split(self):
+        # a split placement is fitted again leaving the measured unaccounted VRAM plus the configured margin free;
+        # a whole-GPU placement stays as fitted
+        import json
+        import types
+        from opt import probe
+        with tempfile.TemporaryDirectory() as td:
+            recs = {}
+            for name, arch, un in (("a", "archA", [300, 500]), ("b", "archB", [100]), ("c", "archC", [900])):
+                g = os.path.join(td, name + ".gguf")
+                tiny_gguf(g, arch=arch)
+                rp = os.path.join(td, name + ".json")
+                with open(rp, "w") as fh:
+                    json.dump({"path": g, "stages": {"A": [{"unaccounted_mib": u} for u in un] + [{"failure": "oom", "unaccounted_mib": 5000}]}}, fh)
+                recs[name] = rp
+            s = types.SimpleNamespace(state={"runtune": recs, "caps": {"vram_mib": 8000}}, cfg={"vram_margin_frac": 0.02})
+            self.assertEqual(flow.unaccounted_vram(s, "archA")[0], 500)                # same architecture: its largest
+            self.assertEqual(flow.unaccounted_vram(s, "other")[0], 500)                # else the median of 500/100/900
+            self.assertEqual(flow.unaccounted_vram(types.SimpleNamespace(state={}), "x"), (0, "none measured"))
+            prof = {"gpus": [{"vendor": "NVIDIA", "measured": {"vram_free_mib_with_context": 7600}}]}
+            calls = []
+
+            def fake_fit(bin_dir, path, ctx, margin, extra=()):
+                calls.append(margin)
+                line = "-c 640 -ngl 42 -ot blk\\.13\\.ffn_up_exps=CPU" if margin < 600 else "-c 640 -ngl 42 -ot blk\\.12\\.ffn_up_exps=CPU"
+                return line.split(), {"fitted": line, "rc": 0}
+            real = probe.fitted_placement
+            probe.fitted_placement = fake_fit
+            try:
+                ngl, rec = flow.tune_placement(s, "bin", "m.gguf", {"n_layer": 41, "arch": "other"}, prof, 640)
+                # margin = 500 (median) + (7600 - 7448) configured; budget_mib = 7600 - 2% = 7448
+                self.assertEqual(calls, [0, 500 + 152])
+                self.assertEqual(ngl, ["-ngl", "42", "-ot", "blk\\.12\\.ffn_up_exps=CPU"])
+                self.assertTrue(rec["split"])
+                self.assertEqual(rec["margin_mib"], 652)
+                calls.clear()
+                probe.fitted_placement = lambda *a, **k: (calls.append(a[3]) or ["-c", "640", "-ngl", "-1"], {"fitted": "-c 640 -ngl -1"})
+                ngl, rec = flow.tune_placement(s, "bin", "m.gguf", {"n_layer": 41}, prof, 640)
+                self.assertEqual((ngl, calls, rec["split"]), (["-ngl", "-1"], [0], False))
+            finally:
+                probe.fitted_placement = real
+        self.assertTrue(flow.is_split(["-ngl", "30"], 41))
+        self.assertFalse(flow.is_split(["-ngl", "42"], 41))
+        self.assertTrue(flow.is_split(["-ngl", "999", "-ncmoe", "29"], 41))
+
+    def test_speed_tolerance_auto_without_noise(self):
+        # "auto" with no noise measure (a model whose stage A has no repeat spread) fell through to float("auto")
+        self.assertEqual(flow.speed_tolerance("auto", None, None), 0.05)
+        self.assertEqual(flow.speed_tolerance(None, 0.0, None), 0.05)
+        self.assertAlmostEqual(flow.speed_tolerance("auto", 0.01, 0.03), 0.06)
+        self.assertEqual(flow.speed_tolerance(0.1, 0.5, 0.5), 0.1)
+        self.assertEqual(flow.speed_tolerance("0.08", None, None), 0.08)
+
+    def test_extras_of_a_split_quant_folder(self):
+        # <repo>/<quant>/<name>-<quant>-0000N-of-0000M.gguf: the projector and drafter sit at the repo root and in its MTP/
+        with tempfile.TemporaryDirectory() as td:
+            repo = os.path.join(td, "Model-GGUF")
+            for sub in ("Q3_K_XL", "MTP", "IQ4_XS"):
+                os.makedirs(os.path.join(repo, sub))
+            target = os.path.join(repo, "Q3_K_XL", "Model-Q3_K_XL-00001-of-00002.gguf")
+            tiny_gguf(target)
+            tiny_gguf(os.path.join(repo, "IQ4_XS", "Model-IQ4_XS-00001-of-00002.gguf"))     # another quant: not a drafter
+            tiny_gguf(os.path.join(repo, "mmproj-F16.gguf"), arch="clip")
+            tiny_gguf(os.path.join(repo, "MTP", "draft.gguf"), arch="draftarch")
+            tiny_gguf(os.path.join(td, "stray-mmproj.gguf"), arch="clip")                   # outside the repo
+            facts = {"arch": "testarch"}
+            proj, draft = flow.model_extras(target, facts)
+            self.assertEqual([p["name"] for p in proj], ["mmproj-F16.gguf"])
+            self.assertEqual([d["name"] for d in draft], ["draft.gguf"])
+            # a single-file model keeps the old rule: nothing from the folder above
+            single = os.path.join(td, "Other-Q4", "Other-Q4.gguf")
+            os.makedirs(os.path.dirname(single))
+            tiny_gguf(single)
+            self.assertEqual(flow.model_extras(single, facts), ([], []))
+
+    def test_depth_speed_never_extrapolated_upward(self):
+        # a split model's shallow reading can be the slower one (noise, first-touch page faults): the deeper measured
+        # value stands at a computed longer context instead of a rising line (it gave 57.5 tok/s from 26.2 and 33.8)
+        class S:
+            cfg = {"bench_prompt": 512, "merge_speed_frac": "auto", "merge_ctx_frac": 0.1}
+            state = {}
+
+        def rec(tg0, tg1):
+            return {"model": "m", "threads": 8, "placement": {"args": ["-ngl", "42"]}, "features": {},
+                    "stages": {"A": [{"tg": tg0, "pp": 200}],
+                               "C": [{"point": {"ub": 256, "kv": "q4_0", "env": {}, "pp": 200, "tg": tg0, "vram_peak_mib": 7000},
+                                      "slope_mib_per_token": 0.007,
+                                      "verified": {"ctx": 18560, "computed_ctx": 74752, "tg": tg1, "pp": 300, "vram_peak_mib": 7100}}]}}
+        orig = flow.probe.bench_default
+        flow.probe.bench_default = lambda b, f: "f16"
+        try:
+            up = flow.build_configs(S(), "m", rec(26.15, 33.78), 4.2)[0]
+            down = flow.build_configs(S(), "m", rec(34.0, 30.0), 4.2)[0]
+        finally:
+            flow.probe.bench_default = orig
+        c = max(up, key=lambda x: x["ctx"])
+        self.assertEqual((c["ctx"], c["decode_tps_at_ctx"]), (74752, 33.78))
+        self.assertIn("not extrapolated", c["speed_kind"])
+        c = max(down, key=lambda x: x["ctx"])
+        self.assertLess(c["decode_tps_at_ctx"], 30.0)                                  # a falling line is extrapolated
+        self.assertIn("extrapolated linearly", c["speed_kind"])
+
+    def test_server_oom_text(self):
+        from opt import bench
+        self.assertTrue(bench.is_oom_text("CUDA error: the resource allocation failed\n current device: 0, in function cublas_handle"))
+        self.assertTrue(bench.is_oom_text("allocating 979.55 MiB on device 0: cudaMalloc failed: out of memory"))
+        self.assertFalse(bench.is_oom_text("CUDA error: an illegal memory access was encountered"))
+        self.assertTrue(flow._oom({"failure": "server exited", "log_tail": "the resource allocation failed"}))
+
+    def test_server_crash_on_first_request_is_classified(self):
+        # the server passes /health, the first request fails and the process outlives it (crash handler): the run
+        # waits for the exit and reads the log end, so out of memory and asserts are told apart
+        from opt import bench, runtune, store
+
+        def make(tail):
+            class FakeServer:
+                def __init__(self, *a, **k):
+                    self.vs, self.dead = None, False
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+                def ready(self):
+                    return True
+
+                def alive(self):
+                    return not self.dead
+
+                def wait_exit(self, timeout=30):
+                    self.dead = True
+                    return True
+
+                def log_tail(self, n=4000):
+                    return tail
+            return FakeServer
+
+        def boom(*a, **k):
+            raise OSError("Remote end closed connection without response")
+        saved = (bench.Server, runtune._chat, store.enabled)
+        runtune._chat, store.enabled = boom, (lambda: False)
+        try:
+            cases = (("x\n.../ggml-backend.cpp:346: GGML_ASSERT(buffer) failed\nptrace", "assert: ggml-backend.cpp:346: GGML_ASSERT(buffer) failed"),
+                     ("CUDA error: the resource allocation failed\n in function cublas_handle", "oom"),
+                     ("nothing useful", "server exited"))
+            for tail, want in cases:
+                bench.Server = make(tail)
+                r = runtune.server_run("bin", "m.gguf", [], {}, [{"id": "a", "messages": []}, {"id": "b", "messages": []}],
+                                       18089, os.devnull, 8, reuse=False)
+                self.assertEqual(r["failure"], want)
+                self.assertEqual(len(r["results"]), 1)                                 # stopped once the server died
+        finally:
+            bench.Server, runtune._chat, store.enabled = saved
+
+    def test_drafters_sharing_a_kind_get_their_own_keys(self):
+        # a model's own MTP layer and an MTP sidecar file: one key each (they overwrote each other's record and log)
+        ds = [{"kind": "draft-mtp"}, {"kind": "draft-mtp", "model": "/m/MTP/mtp-Model-Q4_K.gguf"}, {"kind": "draft-dflash", "model": "/m/d.gguf"}]
+        ids = [flow.drafter_id(d, ds) for d in ds]
+        self.assertEqual(ids, ["draft-mtp", "draft-mtp@mtp-model-q4-k", "draft-dflash"])
+        feats = {"drafting": {"drafters": ds}}
+        self.assertEqual(flow.drafter_for_key("draft-mtp@mtp-model-q4-k:n3", feats), ("draft-mtp", "3", ds[1]))
+        self.assertEqual(flow.drafter_for_key("draft-mtp:n1", feats), ("draft-mtp", "1", ds[0]))
+        self.assertEqual(flow.drafter_for_key("draft-dflash:n2", feats)[2], ds[2])
+
+    def test_split_model_drafter_gets_its_own_placement(self):
+        # a drafter that runs out of VRAM next to a split model at every point is measured on a placement fitted with
+        # its room free; its gain counts against the normal no-draft run and its preset carries that placement
+        import types
+        from opt import runtune
+        base = ["-ngl", "42", "-ot", "blk\\.12\\.ffn_up_exps=CPU"]
+        moved = ["-ngl", "42", "-ot", "blk\\.10\\.ffn_up_exps=CPU"]
+        with tempfile.TemporaryDirectory() as td:
+            side = os.path.join(td, "mtp-Model-Q4_K.gguf")
+            with open(side, "wb") as fh:
+                fh.write(b"\0" * (3 * 2 ** 20))
+            feats = {"drafting": {"values": ["off", "on"], "drafters": [{"kind": "draft-mtp", "model": side}]}}
+            pt = {"ub": 256, "kv": "f16", "env": {}, "tg": 30.0, "pp": 200, "vram_peak_mib": 7000}
+            rec = {"placement": {"args": base, "fit": {"split": True, "margin_mib": 656}},
+                   "stages": {"A": [pt], "C": [{"point": pt, "verified": {"ctx": 131072}}]}}
+            runs, margins = [], []
+
+            def fake_run(bin_dir, model, args, env, prompts, port, logp, n_predict, **kw):
+                runs.append(os.path.basename(logp))
+                if "--spec-type" in args and list(args[:4]) == base:
+                    return {"results": [], "failure": "oom", "log_tail": "cudaMalloc failed: out of memory"}
+                tps, dn = (40.0, 10) if "--spec-type" in args else ((30.0, 0) if list(args[:4]) == base else (27.0, 0))
+                return {"results": [{"id": "x", "predicted_n": 100, "predicted_tps": tps, "draft_n": dn, "draft_accepted": dn // 2}],
+                        "vram_peak_mib": 7100}
+
+            def fake_fit(s_, bin_dir, path, facts, prof, fit_ctx, margin=None):
+                margins.append(margin[0])
+                return moved, {"split": True, "margin_mib": margin[0], "margin_source": margin[1]}
+            saved = (runtune.server_run, runtune.tokens_agreement, flow.tune_placement, flow.quiet.wait_quiet)
+            runtune.server_run, runtune.tokens_agreement, flow.tune_placement = fake_run, (lambda *a: 1.0), fake_fit
+            flow.quiet.wait_quiet = lambda *a, **k: None
+            try:
+                s = types.SimpleNamespace(cfg={"min_ctx": 16384, "draft_n_max": [1, 2], "draft_fit_points": 2, "probe_seed": 1,
+                                               "bench_prompt": 512, "bench_gen": 128}, ui=None, work=td, profile=lambda: {})
+                t = {"name": "m", "path": "/m/model.gguf", "facts": {"n_layer": 41}}
+                out = flow.server_stages(s, t, rec, feats, [], feats["drafting"]["drafters"], "bin", 8, base, ("D",))
+            finally:
+                runtune.server_run, runtune.tokens_agreement, flow.tune_placement, flow.quiet.wait_quiet = saved
+            D = out["D"]
+            self.assertEqual(margins, [656 + 3])                                         # its file's MiB on top of the margin
+            self.assertEqual(D["draft-mtp:n1"]["placement"]["args"], moved)
+            self.assertEqual(D["draft-mtp:n1"]["ref"], "no-draft")                       # gain against the normal placement
+            self.assertEqual(D["draft-mtp:n1"]["ref_same_placement"], "no-draft@ub256_f16_m659")
+            self.assertEqual(D["no-draft@ub256_f16_m659"]["summary"]["decode_tps"], 27.0)
+            key, extra, pk = flow.best_drafter(D, feats)
+            self.assertEqual((key, flow.drafter_placement(D, key)), ("draft-mtp:n1", moved))
+            rec2 = dict(rec, model="m", threads=8, features=feats, server={"D": D},
+                        stages={"A": [pt], "C": [{"point": pt, "slope_mib_per_token": 0.02,
+                                                  "verified": {"ctx": 32768, "tg": 29.0, "pp": 200, "vram_peak_mib": 7100}}]})
+            orig = flow.probe.bench_default
+            flow.probe.bench_default = lambda b, f: "f16"
+            try:
+                kept = flow.build_configs(types.SimpleNamespace(cfg={"bench_prompt": 512, "merge_speed_frac": "auto"}, state={}), "m", rec2, 4.2)[0]
+            finally:
+                flow.probe.bench_default = orig
+            dc = next(c for c in kept if c["drafting"] == "on")
+            self.assertAlmostEqual(dc["draft"]["gain"], 40.0 / 30.0, places=3)
+            ini = flow.render_ini([dc], {"m": rec2}, {"m": "/m/model.gguf"}, True, "test")
+            self.assertIn("override-tensor = blk\\.10\\.ffn_up_exps=CPU", ini)
+            self.assertIn("659 MiB left free for the drafter", ini)
+            self.assertIn("model-draft = " + side, ini)
+
+    def test_compute_perf_parse(self):
+        from opt import compute
+        line = ("  MUL_MAT_ID(type_a=q4_K,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=1,k=2048,m_v=0,ids_offset=0,skip=0,"
+                "scale_gran=0,scale_view=0):             10494 runs -    96.67 us/run -  25.17 MFLOP/run - "
+                "\x1b[1;34m260.33 GFLOPS\x1b[0m")
+        r = compute.parse(line)[0]
+        self.assertEqual((r["op"], r["params"]["n_used"], r["us"]), ("MUL_MAT_ID", "8", 96.67))
+        self.assertAlmostEqual(r["flops"] / 1e9, 260.33)
+        self.assertAlmostEqual(compute.weight_bytes(r), 8 * 768 * 2048 * 4.5 / 8)
 
     def test_tree_pagination_link(self):
         from opt.hf import API, HF
