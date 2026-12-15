@@ -105,7 +105,7 @@ tuned settings). Run it before deleting old build folders, so new builds stay co
 
 `check-load [--bin-dir DIR] --target ...` checks, per model and without tuning, that the model loads and answers a
 sane reply, that every drafter the build supports for it attaches and accepts at least one draft, and that every
-projector next to it answers an image prompt (prompts: `prompts/load_check.json`). It tries the tuned point on the GPU
+projector next to it answers an image prompt (`--run-arg X`, repeatable, adds one llama-server argument to every run, verbatim after the model arguments; `--tools`, `--ui-mcp-proxy`, `--agent`, MCP options and `--connect` are refused with exit 2) (prompts: `prompts/load_check.json`). It tries the tuned point on the GPU
 first, then llama.cpp's own `--fit` at the same context (which counts the drafter, the MTP context and the projector,
 and keeps layers on the CPU to make room), then for a projector the CPU placement. A loader error is reported once
 (another placement cannot fix it), with the log line that names the cause. Verdicts: `<work>/load_check.json` and the

@@ -95,6 +95,9 @@ def main():
     cl = sub.add_parser("check-load", help="does every model load and answer, every drafter accept drafts, every projector answer an image")
     cl.add_argument("--bin-dir", help="build bin directory to check (default: the union build)")
     cl.add_argument("--env", action="append", default=[], help="NAME=VALUE set for every run of the check (repeatable), e.g. a run-time switch")
+    cl.add_argument("--run-arg", action="append", default=[], help="one extra llama-server argument (repeatable; a value that starts with '-' needs "
+                    "the form --run-arg=-x); the values go to llama-server verbatim after the model arguments, in every run; "
+                    "--tools, --ui-mcp-proxy, --agent, MCP options and --connect are refused (exit 2)")
     cl.add_argument("--tag", help="name of this check in the results (default: the build directory)")
     sub.add_parser("all", help="the whole flow")
     for p in (rt, ht):
@@ -192,7 +195,11 @@ def _run(cmd, s, args, targets):
     if cmd == "check-load":
         from opt import loadcheck
         env = dict(e.split("=", 1) for e in args.env if "=" in e)
-        loadcheck.step_check_load(s, targets, env=env, tag=args.tag)
+        bad = [w for w in map(loadcheck.refused_run_arg, args.run_arg) if w]
+        if bad:
+            print("check-load: " + bad[0], file=sys.stderr)
+            sys.exit(2)
+        loadcheck.step_check_load(s, targets, env=env, tag=args.tag, run_args=args.run_arg)
         return
     if cmd == "speed-history":
         from opt import speedhist

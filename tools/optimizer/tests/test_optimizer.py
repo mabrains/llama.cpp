@@ -361,6 +361,50 @@ class TRunEnv(unittest.TestCase):
             self.assertEqual(bench.run_env({"GGML_X": "0"}, new)["GGML_X"], "0")
 
 
+class TLoadCheckRunArg(unittest.TestCase):
+    def test_refused_run_args(self):
+        from opt import loadcheck
+        for a in ("--tools", "--tools=all", "--ui-mcp-proxy", "--agent", "--connect", "--connect=http://x", "--mcp-config", "--MCP-server=x"):
+            self.assertTrue(loadcheck.refused_run_arg(a), a)
+        for a in ("--no-warmup", "-ngl", "--cache-ram=0", "8"):
+            self.assertIsNone(loadcheck.refused_run_arg(a), a)
+
+    def test_run_args_reach_every_run_once(self):
+        from unittest import mock
+        from opt import loadcheck, runtune, quiet, flow
+        calls = []
+
+        def fake_run(bin_dir, path, argv, env, prompts, port, logp, n, load_sensitive=False):
+            calls.append(list(argv))
+            return {"results": [{"content": "391", "predicted_n": 3}], "failure": None}
+
+        class S:
+            cfg = {"min_ctx": 4096}
+            state = {}
+            work = "/nonexistent-work"
+            ui = None
+        lp = {"text": {"messages": [], "n_predict": 4, "expect": "391"}, "draft": {"prompts": [], "n_predict": 4},
+              "image": {"text": "x", "n_predict": 4}}
+        t = {"name": "m", "path": "/nonexistent/m.gguf", "facts": {}}
+        with mock.patch.object(runtune, "server_run", fake_run), mock.patch.object(quiet, "wait_quiet"), \
+                mock.patch.object(flow, "model_extras", return_value=([], [])), mock.patch.object(flow, "chat_template", return_value=""), \
+                mock.patch.object(flow, "spec_default_nmax", return_value=None), mock.patch.object(loadcheck, "fit_target_default", return_value=None), \
+                mock.patch.object(loadcheck.features, "detect_all", return_value={}), mock.patch.object(loadcheck.probe, "threads_rule", return_value=(4, "")), \
+                mock.patch.object(loadcheck.config, "min_ctx", return_value=4096), mock.patch.object(loadcheck, "_acceptance", return_value=None):
+            r = loadcheck.check_model(S(), t, "/nonexistent/bin", {}, {}, lp, "/nonexistent-out", None, ["--no-warmup", "--cache-ram=0"])
+        self.assertTrue(r["ok"])
+        self.assertEqual(len(calls), 1)
+        argv = calls[0]
+        self.assertEqual(argv.count("--no-warmup"), 1)
+        self.assertEqual(argv.count("--cache-ram=0"), 1)
+        self.assertLess(argv.index("--fit"), argv.index("--no-warmup"))
+
+    def test_cli_refuses_tools(self):
+        r = subprocess.run([sys.executable, "-I", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "optimize.py"),
+                            "check-load", "--run-arg=--tools"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 2)
+
+
 class TLoadCheck(unittest.TestCase):
     def test_cause_and_verdict(self):
         from opt import loadcheck

@@ -127,7 +127,19 @@ def draft_len(d, build_default):
     return int(build_default), "the build's default"
 
 
-def check_model(s, t, bin_dir, caps, prof, lp, out_dir, run_env=None):
+# llama-server options that give a model tools or reach out of the machine: never passed by this project
+REFUSED_RUN_ARGS = ("--tools", "--ui-mcp-proxy", "--agent", "--connect")
+
+
+def refused_run_arg(arg):
+    """The reason a --run-arg value must not be passed to llama-server, or None."""
+    name = str(arg).split("=", 1)[0].strip().lower()
+    if name in REFUSED_RUN_ARGS or "mcp" in name:
+        return "%s is refused: tools, agent, MCP and connect options are never passed to llama-server" % name
+    return None
+
+
+def check_model(s, t, bin_dir, caps, prof, lp, out_dir, run_env=None, run_args=None):
     from .flow import chat_template, model_extras, point_args, point_holding, spec_default_nmax
     f = t["facts"]
     proj, drafters = model_extras(t["path"], f)
@@ -210,7 +222,7 @@ def check_model(s, t, bin_dir, caps, prof, lp, out_dir, run_env=None):
             lv = [] if "-lv" in args else ["-lv", "4"]
             # a stored run with the same build, files, arguments and environment is reused (failures included: an
             # out-of-memory placement fails again on the same build); config remeasure runs everything again
-            r = runtune.server_run(bin_dir, t["path"], list(args) + list(extra) + post + lv, dict(env, **(run_env or {})), prompts, port, logp,
+            r = runtune.server_run(bin_dir, t["path"], list(args) + list(extra) + post + list(run_args or []) + lv, dict(env, **(run_env or {})), prompts, port, logp,
                                    prompts[0]["n_predict"], load_sensitive=False)
             if r.get("reused"):
                 logp = r.get("log_path") or logp
@@ -232,7 +244,11 @@ def check_model(s, t, bin_dir, caps, prof, lp, out_dir, run_env=None):
     return {"path": t["path"], "ctx": ctx, "checks": res, "ok": all(c["ok"] for c in res)}
 
 
-def step_check_load(s, targets, env=None, tag=None):
+def step_check_load(s, targets, env=None, tag=None, run_args=None):
+    for a in run_args or []:
+        why = refused_run_arg(a)
+        if why:
+            raise ValueError(why)
     from . import store
     from .flow import chosen_bin
     bin_dir = s.cfg.get("check_bin_dir") or chosen_bin(s)
@@ -248,12 +264,14 @@ def step_check_load(s, targets, env=None, tag=None):
     label = tag or os.path.basename(os.path.dirname(os.path.normpath(bin_dir)))
     if env:
         label += "," + ",".join("%s=%s" % kv for kv in sorted(env.items()))
+    if run_args:
+        label += "," + " ".join(run_args)
     key = "%s@" + label
     for t in targets:
-        r = check_model(s, t, bin_dir, caps, prof, lp, out_dir, env)
+        r = check_model(s, t, bin_dir, caps, prof, lp, out_dir, env, run_args)
         out["models"][key % t["name"]] = dict(r, at=now_iso(), bin_dir=bin_dir, env=env or {})
         for c in r["checks"]:
-            wl = {"tool": "llama-server", "test": "load-check", "check": c["check"], "what": c["what"], "ctx": r["ctx"], "extra_env": env or {}}
+            wl = {"tool": "llama-server", "test": "load-check", "check": c["check"], "what": c["what"], "ctx": r["ctx"], "extra_env": env or {}, "run_args": list(run_args or [])}
             store.event(None, bin_dir, t["path"], [], env or {}, wl, {"placement": c.get("placement"), "attempts": c["attempts"]},
                         ok=c["ok"], failure=c.get("error"), log_path=(c["attempts"][-1]["log"] if c["attempts"] else None))
         write_json(p, out)
