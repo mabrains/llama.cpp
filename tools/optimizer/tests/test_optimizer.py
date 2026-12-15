@@ -399,6 +399,15 @@ class TLoadCheckRunArg(unittest.TestCase):
         self.assertEqual(argv.count("--cache-ram=0"), 1)
         self.assertLess(argv.index("--fit"), argv.index("--no-warmup"))
 
+    def test_cli_bin_dir_runs(self):
+        """--bin-dir once raised UnboundLocalError: a local `import os` further down _run shadowed the module."""
+        with tempfile.TemporaryDirectory() as w:
+            r = subprocess.run([sys.executable, "-I", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
+                                "optimize.py"), "--work-dir", w, "hook-test", "--bin-dir", os.path.join(w, "nobin")],
+                               capture_output=True, text=True, timeout=120)
+        self.assertNotIn("UnboundLocalError", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+
     def test_cli_refuses_tools(self):
         r = subprocess.run([sys.executable, "-I", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "optimize.py"),
                             "check-load", "--run-arg=--tools"], capture_output=True, text=True)

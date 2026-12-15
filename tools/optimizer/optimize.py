@@ -213,7 +213,6 @@ def _run(cmd, s, args, targets):
         modelsflow.measure_variants(s, [x.strip() for x in (args.variants or "").split(",") if x.strip()])
         return
     if cmd == "probe-compute":
-        import os
         from opt import compute, modelsflow
         from opt.common import read_json, write_json
         mj = read_json(s.state.get("models", "")) or {}
