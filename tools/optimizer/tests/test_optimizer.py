@@ -861,6 +861,53 @@ class TSplitMoe(unittest.TestCase):
         self.assertIsNone(HF._next_link({}))
 
 
+class TLevelZeroConstants(unittest.TestCase):
+    """The stype values of device_probe.py against the installed Level Zero header (skipped when it is absent)."""
+    HEADERS = ("/usr/include/level_zero/ze_api.h", "/usr/local/include/level_zero/ze_api.h")
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "hwdetect"))
+        import device_probe
+        cls.dp = device_probe
+
+    def header_values(self):
+        import re
+        for h in self.HEADERS:
+            if os.path.exists(h):
+                with open(h, encoding="utf-8", errors="replace") as fh:
+                    return dict((m.group(1), int(m.group(2), 16)) for m in
+                                re.finditer(r"^\s*(ZE_STRUCTURE_TYPE_\w+)\s*=\s*(0x[0-9a-fA-F]+)", fh.read(), re.M))
+        return None
+
+    def test_pinned_values(self):
+        want = {"DRIVER_PROPERTIES": 0x1, "DEVICE_PROPERTIES": 0x3, "DEVICE_COMPUTE_PROPERTIES": 0x4, "DEVICE_MODULE_PROPERTIES": 0x5,
+                "DEVICE_MEMORY_PROPERTIES": 0x7, "DEVICE_MEMORY_ACCESS_PROPERTIES": 0x8, "DEVICE_EXTERNAL_MEMORY_PROPERTIES": 0xc,
+                "CONTEXT_DESC": 0xd, "DEVICE_MEM_ALLOC_DESC": 0x15, "HOST_MEM_ALLOC_DESC": 0x16, "PCI_EXT_PROPERTIES": 0x10008}
+        for k, v in want.items():
+            self.assertEqual(getattr(self.dp, "ZE_STRUCTURE_TYPE_" + k), v, k)
+
+    def test_all_stypes_match_installed_header(self):
+        hv = self.header_values()
+        if hv is None:
+            self.skipTest("no Level Zero header installed")
+        names = [n for n in dir(self.dp) if n.startswith("ZE_STRUCTURE_TYPE_") and n != "ZE_STRUCTURE_TYPE_INTEL_DEVICE_MODULE_DP_EXP_PROPERTIES"]
+        self.assertGreaterEqual(len(names), 11)
+        for n in names:
+            self.assertIn(n, hv, n)
+            self.assertEqual(getattr(self.dp, n), hv[n], n)
+
+    def test_parses_a_fake_memory_properties_struct(self):
+        raw = struct.pack("<i4xQIII4xQ", 0x7, 0, 0, 4800, 64, 30 * 2 ** 30) + b"DDR".ljust(256, b"\0")
+        m = self.dp.ZeDeviceMemoryProperties.from_buffer_copy(raw)
+        self.assertEqual((m.stype, m.maxClockRate, m.maxBusWidth, m.totalSize, m.name), (0x7, 4800, 64, 30 * 2 ** 30, b"DDR"))
+
+    def test_parses_a_fake_pci_struct(self):
+        raw = struct.pack("<i4xQIIIIiiq", 0x10008, 0, 0, 2, 0, 0, 4, 8, 16 * 10 ** 9)
+        p = self.dp.ZeDevicePciExtProperties.from_buffer_copy(raw)
+        self.assertEqual((p.stype, p.bus, p.genVersion, p.width, p.maxBandwidth), (0x10008, 2, 4, 8, 16 * 10 ** 9))
+
+
 class TCheckExtOff(unittest.TestCase):
     """check_ext_off.py on a fake git repo: a copy of the script with its registry and allow-list, a two-file tree
     (C++ plus a header, and a CUDA file where g++ is present), and a build dir with compile_commands.json. The real

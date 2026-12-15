@@ -211,12 +211,13 @@ class ZeDeviceExternalMemoryProperties(ctypes.Structure):
                 ("memoryAllocationExportTypes", ctypes.c_uint32), ("imageImportTypes", ctypes.c_uint32), ("imageExportTypes", ctypes.c_uint32)]
 
 
-ZE_STRUCTURE_TYPE_DEVICE_EXTERNAL_MEMORY_PROPERTIES = 0x8
+ZE_STRUCTURE_TYPE_DEVICE_EXTERNAL_MEMORY_PROPERTIES = 0xc
 ZE_EXTERNAL_MEMORY_TYPE = {0x1: "opaque_fd", 0x2: "dma_buf", 0x4: "opaque_win32", 0x8: "opaque_win32_kmt", 0x10: "d3d11_texture",
                            0x20: "d3d11_texture_kmt", 0x40: "d3d12_heap", 0x80: "d3d12_resource", 0x100: "standard_allocation (host pointer import)"}
 ZE_STRUCTURE_TYPE_DEVICE_MODULE_PROPERTIES = 0x5
-ZE_STRUCTURE_TYPE_PCI_EXT_PROPERTIES = 0x00020003
-ZE_STRUCTURE_INTEL_DEVICE_MODULE_DP_EXP_PROPERTIES = 0x00030013
+ZE_STRUCTURE_TYPE_PCI_EXT_PROPERTIES = 0x00010008
+# Intel extension (ze_intel_gpu.h, not in the installed Khronos headers): the driver fills the dp4a flag with this value
+ZE_STRUCTURE_TYPE_INTEL_DEVICE_MODULE_DP_EXP_PROPERTIES = 0x00030013
 ZE_DEVICE_MODULE_FLAG = {1: "fp16", 2: "fp64", 4: "int64_atomics", 8: "dp4a"}
 ZE_INTEL_DP_FLAG = {1: "dp4a", 2: "dpas_xmx"}
 
@@ -240,11 +241,11 @@ class ZeDriverExtensionProperties(ctypes.Structure):
 ZE_STRUCTURE_TYPE_DRIVER_PROPERTIES = 0x1
 ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES = 0x3
 ZE_STRUCTURE_TYPE_DEVICE_COMPUTE_PROPERTIES = 0x4
-ZE_STRUCTURE_TYPE_DEVICE_MEMORY_PROPERTIES = 0x6
-ZE_STRUCTURE_TYPE_DEVICE_MEMORY_ACCESS_PROPERTIES = 0x7
-ZE_STRUCTURE_TYPE_CONTEXT_DESC = 0x9
-ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC = 0xd
-ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC = 0xe
+ZE_STRUCTURE_TYPE_DEVICE_MEMORY_PROPERTIES = 0x7
+ZE_STRUCTURE_TYPE_DEVICE_MEMORY_ACCESS_PROPERTIES = 0x8
+ZE_STRUCTURE_TYPE_CONTEXT_DESC = 0xd
+ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC = 0x15
+ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC = 0x16
 ZE_DEVICE_TYPE = {1: "GPU", 2: "CPU", 3: "FPGA", 4: "MCA", 5: "VPU/NPU"}
 ZE_MEM_ACCESS_CAP = {1: "rw", 2: "atomic", 4: "concurrent", 8: "concurrent_atomic"}
 
@@ -320,7 +321,7 @@ def probe_level_zero():
                     lib.zeDeviceGetMemoryProperties(dev, ctypes.byref(nm), mem)
                     d["memories"] = [{"name": m.name.decode(errors="replace"), "total_bytes": m.totalSize, "max_clock_mhz": m.maxClockRate,
                                       "bus_width_bits": m.maxBusWidth} for m in mem]
-                dp = ZeIntelDeviceModuleDpExpProperties(stype=ZE_STRUCTURE_INTEL_DEVICE_MODULE_DP_EXP_PROPERTIES)
+                dp = ZeIntelDeviceModuleDpExpProperties(stype=ZE_STRUCTURE_TYPE_INTEL_DEVICE_MODULE_DP_EXP_PROPERTIES)
                 mp = ZeDeviceModuleProperties(stype=ZE_STRUCTURE_TYPE_DEVICE_MODULE_PROPERTIES, pNext=ctypes.cast(ctypes.pointer(dp), ctypes.c_void_p))
                 if lib.zeDeviceGetModuleProperties(dev, ctypes.byref(mp)) == 0:
                     d["module"] = {"flags": [n for b, n in ZE_DEVICE_MODULE_FLAG.items() if mp.flags & b],
