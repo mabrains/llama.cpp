@@ -1,7 +1,10 @@
 """Unit tests for the optimizer's pure logic (no GPU, no network).  python3 -I -m unittest discover tools/optimizer/tests"""
 import io
+import json
 import os
+import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -812,6 +815,219 @@ class TSplitMoe(unittest.TestCase):
         self.assertEqual(HF._next_link({"Link": '<%s>; rel="next"' % nxt}), nxt)
         self.assertIsNone(HF._next_link({"Link": '<https://example.com/x>; rel="next"'}))
         self.assertIsNone(HF._next_link({}))
+
+
+class TCheckExtOff(unittest.TestCase):
+    """check_ext_off.py on a fake git repo: a copy of the script with its registry and allow-list, a two-file tree
+    (C++ plus a header, and a CUDA file where g++ is present), and a build dir with compile_commands.json. The real
+    script runs as a subprocess. No GPU, no CUDA toolkit headers (--nvcc-include is an empty folder)."""
+
+    SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "check_ext_off.py")
+    GIT = ["git", "-c", "user.name=test", "-c", "user.email=test@invalid", "-c", "commit.gpgsign=false"]
+
+    def fake_repo(self, files, entries=None, write_commands=True):
+        """Commit `files` (relpath -> text) as the base revision; returns (root, build dir). The build dir holds a
+        CMakeCache.txt with a 120a arch and, if write_commands, compile_commands.json (default: one entry per .cpp)."""
+        root = os.path.realpath(tempfile.mkdtemp(prefix="ext_off_repo_"))
+        self.addCleanup(shutil.rmtree, root, True)
+        build = os.path.realpath(tempfile.mkdtemp(prefix="ext_off_build_"))
+        self.addCleanup(shutil.rmtree, build, True)
+        tests = os.path.join(root, "tools", "optimizer", "tests")
+        os.makedirs(tests)
+        shutil.copy(self.SCRIPT, tests)
+        self.write(root, "tools/optimizer/tests/ext_options.txt", "FAKE_EXT_X\n")
+        self.write(root, "tools/optimizer/tests/ext_unconditional.txt", "# test allow-list\n")
+        for rel, text in files.items():
+            self.write(root, rel, text)
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+        subprocess.run(self.GIT + ["commit", "-q", "-m", "base"], cwd=root, check=True)
+        self.write(build, "CMakeCache.txt", "CMAKE_CUDA_ARCHITECTURES:STRING=120a-real\n")
+        if write_commands:
+            if entries is None:
+                entries = [{"directory": root, "command": "g++ -std=c++17 -c %s" % rel, "file": rel}
+                           for rel in files if rel.endswith(".cpp")]
+            self.write(build, "compile_commands.json", json.dumps(entries))
+        return root, build
+
+    @staticmethod
+    def write(root, rel, text):
+        path = os.path.join(root, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+
+    def invoke(self, root, build, *extra, scratch=True, option=True, base="HEAD"):
+        """Run the script in root; returns (rc, stdout + stderr). Leave scratch/option out to test usage errors."""
+        empty = tempfile.mkdtemp(prefix="ext_off_nvcc_")
+        self.addCleanup(shutil.rmtree, empty, True)
+        argv = [sys.executable, "-I", os.path.join(root, "tools", "optimizer", "tests", "check_ext_off.py"),
+                "--base", base, "--build-dir", build, "--cxx", "g++", "--cc", "gcc", "--nvcc-include", empty]
+        if option:
+            argv += ["--option", "FAKE_EXT_X"]
+        if scratch:
+            argv += ["--scratch", os.path.join(build, "scratch")]
+        p = subprocess.run(argv + list(extra), cwd=root, capture_output=True, text=True)
+        return p.returncode, p.stdout + p.stderr
+
+    BASE_CPP = ("int base_fn(void) { return 2; }\n"
+                "#ifdef FAKE_EXT_X\n"
+                "int ext_fn(void) { return 1; }\n"
+                "#endif\n")
+    BASE_H = ("#ifndef FAKE_H\n#define FAKE_H\n"
+              "static inline int h_fn(void) { return 5; }\n"
+              "#ifdef FAKE_EXT_X\n"
+              "static inline int h_ext(void) { return 6; }\n"
+              "#endif\n#endif\n")
+
+    def test_guarded_change_is_identical(self):
+        root, build = self.fake_repo({"a.cpp": self.BASE_CPP, "h.h": self.BASE_H})
+        self.write(root, "a.cpp", self.BASE_CPP.replace("return 1", "return 3"))
+        self.write(root, "h.h", self.BASE_H.replace("return 6", "return 60"))
+        rc, out = self.invoke(root, build)
+        self.assertEqual(rc, 0, out)
+        self.assertRegex(out, r"(?m)^a\.cpp\s+identical with the switch OFF")
+        self.assertRegex(out, r"(?m)^h\.h\s+identical with the switch OFF")
+        self.assertIn("0 differ", out)
+
+    def test_unguarded_leak_in_cpp_differs(self):
+        root, build = self.fake_repo({"a.cpp": self.BASE_CPP})
+        self.write(root, "a.cpp", self.BASE_CPP.replace("return 2", "return 4"))
+        rc, out = self.invoke(root, build)
+        self.assertEqual(rc, 1, out)
+        self.assertRegex(out, r"(?m)^a\.cpp\s+DIFFERS \(host pass\)")
+        self.assertIn("first difference", out)
+
+    def test_unguarded_leak_in_header_differs(self):
+        root, build = self.fake_repo({"a.cpp": self.BASE_CPP, "h.h": self.BASE_H})
+        self.write(root, "h.h", self.BASE_H.replace("return 5", "return 50"))
+        rc, out = self.invoke(root, build)
+        self.assertEqual(rc, 1, out)
+        self.assertRegex(out, r"(?m)^h\.h\s+DIFFERS")
+
+    def test_new_non_empty_file_differs(self):
+        root, build = self.fake_repo({"a.cpp": self.BASE_CPP})
+        self.write(root, "n.cpp", "// FAKE_EXT_X\nint new_fn(void) { return 7; }\n")
+        rc, out = self.invoke(root, build)
+        self.assertEqual(rc, 1, out)
+        self.assertRegex(out, r"(?m)^n\.cpp\s+new file: DIFFERS \(NOT EMPTY")
+
+    def test_new_guarded_file_compiles_to_nothing(self):
+        root, build = self.fake_repo({"a.cpp": self.BASE_CPP})
+        self.write(root, "n.cpp", "#ifdef FAKE_EXT_X\nint new_fn(void) { return 7; }\n#endif\n")
+        rc, out = self.invoke(root, build)
+        self.assertEqual(rc, 0, out)
+        self.assertRegex(out, r"(?m)^n\.cpp\s+new file: compiles to nothing")
+
+    def test_unpreprocessable_file_differs(self):
+        root, build = self.fake_repo({"a.cpp": self.BASE_CPP})
+        self.write(root, "bad.cpp", "// FAKE_EXT_X\n#include \"no_such_header_ext_off.h\"\n")
+        rc, out = self.invoke(root, build)
+        self.assertEqual(rc, 1, out)
+        self.assertRegex(out, r"(?m)^bad\.cpp\s+DIFFERS \(cannot be preprocessed")
+
+    def test_cuda_guarded_identical_and_leak_differs(self):
+        if shutil.which("g++") is None:
+            self.skipTest("no g++ on this machine")
+        base = "#ifdef FAKE_EXT_X\nint ext_k(void) { return 1; }\n#endif\nint base_k(void) { return 2; }\n"
+        root, build = self.fake_repo({"a.cpp": self.BASE_CPP, "k.cu": base})
+        self.write(root, "k.cu", base.replace("return 1", "return 3"))
+        rc, out = self.invoke(root, build)
+        self.assertEqual(rc, 0, out)
+        self.assertRegex(out, r"(?m)^k\.cu\s+identical with the switch OFF")
+        self.assertIn("CUDA device passes: __CUDA_ARCH__=1200", out)
+        self.write(root, "k.cu", base.replace("return 2", "return 9"))
+        rc, out = self.invoke(root, build)
+        self.assertEqual(rc, 1, out)
+        self.assertRegex(out, r"(?m)^k\.cu\s+DIFFERS \(host pass\)")
+
+    def test_rerun_with_the_same_scratch(self):
+        root, build = self.fake_repo({"a.cpp": self.BASE_CPP})
+        self.write(root, "a.cpp", self.BASE_CPP.replace("return 1", "return 3"))
+        for _ in range(2):
+            rc, out = self.invoke(root, build)
+            self.assertEqual(rc, 0, out)
+
+    def test_foreign_build_is_refused(self):
+        entries = [{"directory": "/nonexistent/other-tree", "command": "g++ -std=c++17 -c a.cpp", "file": "a.cpp"}]
+        root, build = self.fake_repo({"a.cpp": self.BASE_CPP}, entries=entries)
+        rc, out = self.invoke(root, build)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("names another source tree", out)
+        rc, out = self.invoke(root, build, "--allow-foreign-build")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("[fixed include dirs]", out)
+
+    def test_missing_compile_commands_is_refused(self):
+        root, build = self.fake_repo({"a.cpp": self.BASE_CPP}, write_commands=False)
+        rc, out = self.invoke(root, build)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("compile_commands.json is missing", out)
+
+    def test_build_defining_the_option_is_refused(self):
+        root, build = self.fake_repo({"a.cpp": self.BASE_CPP}, write_commands=False)
+        entries = [{"directory": root, "command": "g++ -std=c++17 -DFAKE_EXT_X=1 -c a.cpp", "file": "a.cpp"}]
+        self.write(build, "compile_commands.json", json.dumps(entries))
+        rc, out = self.invoke(root, build)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("defines FAKE_EXT_X", out)
+
+    def test_usage_errors_exit_2(self):
+        root, build = self.fake_repo({"a.cpp": self.BASE_CPP})
+        rc, out = self.invoke(root, build, scratch=False)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("--scratch", out)
+        rc, out = self.invoke(root, build, "--option", "bad name")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("not an option name", out)
+        rc, out = self.invoke(root, build, "--options", os.path.join(build, "no-such-registry"))
+        self.assertEqual(rc, 2, out)
+        self.assertIn("cannot read the option registry", out)
+        empty = os.path.join(build, "empty-registry")
+        self.write(build, "empty-registry", "# nothing\n")
+        rc, out = self.invoke(root, build, "--options", empty, option=False)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("no ext options", out)
+        rc, out = self.invoke(root, build, base="no-such-revision")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("unknown base revision", out)
+
+    def test_unconditional_change_needs_the_allow_list(self):
+        # b.cpp mentions no option and changes unconditionally; a.cpp loses its guard entirely (S5)
+        root, build = self.fake_repo({"a.cpp": self.BASE_CPP, "b.cpp": "int b_fn(void) { return 1; }\n"})
+        self.write(root, "b.cpp", "int b_fn(void) { return 9; }\n")
+        self.write(root, "a.cpp", "int base_fn(void) { return 2; }\n")
+        rc, out = self.invoke(root, build)
+        self.assertEqual(rc, 1, out)
+        self.assertRegex(out, r"(?m)^b\.cpp\s+UNCHECKED")
+        self.assertRegex(out, r"(?m)^a\.cpp\s+UNCHECKED")
+        self.assertIn("2 UNCHECKED", out)
+        allow = os.path.join(root, "tools", "optimizer", "tests", "ext_unconditional.txt")
+        with open(allow, "w", encoding="utf-8") as fh:
+            fh.write("b.cpp  # test: an unconditional change on purpose\n")
+        rc, out = self.invoke(root, build)
+        self.assertRegex(out, r"(?m)^b\.cpp\s+unconditional change since HEAD, allow-listed: test")
+        self.assertRegex(out, r"(?m)^a\.cpp\s+UNCHECKED")
+        self.assertEqual(rc, 1, out)
+
+    def test_allow_list_entry_needs_a_reason(self):
+        root, build = self.fake_repo({"a.cpp": self.BASE_CPP})
+        allow = os.path.join(root, "tools", "optimizer", "tests", "ext_unconditional.txt")
+        with open(allow, "w", encoding="utf-8") as fh:
+            fh.write("b.cpp\n")
+        rc, out = self.invoke(root, build)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("a reason is required", out)
+
+    def test_stale_allow_list_entry_is_reported(self):
+        root, build = self.fake_repo({"a.cpp": self.BASE_CPP})
+        allow = os.path.join(root, "tools", "optimizer", "tests", "ext_unconditional.txt")
+        with open(allow, "w", encoding="utf-8") as fh:
+            fh.write("gone.cpp  # listed but not changed\n")
+        rc, out = self.invoke(root, build)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("gone.cpp", out)
+        self.assertIn("stale", out)
 
 
 if __name__ == "__main__":

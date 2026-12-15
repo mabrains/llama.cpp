@@ -15,14 +15,22 @@ or the nearest parent folder), so CMake-defined macros such as GGML_USE_CUDA are
 an OFF build (a -D of a checked option is refused). Files without an entry get fixed include dirs. CUDA files are
 preprocessed once as host code and once per arch of the build (CMAKE_CUDA_ARCHITECTURES in CMakeCache.txt, 120a-real
 is 1200) with -D__CUDA_ARCH__; every pass must match. A file that cannot be preprocessed is printed with its error and
-counted as DIFFERS. CMake files that mention an option are listed but not checked. The run ends with a summary line and
-exits 1 if any file differs.
+counted as DIFFERS. CMake files that mention an option are listed but not checked.
+
+Unconditional changes: every C/C++/CUDA source file changed since --base (tracked changes and untracked files) that
+mentions no checked option is listed with the same kind of check skipped. Such a file must be on the allow-list
+(ext_unconditional.txt next to this script, or --unconditional FILE: one 'path  # reason' per line, the reason is
+required). Any other one is UNCHECKED and fails the run. A listed file that is no longer changed is reported as stale.
+
+The run ends with a summary line. Exit codes: 0 every file identical (or new and empty) and nothing unchecked;
+1 a file differs, or a changed file is unchecked; 2 usage errors and refusals (unknown base, unreadable or incomplete
+registry or allow-list, a build that is foreign or lacks CUDA archs, a build that defines a checked option).
 
 A file matches when it mentions an option name, or a longer name that starts with it (NAME_TABLE for NAME).
 
   python3 -I tools/optimizer/tests/check_ext_off.py [--base HEAD] [--build-dir build] [--cxx g++] [--cc gcc]
                                                     [--nvcc-include DIR] [--options FILE] [--option NAME ...]
-                                                    --scratch DIR
+                                                    [--unconditional FILE] --scratch DIR
 Writes temporary copies into --scratch (default: a directory under the system temp dir is NOT used; pass one).
 """
 import argparse
@@ -30,11 +38,13 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 
 TREE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 REGISTRY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ext_options.txt")
+UNCONDITIONAL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ext_unconditional.txt")
 SOURCE_PATHSPECS = ["*.cpp", "*.h", "*.hpp", "*.c", "*.cu", "*.cuh"]
 SOURCE_SUFFIXES = (".cpp", ".h", ".hpp", ".c", ".cu", ".cuh")
 CMAKE_PATHSPECS = ["*CMakeLists.txt", "*.cmake"]
@@ -205,10 +215,35 @@ def read_registry(path):
     return names
 
 
+def read_allow_list(path):
+    """{path: reason} from the unconditional-change list: 'path  # reason' per line; blank and '#' lines are skipped.
+    A path without a reason, or one that is absolute or leaves the tree, is an error (ValueError)."""
+    allow = {}
+    with open(path, encoding="utf-8") as fh:
+        for n, ln in enumerate(fh, 1):
+            s = ln.strip()
+            if not s or s.startswith("#"):
+                continue
+            p, sep, reason = s.partition("#")
+            p, reason = p.strip(), reason.strip()
+            if not p or not sep or not reason:
+                raise ValueError("%s:%d: expected 'path  # reason' (a reason is required): %s" % (path, n, s))
+            if os.path.isabs(p) or ".." in p.split("/"):
+                raise ValueError("%s:%d: path must be relative to the tree: %s" % (path, n, p))
+            allow[p] = reason
+    return allow
+
+
 def untracked(suffixes):
     """Untracked files (not ignored) whose path ends with one of the suffixes."""
     out = sh(["git", "status", "--porcelain", "--untracked-files=all"]).stdout.splitlines()
     return [ln[3:] for ln in out if ln.startswith("?? ") and ln[3:].endswith(suffixes)]
+
+
+def changed_sources(base):
+    """C/C++/CUDA source files changed since base: tracked changes in the working tree, plus untracked source files."""
+    out = sh(["git", "diff", "--name-only", "--diff-filter=ACMR", base, "--"] + SOURCE_PATHSPECS).stdout.split()
+    return sorted(set(out) | set(untracked(SOURCE_SUFFIXES)))
 
 
 def grep_files(pattern, pathspecs, suffixes):
@@ -234,6 +269,9 @@ def main():
                     help="accept a --build-dir whose compile_commands.json is missing or names another source tree")
     ap.add_argument("--no-arch-pass", action="store_true",
                     help="accept that device code is not checked when the build has no CMAKE_CUDA_ARCHITECTURES")
+    ap.add_argument("--unconditional", default=UNCONDITIONAL, metavar="FILE",
+                    help="allow-list of changed source files that mention no option: 'path  # reason' per line "
+                         "(default: ext_unconditional.txt next to this script)")
     ap.add_argument("--scratch", required=True, help="directory for temporary copies (outside the tree)")
     a = ap.parse_args()
 
@@ -249,6 +287,14 @@ def main():
             options.append(name)
     if not options:
         ap.error("no ext options to check (registry %s is empty and no --option was given)" % a.options)
+    try:
+        allow = read_allow_list(a.unconditional)
+    except OSError as e:
+        ap.error("cannot read the unconditional-change list %s: %s" % (a.unconditional, e.strerror))
+    except ValueError as e:
+        ap.error(str(e))
+    if sh(["git", "rev-parse", "--verify", "-q", a.base + "^{commit}"]).returncode != 0:
+        ap.error("unknown base revision: %s" % a.base)
 
     # \b at the start only: a file that mentions just NAME_SUFFIX (a longer name) is found as well
     pattern = r"\b(" + "|".join(re.escape(o) for o in options) + r")"
@@ -293,7 +339,9 @@ def main():
                 copies.append(None)
                 continue
             tmp_dir = os.path.join(a.scratch, "f%d" % idx, tag)
-            os.makedirs(tmp_dir, exist_ok=True)
+            # a scratch dir from an earlier run is reused: its copy folder (with its sibling links) is rebuilt
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            os.makedirs(tmp_dir)
             tmp = os.path.join(tmp_dir, os.path.basename(f))
             with open(tmp, "w", encoding="utf-8", errors="surrogateescape") as fh:
                 fh.write(text)
@@ -342,9 +390,28 @@ def main():
         for opt in options:
             if re.search(r"\b%s" % re.escape(opt), text):
                 print("cmake file mentions %s: %s (not checked by preprocessing)" % (opt, f))
+    # Unconditional changes (S5): a changed source file that mentions no option is not preprocessed at all, so it must
+    # be on the allow-list with a reason, or the run fails. A guard removed entirely shows up here too.
+    changed = changed_sources(a.base)
+    unchecked = 0
+    allowed = 0
+    for f in changed:
+        if f in files:
+            continue
+        if f in allow:
+            print("%-40s unconditional change since %s, allow-listed: %s" % (f, a.base, allow[f]))
+            allowed += 1
+        else:
+            print("%-40s UNCHECKED: changed since %s and mentions no checked option (a guard removed, or code outside "
+                  "any guard); guard it, or add it to %s with a reason" % (f, a.base, os.path.relpath(a.unconditional)))
+            unchecked += 1
+    for f in sorted(allow):
+        if f not in changed:
+            print("%-40s allow-list entry not changed since %s (stale: remove it from the list)" % (f, a.base))
+    print("unconditional changes since %s: %d allow-listed, %d UNCHECKED" % (a.base, allowed, unchecked))
     print("checked %d files for %d options: %d identical, %d new-and-empty, %d differ"
           % (len(files), len(options), counts["identical"], counts["empty"], counts["differ"]))
-    sys.exit(1 if counts["differ"] else 0)
+    sys.exit(1 if counts["differ"] or unchecked else 0)
 
 
 if __name__ == "__main__":

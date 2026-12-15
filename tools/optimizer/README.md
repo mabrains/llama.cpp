@@ -263,6 +263,35 @@ using the `RateLimit` header. The token is optional (anonymous works), read from
 or `$HF_HOME/token`, never printed or logged, and sent only to huggingface.co. Gated repos are used only with access;
 otherwise the tool prints the URL to accept the terms. Weights are downloaded only after you confirm.
 
+## OFF equals upstream (`check_ext_off.py`)
+
+With every ext switch off, the tree must compile to upstream's code. `tools/optimizer/tests/check_ext_off.py` checks
+that against a base revision:
+
+```sh
+python3 -I tools/optimizer/tests/check_ext_off.py --base 0a67ae52c --build-dir build-updates/base-off --scratch <scratch dir>
+```
+
+`--build-dir` is a configured OFF build (its `compile_commands.json` gives each file its defines and include dirs; a
+build that names another tree, lacks `CMAKE_CUDA_ARCHITECTURES`, or defines a checked option is refused, exit 2). For
+every C/C++/CUDA source that mentions an option, the base revision's text and the working copy are preprocessed with the
+options undefined, and they must match. A file new since the base must compile to nothing. The output line of each file
+says `identical`, `new file: compiles to nothing`, or `DIFFERS` with the first differing line. CUDA files are also
+preprocessed for each device arch of the build.
+
+The option names come from `tools/optimizer/tests/ext_options.txt`: one name per line, `#` comments allowed. A new ext
+switch needs one line there, and nothing else in the script. OFF means "not defined", never `0`. `--option NAME` adds a
+name for one run.
+
+A changed source file that mentions no option is not preprocessed, so a guard removed entirely would go unseen. Such a
+file (a fix that applies to every build, or a test) must be listed in `tools/optimizer/tests/ext_unconditional.txt` as
+`path  # reason`; the reason is required. Any other changed file fails with `UNCHECKED`. A listed file that is no longer
+changed is reported as stale.
+
+Exit codes: 0 when every file is identical or new and empty and nothing is unchecked; 1 when a file differs or a changed
+file is unchecked; 2 for usage errors and refusals. The unit tests of the script are in `test_optimizer.py`
+(`TCheckExtOff`), on a fake git repo with a C++ file, a header and a CUDA file.
+
 ## Lint (gate step 3)
 
 One command runs the lint step of the push gate, offline:

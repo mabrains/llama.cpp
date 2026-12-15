@@ -1,0 +1,13 @@
+# Changed C/C++/CUDA source files that mention no checked ext option (check_ext_off.py, the unconditional-change rule).
+# Each line is 'path  # reason'; the reason is required. A changed source file that mentions no option must be listed
+# here, or the check fails (UNCHECKED). A listed file that is no longer changed since the base is reported as stale.
+# Blank lines and lines starting with '#' are ignored.
+src/models/qwen4exp.cpp  # Qwen4 MTP graph: replay inputs allocated (6f32419c1); a crash fix for every build, not an option
+src/models/glm5-next.cpp  # GLM5-Next MTP graph: the same replay-input fix (6f32419c1); a crash fix for every build
+tests/test-kv-mean-center.cpp  # test compile fix (2e561d183): the test builds in every configuration, not an option
+tools/optimizer/bench/cpu_dot.c  # optimizer micro-benchmark, built by hwdetect into the work dir (not by the llama.cpp CMake)
+tools/optimizer/bench/membw.cu  # optimizer micro-benchmark, built by hwdetect into the work dir (not by the llama.cpp CMake)
+tools/optimizer/bench/paths.cu  # optimizer transfer-path benchmark, built by hwdetect into the work dir (not by CMake)
+tools/optimizer/bench/ramread.c  # optimizer micro-benchmark, built by hwdetect into the work dir (not by the llama.cpp CMake)
+tools/optimizer/bench/routestat.cpp  # optimizer routing check, built by the optimizer against an install (not by CMake)
+tools/optimizer/bench/ssdread.c  # optimizer micro-benchmark, built by hwdetect into the work dir (not by the llama.cpp CMake)
