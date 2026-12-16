@@ -13638,6 +13638,9 @@ struct test_generic_op : public test_case {
             init_tensor_uniform(t->view_src ? t->view_src : t, lo, hi);
         };
 
+        const bool gdn_raw    = op == GGML_OP_GATED_DELTA_NET && op_params[1] != 0 && !out->src[9];
+        const bool gdn_replay = op == GGML_OP_GATED_DELTA_NET && out->src[9] != nullptr;
+
         for (size_t i = 0; i < sources.size() && i < GGML_MAX_SRC; i++) {
             ggml_tensor * t = out->src[i];
             if (!t) {
@@ -13665,6 +13668,104 @@ struct test_generic_op : public test_case {
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
                 continue;
+            }
+
+            // GATED_DELTA_NET: the ranges of test_gated_delta_net (g is a log-gate <= 0, beta in [0,1], raw gates
+            // pre-activation) and of test_gated_delta_net_replay (pend_* inputs, src[6..9])
+            if (op == GGML_OP_GATED_DELTA_NET) {
+                const int64_t n_pend = gdn_replay ? op_params[1] : 0;
+                const int64_t n_tok  = out->src[2]->ne[2];
+                if (i == 0 ||
+                    i == 1) {  // q, k are L2-normalised in the model: unit-length rows, else the state overflows
+                    const float amp = sqrtf(3.0f / (float) t->ne[0]);
+                    uniform(t, -amp, amp);
+                    continue;
+                }
+                if (i == 2) {
+                    uniform(t, -0.3f, 5.0f);
+                    continue;
+                }
+                if (i == 3) {
+                    gdn_raw ? uniform(t, -3.0f, 3.0f) : uniform(t, -20.0f, -1e-4f);
+                    continue;
+                }
+                if (i == 4) {
+                    gdn_raw ? uniform(t, -4.0f, 4.0f) : uniform(t, 0.0f, 1.0f);
+                    continue;
+                }
+                if (gdn_raw && i == 7) {
+                    uniform(t, -1.0f, 1.0f);
+                    continue;
+                }
+                if (gdn_raw && i == 8) {
+                    uniform(t, -8.0f, -0.05f);
+                    continue;
+                }
+                if (i == 6 && !gdn_replay && t->type == GGML_TYPE_I32) {  // rows mode: distinct in-range cache rows
+                    const int64_t        n_rows_cache = out->src[5]->ne[1];
+                    std::vector<int32_t> idx(ggml_nelements(t));
+                    for (size_t r = 0; r < idx.size(); r++) {
+                        idx[r] = (int32_t) ((r * 2 + 1) % n_rows_cache);
+                    }
+                    ggml_backend_tensor_set(t, idx.data(), 0, idx.size() * sizeof(int32_t));
+                    continue;
+                }
+                if (gdn_replay && i == 6) {  // pend_k: unit rows, as the l2 norm leaves them
+                    std::vector<float>                    data(ggml_nelements(t));
+                    std::uniform_real_distribution<float> u(-1.0f, 1.0f);
+                    const int64_t                         Sk = t->ne[0];
+                    for (int64_t r = 0; r < ggml_nelements(t) / Sk; ++r) {
+                        float n2 = 0.0f;
+                        for (int64_t j = 0; j < Sk; ++j) {
+                            data[r * Sk + j] = u(rng);
+                            n2 += data[r * Sk + j] * data[r * Sk + j];
+                        }
+                        for (int64_t j = 0; j < Sk; ++j) {
+                            data[r * Sk + j] /= sqrtf(n2);
+                        }
+                    }
+                    ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
+                    continue;
+                }
+                if (gdn_replay && i == 7) {
+                    uniform(t, -2.0f, 2.0f);
+                    continue;
+                }  // pend_v
+                if (gdn_replay &&
+                    i == 8) {  // pend_gb: n_pend gates < 0, then n_pend betas in [0, 1] (element 0 of each group)
+                    const int64_t                         g0    = t->ne[0];
+                    const int64_t                         H     = t->ne[1];
+                    const float                           g_min = n_tok >= 64 ?
+                                                                      -0.125f :
+                                                                      -20.0f;  // mild gates with prefill sizes, as test_gated_delta_net_replay
+                    std::vector<float>                    data(ggml_nelements(t), 0.0f);
+                    std::uniform_real_distribution<float> u(0.0f, 1.0f);
+                    for (int64_t s = 0; s < t->ne[3]; ++s) {
+                        for (int64_t r = 0; r < 2 * n_pend; ++r) {
+                            float * row = data.data() + (s * 2 * n_pend + r) * g0 * H;
+                            for (int64_t h = 0; h < H; ++h) {
+                                if (r < n_pend) {
+                                    for (int64_t j = 0; j < g0; ++j) {
+                                        row[h * g0 + j] = g_min * u(rng) - 1e-4f;
+                                    }
+                                } else {
+                                    row[h * g0] = u(rng);
+                                }
+                            }
+                        }
+                    }
+                    ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
+                    continue;
+                }
+                if (gdn_replay && i == 9) {  // n_rep: 0..n_pend pending tokens per sequence
+                    std::vector<int32_t> n_rep(ggml_nelements(t));
+                    for (size_t r = 0; r < n_rep.size(); r++) {
+                        n_rep[r] = (r % 2 == 0) ? (int32_t) n_pend :
+                                                  std::uniform_int_distribution<int32_t>(0, (int32_t) n_pend)(rng);
+                    }
+                    ggml_backend_tensor_set(t, n_rep.data(), 0, n_rep.size() * sizeof(int32_t));
+                    continue;
+                }
             }
 
             // LOG, SQRT: positive inputs (random [-1, 1] gives NaN on both backends, which the NaN check reports as a failure)
@@ -19772,6 +19873,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_from_file(const c
 
         if (name.length() == 1 && name[0] == '-') {
             name = "";
+        }
+
+        // Older exports stopped at the first unset source, which dropped dt_bias (src[7]) and a (src[8]) of a
+        // GATED_DELTA_NET with raw gates (op_params[1] != 0, src[6] unset). Rebuild them: two F32 vectors of H = v->ne[1].
+        if (op == GGML_OP_GATED_DELTA_NET && op_params[1] != 0 && sources.size() == 6) {
+            input_tensor hole;
+            hole.type = GGML_TYPE_COUNT;
+            hole.ne   = { 0, 0, 0, 0 };
+            hole.nb   = { 0, 0, 0, 0 };
+            input_tensor vec;
+            vec.type = GGML_TYPE_F32;
+            vec.ne   = { sources[2].ne[1], 1, 1, 1 };
+            vec.nb   = { sizeof(float), sizeof(float) * sources[2].ne[1], sizeof(float) * sources[2].ne[1],
+                         sizeof(float) * sources[2].ne[1] };
+            sources.push_back(hole);
+            sources.push_back(vec);
+            sources.push_back(vec);
         }
 
         test_cases.emplace_back(new test_generic_op(op, type, ne, op_params, sources, std::move(name)));
