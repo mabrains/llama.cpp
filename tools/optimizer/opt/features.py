@@ -130,9 +130,16 @@ def detect_yarn(ctx):
     ext = ctx.get("extension")
     if not ext or not ctx["caps"].get("has__rope_scaling"):
         return None
+    from . import config, longctx
+    facts = dict(ctx.get("facts") or {}, extension=ext)
+    policy = {k: config.DEFAULTS[k] for k in ("yarn", "yarn_scale_policy", "yarn_scale_step")}
+    # the flags shown are for the requested context, else for the largest one the extension allows
+    max_ctx = longctx.yarn_args(0, facts, policy)["max_ctx"]
+    req = longctx.yarn_args(ctx.get("ctx") or max_ctx, facts, policy)
     return {"values": ["off", "on"], "control": STARTUP,
-            "requires": {"on": {"flags": ["--rope-scaling", "--rope-scale", "--yarn-orig-ctx"],
-                                "context": "above native only: up to native x factor", "memory": "KV grows with context"},
+            "requires": {"on": {"flags": req["flags"] or ["--rope-scaling", "--rope-scale", "--yarn-orig-ctx"],
+                                "context": "above native only: up to native x factor (max %s)" % max_ctx,
+                                "memory": "KV grows with context"},
                          "off": {}},
             "effect": {"on": "context beyond native; static scaling may change short-text behaviour (unmeasured until P5)",
                        "off": "native context"},

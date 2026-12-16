@@ -334,6 +334,16 @@ own dflash loader since upstream #34316; the earlier `LLAMA_EXT_DFLASH_GATED` sw
 states anything), and `conflict` is true (with a message) when both state a type or factor and they differ. A conflict is
 reported, never resolved.
 
+### YaRN arguments (`opt/longctx.py`)
+
+`longctx.yarn_args(ctx, facts, policy)` gives the rope flags for a requested context. At or below native there are no
+flags. Above native, with the `yarn` toggle on and an extension stated (the card's `extension`, else the GGUF's
+`rope.scaling` keys), the flags are `--rope-scaling yarn --rope-scale S --yarn-orig-ctx O`: `ratio` (default) takes the
+smallest multiple of `yarn_scale_step` at or above `ctx / native`, capped at the factor; `card` takes the factor. The
+largest context is `O x factor`; beyond it, or with the toggle off, the context is infeasible and `max_ctx` is the
+native one (or the extension's largest context when the toggle is off). Config keys: `yarn`, `yarn_scale_policy`,
+`yarn_scale_step`. The `yarn` feature in `opt/features.py` takes its requirements from this function.
+
 ## Hugging Face
 
 Official API and resolver URLs only, one request at a time with a minimum gap, cached responses, back-off on HTTP 429

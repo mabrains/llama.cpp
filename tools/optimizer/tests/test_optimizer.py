@@ -13,7 +13,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from opt import buildopts, capabilities, flow, gguf, kld, kvbias, modelinfo, models, quiet, redact, retrieval, tunetable  # noqa: E402
+from opt import buildopts, capabilities, features, flow, gguf, kld, kvbias, longctx, modelinfo, models, quiet, redact, retrieval, tunetable  # noqa: E402
 
 
 def _s(b, s):
@@ -2061,6 +2061,69 @@ class TRopeScaling(unittest.TestCase):
         self.assertEqual((ok["source"], ok["conflict"]), ("both", False))
         ty = models.Analyzer.reconcile_rope_scaling({"type": "linear", "factor": 4.0}, {"type": "yarn", "factor": 4.0})
         self.assertTrue(ty["conflict"])
+
+
+class TLongctx(unittest.TestCase):
+    """YaRN arguments for a requested context (plan 6.3)."""
+    POL = {"yarn": "on", "yarn_scale_policy": "ratio", "yarn_scale_step": 0.5}
+    EXT = {"type": "yarn", "factor": 4.0, "orig_ctx": 262144}
+
+    def test_below_native_has_no_rope_flags(self):
+        r = longctx.yarn_args(100000, {"native_ctx": 262144, "extension": self.EXT}, self.POL)
+        self.assertEqual((r["flags"], r["on"], r["scale"]), ([], False, None))
+        self.assertEqual(r["max_ctx"], 262144 * 4)
+
+    def test_exactly_native_has_no_rope_flags(self):
+        r = longctx.yarn_args(262144, {"native_ctx": 262144, "extension": self.EXT}, self.POL)
+        self.assertEqual((r["flags"], r["on"]), ([], False))
+
+    def test_ratio_rounds_up_to_the_step(self):
+        # 300000 / 262144 = 1.144 -> the smallest multiple of 0.5 at or above it: 1.5
+        r = longctx.yarn_args(300000, {"native_ctx": 262144, "extension": self.EXT}, self.POL)
+        self.assertTrue(r["on"])
+        self.assertEqual(r["scale"], 1.5)
+        self.assertEqual(r["flags"], ["--rope-scaling", "yarn", "--rope-scale", "1.5", "--yarn-orig-ctx", "262144"])
+        self.assertEqual(r["max_ctx"], 1048576)
+
+    def test_ratio_scale_is_capped_at_the_factor(self):
+        # native 131072, factor 2: 300000 / 131072 = 2.29 would round to 2.5, the cap gives 2.0
+        facts = {"native_ctx": 131072, "extension": {"type": "yarn", "factor": 2.0, "orig_ctx": 262144}}
+        r = longctx.yarn_args(300000, facts, self.POL)
+        self.assertTrue(r["on"])
+        self.assertEqual(r["scale"], 2.0)
+        self.assertEqual(longctx.yarn_args(300000, facts, dict(self.POL, yarn_scale_policy="card"))["scale"], 2.0)
+        self.assertEqual(longctx.yarn_args(150000, facts, self.POL)["scale"], 1.5)
+        self.assertEqual(longctx.yarn_args(150000, facts, dict(self.POL, yarn_scale_policy="card"))["scale"], 2.0)
+
+    def test_beyond_stated_extension_is_infeasible(self):
+        r = longctx.yarn_args(2000000, {"native_ctx": 262144, "extension": self.EXT}, self.POL)
+        self.assertFalse(r["on"])
+        self.assertTrue(r["reason"].startswith("infeasible"))
+        self.assertEqual(r["max_ctx"], 1048576)
+
+    def test_missing_extension_is_infeasible_at_native(self):
+        r = longctx.yarn_args(300000, {"native_ctx": 262144}, self.POL)
+        self.assertEqual((r["on"], r["flags"], r["max_ctx"]), (False, [], 262144))
+        self.assertTrue(r["reason"].startswith("infeasible"))
+
+    def test_toggle_off_is_infeasible(self):
+        r = longctx.yarn_args(300000, {"native_ctx": 262144, "extension": self.EXT}, dict(self.POL, yarn="off"))
+        self.assertFalse(r["on"])
+        self.assertEqual(r["max_ctx"], 262144)
+        self.assertTrue(r["reason"].startswith("infeasible"))
+
+    def test_gguf_rope_keys_are_used_when_present(self):
+        facts = {"native_ctx": 262144, "rope_scaling": {"type": "yarn", "factor": 4.0, "original_context_length": 262144}}
+        r = longctx.yarn_args(300000, facts, self.POL)
+        self.assertEqual((r["on"], r["scale"]), (True, 1.5))
+        self.assertEqual(longctx.yarn_args(300000, {"native_ctx": 262144, "rope_scaling": {}}, self.POL)["on"], False)
+
+    def test_detect_yarn_requires_come_from_yarn_args(self):
+        caps = {"has__rope_scaling": True}
+        ctx = {"caps": caps, "extension": self.EXT, "facts": {"native_ctx": 262144}, "ctx": 300000, "source": "x", "kind": "y"}
+        req = features.detect_yarn(ctx)["requires"]["on"]
+        self.assertEqual(req["flags"], ["--rope-scaling", "yarn", "--rope-scale", "1.5", "--yarn-orig-ctx", "262144"])
+        self.assertIsNone(features.detect_yarn({"caps": {}, "extension": self.EXT, "facts": {}}))
 
 
 class TRetrieval(unittest.TestCase):
