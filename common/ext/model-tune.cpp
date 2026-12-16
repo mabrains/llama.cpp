@@ -139,7 +139,8 @@ bool common_ext_model_fingerprint(const std::string & path, uint64_t & fingerpri
 }
 
 const char * common_ext_model_tune_apply(common_params & params) {
-    // LLAMA_EXT_MODEL_TUNE=0 turns off every extension of this tree; LLAMA_EXT_TUNE_TABLE=0 only this table lookup
+    // LLAMA_EXT_MODEL_TUNE=0 and LLAMA_EXT_TUNE_TABLE=0 both turn off only this table lookup; the tree's other
+    // extensions keep their own run-time switches (e.g. LLAMA_EXT_ZERO_COPY)
     // (measuring tools run exactly the settings they record, with the other extensions still on)
     const char * off = getenv("LLAMA_EXT_MODEL_TUNE");
     if (off != nullptr && strcmp(off, "0") == 0) {
