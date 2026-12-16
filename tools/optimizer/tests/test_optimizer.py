@@ -1415,13 +1415,15 @@ class TKvBias(unittest.TestCase):
             seen.append((n, extra))
             i = len(seen)
             return {"text": {1: self._text(300), 2: "", 3: "loop " * 400, 4: self._text(301)}[i], "tokens": 400}
-        corpus, info = kvbias.build_corpus(chat, prompts, 1600, 4.0, {"chat_template_kwargs": {"enable_thinking": False}})
+        corpus, info = kvbias.build_corpus(chat, prompts, 1600, 4.0, {"chat_template_kwargs": {"enable_thinking": False}},
+                                           answer_tokens=400, max_rounds=1, min_bytes=0)
         self.assertEqual(info["used"], ["a", "d"])
         self.assertEqual(set(info["dropped"]), {"b", "c"})
         self.assertEqual([n for n, _ in seen], [400] * 4)
         self.assertTrue(all(e == {"chat_template_kwargs": {"enable_thinking": False}} for _, e in seen))
         self.assertNotIn("failure", info)       # 800 of 1600 tokens is half: enough
-        corpus2, info2 = kvbias.build_corpus(lambda m, n, e: {"text": "x " * 5, "tokens": 5}, prompts, 1600, 4.0)
+        corpus2, info2 = kvbias.build_corpus(lambda m, n, e: {"text": "x " * 5, "tokens": 5}, prompts, 1600, 4.0,
+                                             max_rounds=1, min_bytes=0)
         self.assertIn("too small", info2["failure"])
         self.assertTrue(corpus)
 
@@ -1454,6 +1456,120 @@ class TKvBias(unittest.TestCase):
                 json.dump({key: "../../x"}, f)
             self.assertEqual(common.file_sha256_cached(model, work), real)
 
+    def test_corpus_rounds_reach_the_budget_with_short_answers(self):
+        prompts = [{"id": "p%d" % i, "messages": [{"role": "user", "content": "q%d" % i}]} for i in range(6)]
+        calls = []
+
+        def chat(messages, n, extra):
+            calls.append((len(messages), n))
+            i = len(calls)
+            return {"text": self._text(60 + i), "tokens": 100}      # answers far below the cap
+        corpus, info = kvbias.build_corpus(chat, prompts, 1000, 4.0, answer_tokens=600, max_rounds=4, min_bytes=1000)
+        self.assertNotIn("failure", info, info)
+        self.assertGreaterEqual(info["tokens"], 1000)
+        self.assertGreater(info["rounds"], 1)
+        self.assertTrue(any(c[0] == 3 for c in calls))              # a continuation: prompt + answer + "Continue."
+        _, small = kvbias.build_corpus(lambda m, n, e: {"text": self._text(5), "tokens": 900}, prompts, 1000, 4.0,
+                                       max_rounds=1, min_bytes=20000)
+        self.assertIn("bytes", small["failure"])
+
+    def test_seed_prompts_and_short_commit(self):
+        ps = kvbias.load_prompts({})
+        self.assertEqual(len(ps), 24)
+        with tempfile.TemporaryDirectory() as d:
+            tool = os.path.join(d, "llama-kv-mean-center")
+            with open(tool, "w") as f:
+                f.write("x")
+            orig = kvbias.store.build_id
+            kvbias.store.build_id = lambda b: {"commit": "abc"}
+            try:
+                self.assertEqual(kvbias.build_tag(d), kvbias.sha256_file(tool)[:8])
+            finally:
+                kvbias.store.build_id = orig
+
+    def test_step_refuses_phantoms_records_and_generates(self):
+        import json as _json
+        from opt import store
+        with tempfile.TemporaryDirectory() as d:
+            binp = os.path.join(d, "bin")
+            os.makedirs(binp)
+            with open(os.path.join(binp, "llama-kv-mean-center"), "w") as f:
+                f.write("#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = -o ] && echo b > \"$2\"; shift; done\n")
+            os.chmod(os.path.join(binp, "llama-kv-mean-center"), 0o755)
+            model = os.path.join(d, "m.gguf")
+            with open(model, "wb") as f:
+                f.write(b"GGUFfake")
+            work = os.path.join(d, "work")
+            os.makedirs(work)
+            storef = os.path.join(d, "store.jsonl")
+
+            class S:
+                cfg = {"measurements_store": storef, "kvbias_tokens": 10}
+                state = {}
+
+                def __init__(self):
+                    self.work = work
+
+                def profile(self):
+                    return {"cpu": {"physical_cores": 4}}
+
+                def save(self):
+                    pass
+            s = S()
+            s.state = {}
+            old = kvbias.generate_corpus
+            kvbias.generate_corpus = lambda b, m, a, c, lp, port=None: ("text " * 50 + "\n", {"bytes": 251, "tokens": 50, "log_path": lp})
+            store.ACTIVE["s"] = s
+            try:
+                out = kvbias.step_kv_bias(s, [{"name": "ph", "path": model, "kind": "phantom"}, {"name": "real", "path": model, "kind": "real"}],
+                                          bin_dir=binp)
+            finally:
+                kvbias.generate_corpus = old
+                store.ACTIVE["s"] = None
+            self.assertFalse(out["ph"]["ok"])
+            self.assertIn("refused", out["ph"]["failure"])
+            self.assertTrue(out["real"]["ok"], out["real"])
+            recs = [_json.loads(x) for x in open(storef)]
+            self.assertEqual([r["workload"]["kind"] for r in recs], ["kv_bias"])
+            self.assertTrue(recs[0]["results"]["corpus_log_path"].endswith(".log"))
+            self.assertIn("real", s.state["kvbias"])
+
+    def test_generate_corpus_with_a_stub_server(self):
+        from opt import bench
+
+        class Srv:
+            failure = None
+
+            def __init__(self, *a, **k):
+                self.posts = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                pass
+
+            def ready(self, timeout=0):
+                return True
+
+            def post(self, path, body, timeout=0):
+                self.posts.append(body)
+                return {"choices": [{"message": {"content": "answer %d " % len(self.posts) * 40}}], "usage": {"completion_tokens": 120}}
+
+            def log_tail(self, n=0):
+                return ""
+        orig = bench.Server
+        bench.Server = Srv
+        try:
+            cfg = {"kvbias_tokens": 200, "kvbias_min_bytes": 10, "kvbias_max_gzip_ratio": 1000}
+            corpus, info = kvbias.generate_corpus("/nonexistent", "m.gguf", [], cfg, "/x/log.log")
+        finally:
+            bench.Server = orig
+        self.assertNotIn("failure", info, info)
+        self.assertEqual(info["log_path"], "/x/log.log")
+        self.assertGreaterEqual(info["tokens"], 200)
+        self.assertIn("answer 1", corpus)
+
     def test_cache_and_runner_with_a_fake_tool(self):
         import json as _json
         with tempfile.TemporaryDirectory() as d:
@@ -1476,7 +1592,7 @@ class TKvBias(unittest.TestCase):
 
             def fake_gen(bin_dir, model, args, cfg, log_path, port=None):
                 gen[0] += 1
-                return corpus_text, {"bytes": len(corpus_text), "tokens": 900, "used": ["a"], "dropped": {}}
+                return corpus_text, {"bytes": len(corpus_text), "tokens": 900, "used": ["a"], "dropped": {}, "log_path": log_path}
             orig = kvbias.generate_corpus
             kvbias.generate_corpus = fake_gen
             try:
@@ -1486,17 +1602,34 @@ class TKvBias(unittest.TestCase):
                 self.assertTrue(r1["bias"].endswith("kv-mean-center.gguf"))
                 self.assertIn(os.path.join("kvbias", r1["model_sha256"][:8], r1["build_id8"]), r1["bias"])
                 line = open(calls).read()
-                self.assertIn("-ctk q4_0 -fa on -t 3", line)      # the serving flags, threads passed
+                self.assertIn("-ctk q4_0 -fa on -t 3", line)
+                self.assertEqual(kvbias.ensure(work, cfg, binp, model, threads=7)["reused"], True)   # threads: not in the key      # the serving flags, threads passed
                 self.assertIn("KVB_X=1", line)
                 meta = _json.load(open(os.path.join(r1["cache_dir"], "kv-bias.json")))
-                self.assertEqual(meta["flags"], ["-ctk", "q4_0", "-fa", "on", "-t", "3"])
+                self.assertEqual(meta["flags"], ["-ctk", "q4_0", "-fa", "on"])
+                self.assertTrue(meta["corpus_log_path"].endswith(".log"))
                 self.assertEqual(meta["corpus_sha256"], r1["corpus_sha256"])
                 r2 = kvbias.ensure(work, cfg, binp, model, threads=3)
                 self.assertTrue(r2["reused"])
                 self.assertEqual(gen[0], 1)
+                for k, v in (("kvbias_request_extra", {"reasoning_effort": "none"}), ("kvbias_max_gzip_ratio", 3.0),
+                             ("kvbias_answer_tokens", 100), ("kvbias_server_args", None)):
+                    n0 = gen[0]
+                    cfgx = dict(cfg, **{k: v}) if v is not None else cfg
+                    r = kvbias.ensure(work, cfgx, binp, model, server_args=["-c", "999"] if v is None else (), threads=3)
+                    self.assertFalse(r["reused"], k)
+                    self.assertEqual(gen[0], n0 + 1)
+                    kvbias.ensure(work, cfg, binp, model, threads=3)         # back to the base recipe: rebuilt again
+                os.environ["LLAMA_ATTN_ROT_DISABLE"] = "1"                   # an ambient switch changes the key
+                try:
+                    self.assertFalse(kvbias.ensure(work, cfg, binp, model, threads=3)["reused"])
+                finally:
+                    del os.environ["LLAMA_ATTN_ROT_DISABLE"]
+                kvbias.ensure(work, cfg, binp, model, threads=3)
                 cfg2 = dict(cfg, kvbias_flags=["-ctk", "q4_0", "-fa", "off"])     # flags changed: rebuilt
+                g0 = gen[0]
                 self.assertFalse(kvbias.ensure(work, cfg2, binp, model, threads=3)["reused"])
-                self.assertEqual(gen[0], 2)
+                self.assertEqual(gen[0], g0 + 1)
                 cfg3 = dict(cfg2, kvbias_tokens=2000)                              # token budget changed: rebuilt
                 self.assertFalse(kvbias.ensure(work, cfg3, binp, model, threads=3)["reused"])
                 with open(os.path.join(r1["cache_dir"], "corpus.txt"), "a") as f:    # corpus edited: rebuilt

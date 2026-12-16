@@ -1,0 +1,221 @@
+{
+ "about": "Seed prompts for the KV-bias calibration corpus (opt.kvbias): a mix of expository, narrative, technical, code, dialogue and instructional prompts, as in tools/kv-mean-center/make-calib-corpus.sh. The model answers them with thinking off; the answers are the corpus. Written for this tool; not items from any benchmark.",
+ "prompts": [
+  {
+   "id": "seed01",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Explain how a hash map works internally, including collision handling."
+    }
+   ]
+  },
+  {
+   "id": "seed02",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Write a short story about a lighthouse keeper who finds a message in a bottle."
+    }
+   ]
+  },
+  {
+   "id": "seed03",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Describe the water cycle for a middle-school science class."
+    }
+   ]
+  },
+  {
+   "id": "seed04",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Write a Python function that merges two sorted lists, with comments."
+    }
+   ]
+  },
+  {
+   "id": "seed05",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Summarize the causes and consequences of the Industrial Revolution."
+    }
+   ]
+  },
+  {
+   "id": "seed06",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Explain the difference between TCP and UDP and when to use each."
+    }
+   ]
+  },
+  {
+   "id": "seed07",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Write a dialogue between a customer and a barista ordering an unusual drink."
+    }
+   ]
+  },
+  {
+   "id": "seed08",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Describe how photosynthesis converts light energy into chemical energy."
+    }
+   ]
+  },
+  {
+   "id": "seed09",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Give step-by-step instructions for making fresh pasta from scratch."
+    }
+   ]
+  },
+  {
+   "id": "seed10",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Explain what a stock index is and how index funds work."
+    }
+   ]
+  },
+  {
+   "id": "seed11",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Write a product review for a fictional pair of noise-cancelling headphones."
+    }
+   ]
+  },
+  {
+   "id": "seed12",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Explain recursion with two concrete examples, one numeric and one on trees."
+    }
+   ]
+  },
+  {
+   "id": "seed13",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Describe the rules of chess to someone who has never played."
+    }
+   ]
+  },
+  {
+   "id": "seed14",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Write a persuasive paragraph arguing for more urban green spaces."
+    }
+   ]
+  },
+  {
+   "id": "seed15",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Explain how vaccines train the immune system."
+    }
+   ]
+  },
+  {
+   "id": "seed16",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Write a SQL tutorial snippet covering JOINs with a small example schema."
+    }
+   ]
+  },
+  {
+   "id": "seed17",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Describe a day in the life of a marine biologist studying coral reefs."
+    }
+   ]
+  },
+  {
+   "id": "seed18",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Explain the doppler effect and give everyday examples."
+    }
+   ]
+  },
+  {
+   "id": "seed19",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Write a cover letter for a junior software engineering position."
+    }
+   ]
+  },
+  {
+   "id": "seed20",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Explain how compilers optimize loops, mentioning unrolling and vectorization."
+    }
+   ]
+  },
+  {
+   "id": "seed21",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Describe the history and cultural significance of tea in East Asia."
+    }
+   ]
+  },
+  {
+   "id": "seed22",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Write a troubleshooting guide for a home Wi-Fi connection that keeps dropping."
+    }
+   ]
+  },
+  {
+   "id": "seed23",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Explain probability with coin flips and dice, including expected value."
+    }
+   ]
+  },
+  {
+   "id": "seed24",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Write a scene where two old friends meet by chance at a train station."
+    }
+   ]
+  }
+ ]
+}

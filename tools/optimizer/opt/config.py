@@ -84,8 +84,11 @@ DEFAULTS = {
     "sweep_local_files": {},      # variant -> path of a real local copy (first shard): measured instead of a synthetic one
     "sweep_route_check": True,    # check routing and finite activations before measuring a file (opt.routecheck)
     # --- KV bias (opt.kvbias, step kv-bias) ---
-    "kvbias_tokens": 4096,        # corpus size: the model's own greedy answers on the tool prompts, this many tokens in total
-    "kvbias_prompt_set": None,    # prompt-set JSON for the corpus (default: prompt_set, else prompts/prompts.json)
+    "kvbias_tokens": 12000,       # corpus size: the model's own greedy answers on the seed prompts, this many tokens in total
+    "kvbias_answer_tokens": 600,  # token cap per answer (a cap: answers are often shorter); continuation rounds fill the budget
+    "kvbias_max_rounds": 3,       # rounds in all (the first asks every prompt, later ones ask each answer to continue)
+    "kvbias_min_bytes": 20000,    # a smaller corpus is refused (make-calib-corpus.sh's floor)
+    "kvbias_prompt_set": None,    # prompt-set JSON for the corpus (default: prompts/kvbias_prompts.json, 24 seed prompts)
     "kvbias_request_extra": None, # request fields that switch thinking off (default chat_template_kwargs.enable_thinking=false;
                                   # {"reasoning_effort": "none"} for a model that honours that instead)
     "kvbias_max_gzip_ratio": 4.0, # a response or corpus compressing better than this is repetitive and rejected

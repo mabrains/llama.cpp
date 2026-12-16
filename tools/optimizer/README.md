@@ -193,12 +193,15 @@ Three measurements answer "how fast on this machine" for models that are not dow
   rate (prompt). test-backend-ops repeats each op on the same weights, so a matrix that fits in the last-level cache
   (GPU L2, CPU L3) is timed at cache speed; those rows are flagged `cache_resident`. Output: `<work>/compute.json`.
 - **kv-bias** (`--target name=path`, `--bin-dir`, `--force`): the per-channel K mean for `--kv-mean-center` (`opt/kvbias.py`).
-  The corpus is the model's own greedy answers on the tool prompts with thinking off (`kvbias_request_extra`;
-  `kvbias_tokens` in total); a response or corpus that gzips better than `kvbias_max_gzip_ratio` is rejected as
+  The corpus is the model's own greedy answers on 24 seed prompts (`prompts/kvbias_prompts.json`, as
+  `make-calib-corpus.sh`) with thinking off (`kvbias_request_extra`); answers are capped at `kvbias_answer_tokens`, and
+  continuation rounds run until `kvbias_tokens` are reached; a corpus under `kvbias_min_bytes` is refused; a response or corpus that gzips better than `kvbias_max_gzip_ratio` is rejected as
   repetitive. `llama-kv-mean-center` then runs with the flags the presets serve with (`kvbias_flags`, default
   `-ctk q4_0 -fa on`; `kvbias_env` for the rotation switches), because the file records `kv_mean_center.k_rot` and the
   loader refuses a mismatch. The bias is cached in `<work>/kvbias/<model sha8>/<build id8>/` with a JSON of the corpus
-  sha256, flags, env, build id and model sha256, and rebuilt when any of them changes. Each run is a store event
+  sha256, flags (not the thread count), the rotation/extension environment as the run saw it, build id (the commit) and
+  model sha256, plus a hash of the prompts, request recipe, size rules and server arguments; it is rebuilt when any of
+  them changes. Phantom and sparse targets are refused. Each run is a store event
   (`workload.kind` = `kv_bias`). The bias file is never committed.
 - **sweep** (`--variants ...`, `--kv q8_0,...`, `--ctx 32768,...`): end-to-end tok/s on a **synthetic model**. The real
   header (from the models step) is written with random but valid blocks of each tensor's type, made by ggml's own
