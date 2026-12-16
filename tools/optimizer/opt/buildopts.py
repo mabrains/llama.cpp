@@ -283,15 +283,32 @@ def run_profile_pairs(rec):
     return [pr] if pr else []
 
 
-def collect_fa_pairs(sources):
-    """sources: [(owner, [pairs])] (approved run profiles first, then configured candidates). Returns (pairs, reasons):
-    deduplicated, f16-f16 first (always compiled, common.cmake), one reason per pair naming who asked for it."""
+def cmake_fa_types(tree=TREE_DIR):
+    """The K/V types cmake can compile FA instances for: `set(FA_TYPES ...)` in ggml/cmake/common.cmake (None if unreadable)."""
+    try:
+        txt = open(os.path.join(tree, "ggml", "cmake", "common.cmake")).read()
+    except OSError:
+        return None
+    m = re.search(r"set\(\s*FA_TYPES\s+([^)]+)\)", txt)
+    return m.group(1).split() if m else None
+
+
+def collect_fa_pairs(sources, fa_types=None):
+    """sources: [(owner, [pairs])] (approved run profiles first, then configured candidates). Returns (pairs, reasons,
+    dropped): deduplicated, f16-f16 first (always compiled, common.cmake), one reason per pair naming who asked for it.
+    With fa_types (cmake's FA_TYPES) a pair using another type is dropped, with a reason in `dropped` (cmake would
+    abort at configure on it)."""
     why = {F16_PAIR: ["always compiled (common.cmake)"]}
     order = [F16_PAIR]
+    dropped = []
     for owner, pairs in sources:
         for p in pairs or []:
             kv = parse_pair(p)
             if not kv:
+                continue
+            bad = [t for t in kv if fa_types is not None and t not in fa_types]
+            if bad:
+                dropped.append("%s (%s): type %s is not in cmake's FA_TYPES (%s)" % ("%s-%s" % kv, owner, ",".join(bad), " ".join(fa_types)))
                 continue
             key = "%s-%s" % kv
             if key not in why:
@@ -299,7 +316,7 @@ def collect_fa_pairs(sources):
                 order.append(key)
             if owner not in why[key]:
                 why[key].append(owner)
-    return order, {p: ", ".join(why[p]) for p in order}
+    return order, {p: ", ".join(why[p]) for p in order}, dropped
 
 
 def compiled_pairs(feature):
@@ -389,7 +406,9 @@ def coverage(profile, models, kv_types=None, tree=TREE_DIR, cccl="auto", fetchco
             reasons.setdefault("warnings", []).append("%s has FP4 tensors but no 'a' architecture is selected" % name)
     if flags.get("GGML_CUDA"):
         sources.append(("config fa_pairs", fa_pairs or []))
-        pairs, why = collect_fa_pairs(sources)   # f16-f16 first: it is always compiled (common.cmake)
+        pairs, why, dropped = collect_fa_pairs(sources, cmake_fa_types(tree))   # f16-f16 first: always compiled (common.cmake)
+        if dropped:
+            reasons.setdefault("warnings", []).extend("FA pair dropped: " + d for d in dropped)
         flags["GGML_CUDA_FA_QUANTS"] = ";".join(pairs)
         reasons["GGML_CUDA_FA_QUANTS"] = ["%s: head dims %s -> FA K/V types %s" % (n, pm["head_dim"], ",".join(pm["kv_types_fa"]))
                                           for n, pm in per_model.items()] + ["%s: %s" % (p, why[p]) for p in pairs]

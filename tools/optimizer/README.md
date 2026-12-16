@@ -193,11 +193,18 @@ dims support, and the config list `fa_pairs` (e.g. `["f16-q8_0"]`). A mixed pair
 FA kernels at the model's head dims. The list is deduplicated, `f16-f16` is first (always compiled), and the build
 options record a reason per pair.
 
-The `presets` step reads the build's `FA_QUANTS` feature (llama-bench `--list-devices`) and applies `fa_pair_policy`:
-`refuse` (default) drops a configuration whose pair is not compiled and prints `nearest compiled pair: ...`; `warn`
+Pairs using a type outside cmake's `FA_TYPES` (read from `ggml/cmake/common.cmake`) are dropped with a warning, since
+cmake would abort at configure.
+
+The `presets` step reads the build's `FA_QUANTS` feature (`capabilities.backend_features`: the backend registry through
+ctypes, which also works for `GGML_BACKEND_DL` installs, else the build tree's `CMakeCache.txt`; the source is
+recorded; `llama-bench --list-devices` does not print it) and applies `fa_pair_policy`: `auto` (default) = `refuse`
+for the union build this optimizer made and `warn` for any other install; `refuse` drops a configuration whose pair is
+not compiled and prints `nearest compiled pair: ...`; `warn`
 keeps it (CUDA then converts K and V to f16 at run time, slow but correct). Nearest pair = a compiled pair with the
 same K type (alphabetically first), else `f16-f16`. A build that does not report the feature, or reports `all`,
-refuses nothing.
+refuses nothing. Limit (follow-up): the presets always write K=V (`cache-type-k` = `cache-type-v`), so mixed pairs
+come only from `fa_pairs` or a record with `kv_v`.
 
 ## Measured speed without the weights
 

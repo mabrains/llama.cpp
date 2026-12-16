@@ -13,7 +13,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from opt import buildopts, flow, gguf, kld, kvbias, modelinfo, models, quiet, redact, retrieval, tunetable  # noqa: E402
+from opt import buildopts, capabilities, flow, gguf, kld, kvbias, modelinfo, models, quiet, redact, retrieval, tunetable  # noqa: E402
 
 
 def _s(b, s):
@@ -2256,8 +2256,9 @@ class TRetrieval(unittest.TestCase):
 
 class TFaPairs(unittest.TestCase):
     def test_collect_f16_first_dedupe_reasons(self):
-        pairs, why = buildopts.collect_fa_pairs([("m1", ["q8_0-q8_0", "f16-q8_0"]), ("m2", ["q8_0-q8_0", "bogus"]),
-                                                 ("config fa_pairs", ["F16-Q8_0"])])
+        pairs, why, dropped = buildopts.collect_fa_pairs([("m1", ["q8_0-q8_0", "f16-q8_0"]), ("m2", ["q8_0-q8_0", "bogus"]),
+                                                          ("config fa_pairs", ["F16-Q8_0"])])
+        self.assertEqual(dropped, [])
         self.assertEqual(pairs, ["f16-f16", "q8_0-q8_0", "f16-q8_0"])
         self.assertEqual(why["q8_0-q8_0"], "m1, m2")
         self.assertEqual(why["f16-q8_0"], "m1, config fa_pairs")
@@ -2270,8 +2271,24 @@ class TFaPairs(unittest.TestCase):
         self.assertEqual(buildopts.run_profile_pairs({"server_point": {"kv": "q8_0"}}), ["q8_0-q8_0"])
         self.assertEqual(buildopts.run_profile_pairs({}), [])
 
+    def test_unknown_type_dropped_with_reason(self):
+        pairs, why, dropped = buildopts.collect_fa_pairs([("cfg", ["q8_0-q8_0", "q3_k-q8_0"])], ["f16", "q8_0"])
+        self.assertEqual(pairs, ["f16-f16", "q8_0-q8_0"])
+        self.assertEqual(len(dropped), 1)
+        self.assertIn("q3_k", dropped[0])
+
+    def test_cmake_fa_types_read_from_the_tree(self):
+        d = tempfile.mkdtemp(dir=os.environ.get("TMPDIR"))
+        os.makedirs(os.path.join(d, "ggml", "cmake"))
+        with open(os.path.join(d, "ggml", "cmake", "common.cmake"), "w") as f:
+            f.write("function(x)\n    set(FA_TYPES q4_0 q8_0 f16 pq2_0m)\nendfunction()\n")
+        self.assertEqual(buildopts.cmake_fa_types(d), ["q4_0", "q8_0", "f16", "pq2_0m"])
+        self.assertIsNone(buildopts.cmake_fa_types(os.path.join(d, "none")))
+        shutil.rmtree(d)
+
     def test_nearest_rule(self):
-        comp = buildopts.compiled_pairs("f16-f16;q8_0-q8_0;q8_0-q4_0")
+        comp = buildopts.compiled_pairs("f16-f16,q8_0-q8_0,q8_0-q4_0")   # the build's own separator is ','
+        self.assertEqual(comp, buildopts.compiled_pairs("f16-f16;q8_0-q8_0;q8_0-q4_0"))
         self.assertEqual(buildopts.nearest_compiled_pair("q8_0-f16", comp), "q8_0-q4_0")   # same K type
         self.assertEqual(buildopts.nearest_compiled_pair("q4_0-q4_0", comp), "f16-f16")    # no same K: f16-f16
         self.assertIsNone(buildopts.compiled_pairs("all"))
@@ -2307,7 +2324,7 @@ class TFaPairs(unittest.TestCase):
         said = []
         s = types.SimpleNamespace(state={"union_build": {"bin_dir": "/fake"}}, cfg={}, ui=types.SimpleNamespace(say=said.append))
         sel = [{"preset": "a", "kv": "q8_0"}, {"preset": "b", "kv": "f16", "kv_v": "q8_0"}]
-        with mock.patch.object(flow.capabilities, "backend_features", return_value={"features": {"FA_QUANTS": "f16-f16;q8_0-q8_0"}}):
+        with mock.patch.object(flow.capabilities, "backend_features", return_value={"features": {"FA_QUANTS": "f16-f16,q8_0-q8_0"}}):
             dropped = []
             out = flow.refuse_uncompiled_pairs(s, sel, dropped)
             self.assertEqual([c["preset"] for c in out], ["a"])
@@ -2315,6 +2332,33 @@ class TFaPairs(unittest.TestCase):
             self.assertTrue(any("nearest compiled pair: f16-f16" in m for m in said))
             s.cfg["fa_pair_policy"] = "warn"
             self.assertEqual(len(flow.refuse_uncompiled_pairs(s, sel, [])), 2)
+            # auto: a foreign build (no union build of ours in the session) only warns
+            s.cfg["fa_pair_policy"] = "auto"
+            s.state = {}
+            with mock.patch.object(flow, "chosen_bin", return_value="/install/bin"):
+                self.assertEqual(len(flow.refuse_uncompiled_pairs(s, sel, [])), 2)
+
+    def test_features_from_system_info_line_and_cmake_cache(self):
+        line = ("system_info: n_threads = 8 (n_threads_batch = 8) / 24 | CUDA : ARCHS = 1200 | USE_GRAPHS = 1 | "
+                "FA_QUANTS = f16-f16,q8_0-q8_0,q4_0-q4_0 | PEER_MAX_BATCH_SIZE = 128 | CPU : SSE3 = 1 | SSSE3 = 1 |")
+        f = capabilities.parse_system_info(line)
+        self.assertEqual(f["FA_QUANTS"], "f16-f16,q8_0-q8_0,q4_0-q4_0")
+        self.assertEqual(f["ARCHS"], "1200")
+        self.assertNotIn("SSE3", f)
+        d = tempfile.mkdtemp(dir=os.environ.get("TMPDIR"))
+        os.makedirs(os.path.join(d, "bin"))
+        with open(os.path.join(d, "CMakeCache.txt"), "w") as fh:
+            fh.write("GGML_CUDA_FA_QUANTS:STRING=f16-f16;Q8_0-Q8_0\n")
+        self.assertEqual(capabilities.cmake_cache_features(os.path.join(d, "bin")), {"FA_QUANTS": "f16-f16,q8_0-q8_0"})
+        shutil.rmtree(d)
+
+    def test_backend_features_registry_then_cache(self):
+        reg = json.dumps({"CPU": {"AVX": "1"}, "CUDA": {"ARCHS": "1200", "FA_QUANTS": "f16-f16,q8_0-q8_0"}})
+        with mock.patch.object(capabilities, "run", return_value=(0, reg + "\n", "")):
+            r = capabilities.backend_features("/x/bin")
+        self.assertEqual((r["source"], r["features"]["FA_QUANTS"]), ("backend registry", "f16-f16,q8_0-q8_0"))
+        with mock.patch.object(capabilities, "run", return_value=(1, "", "boom")):
+            self.assertEqual(capabilities.backend_features("/nonexistent/bin")["source"], "none")
 
 
 if __name__ == "__main__":

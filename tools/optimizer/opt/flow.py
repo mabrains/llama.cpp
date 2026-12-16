@@ -971,13 +971,15 @@ def render_ini(selected, recs, model_paths, layer_b, provenance, sep="@"):
 def refuse_uncompiled_pairs(s, selected, dropped):
     """Apply fa_pair_policy to the approved configurations: a configuration whose K-V pair is not in the union build's
     GGML_CUDA_FA_QUANTS feature is dropped (refuse) or kept with a warning (warn); the message names the nearest
-    compiled pair. Unknown feature (no CUDA backend, build not readable) refuses nothing."""
+    compiled pair. fa_pair_policy auto = refuse for the union build this optimizer made, warn for an existing install. Unknown feature (no CUDA backend, build not readable) refuses nothing."""
     bin_dir = (s.state.get("union_build") or {}).get("bin_dir") or chosen_bin(s)
     try:
         feats = capabilities.backend_features(bin_dir)["features"] if bin_dir else {}
     except Exception:  # noqa: BLE001
         feats = {}
-    policy = s.cfg.get("fa_pair_policy") or "refuse"
+    policy = s.cfg.get("fa_pair_policy") or "auto"
+    if policy == "auto":
+        policy = "refuse" if (s.state.get("union_build") or {}).get("bin_dir") else "warn"
     prof = [(c["preset"], buildopts.pair_of_profile(c)) for c in selected]
     res = buildopts.check_fa_pairs(prof, feats.get("FA_QUANTS"), policy)
     for r in res["refused"] + res["warned"]:
