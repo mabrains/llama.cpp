@@ -56,7 +56,8 @@ def _cause(log_tail):
     return lines[-1][-300:] if lines else ""
 
 
-BUFFER_RE = re.compile(r"(\S+)\s+(\w+) buffer size\s*=\s*([\d.]+) MiB")
+DEVICE_RE = r"(?:CUDA\d+|CUDA_Host|CPU_Mapped|CPU_REPACK|CPU|Vulkan\d+|Vulkan_Host|SYCL\d+|SYCL_Host|OpenCL\d*|OPENVINO\d*|RPC\S*|Metal\w*|ROCm\d+|HIP\d+|MTL\d+)"
+BUFFER_RE = re.compile(r"(?:^|[\s:])(" + DEVICE_RE + r")\s+([A-Za-z_]+(?: [A-Za-z_]+)*?) buffer size\s*=\s*([\d.]+) MiB")
 
 
 def parse_buffers(text):
@@ -277,6 +278,7 @@ def check_model(s, t, bin_dir, caps, prof, lp, out_dir, run_env=None, run_args=N
         attempts = []
         ok = False
         count = [0]
+        bisect_cut = None
 
         def attempt(args, env, how, post, n_cpu_moe=None):
             tag = "%s%s_%s_%d" % (prefix, check, re.sub(r"[^A-Za-z0-9]+", "_", what)[:40], count[0])
@@ -315,13 +317,19 @@ def check_model(s, t, bin_dir, caps, prof, lp, out_dir, run_env=None, run_args=N
                 # refine: the same flags with --n-cpu-moe N instead of --cpu-moe; N = seed (all layers) is the known success
                 nargs = [x for x in args if x != "--cpu-moe"] + ["--n-cpu-moe", "%d"]
                 stop = []
+                cut = []
 
                 def loads(n):
                     r2, o = attempt([x if x != "%d" else str(n) for x in nargs], env, "%s, N=%d" % (how, n), post, n)
                     if r2.get("failure") and not _placement_matters(r2):
                         stop.append(1)
+                        cut.append("N=%d: %s" % (n, attempts[-1]["error"]))
+                        attempts[-1]["bisect_cut_short"] = True
                     return o
                 bisect_ncmoe(seed, lambda n: False if stop else loads(n), known=seed)
+                if cut:
+                    # a non-memory failure (a loader error, ...) ends the search: the smallest success so far stands
+                    bisect_cut = cut[0]
                 break
             if ok or (r.get("failure") and not _placement_matters(r)):
                 break
@@ -331,6 +339,7 @@ def check_model(s, t, bin_dir, caps, prof, lp, out_dir, run_env=None, run_args=N
                     "placement": best_a["placement"] if best_a else None,
                     "mean_len": best_a.get("mean_len") if best_a else None,
                     "note": best_a.get("error") if best_a else None,
+                    "bisect_cut_short": bool(bisect_cut), "bisect_cut_reason": bisect_cut,
                     "error": None if ok else (attempts[-1]["error"] if attempts else "no placement to try")})
     return {"path": t["path"], "ctx": ctx, "checks": res, "ok": all(c["ok"] for c in res)}
 

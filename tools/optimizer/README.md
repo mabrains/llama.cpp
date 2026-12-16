@@ -111,7 +111,7 @@ and keeps layers on the CPU to make room), then for a projector the CPU placemen
 more rungs after the fit ones and before the CPU-only last resort: `--cpu-moe` with `--fit off` (experts on the CPU,
 the rest on the GPU), then `--cpu-moe --no-op-offload`. The first of them that loads is refined: the same flags with
 `--n-cpu-moe N` instead, N bisected below the layer count (`--cpu-moe` is the known success), giving the fewest CPU
-expert layers that load in at most `ceil(log2(layers))+1` extra loads; the verdict names the smallest N and the
+expert layers that load in at most `ceil(log2(layers))+1` extra loads (the middle probes plus one final); the search assumes that more CPU expert layers never need more memory (monotone); a probe that fails for a non-memory reason ends it early (`bisect_cut_short` and `bisect_cut_reason` in the verdict, the smallest success so far stands). The verdict names the smallest N and the
 `--cpu-moe` success stays in the attempt record. If neither loads there is no bisection. A drafter file runs the same
 rungs with the drafter on the GPU, then `--cpu-moe` rungs with it on the CPU (`-ngld 0`). Every attempt records its
 flags and the parsed `<device> <kind> buffer size` lines (model, KV, compute, ...) in the verdict and the store. A loader error is reported once
