@@ -604,4 +604,4 @@ def model_files_of(model):
     names = [base]
     if m:
         names = sorted(f for f in os.listdir(d) if re.match(r"^%s-\d+-of-%s\.gguf$" % (re.escape(m.group(1)), m.group(2)), f))
-    return [{"file": n, "size": os.path.getsize(os.path.join(d, n))} for n in names]
+    return [{"file": n, "bytes": os.path.getsize(os.path.join(d, n))} for n in names]

@@ -942,6 +942,10 @@ class TestModelIdentityAll(unittest.TestCase):
         t, md = qc.st_load(ref)
         self.assertEqual(len(md["model_sha256_all"]), 64)
         self.assertEqual(json.loads(md["model_files"])[0]["sha256"], md["model_sha256"])
+        # the sidecar's entries (file, bytes, sha256) and model_files_of (file, bytes) agree
+        mf = qc.model_files_of(w.model)
+        self.assertEqual(mf, [{"file": f["file"], "bytes": f["bytes"]} for f in json.loads(md["model_files"])])
+        self.assertTrue(all(set(f) == {"file", "bytes"} for f in mf))
         s = score.run_session(w.session_args(ref, os.path.join(w.dir, "s1"), candidates=[("a", REF_ARGS)], allow_unreleased=True))
         self.assertEqual(s["ref"]["model_sha256_all"], md["model_sha256_all"])
         self.assertEqual(s["model_sha256_all"], md["model_sha256_all"])
