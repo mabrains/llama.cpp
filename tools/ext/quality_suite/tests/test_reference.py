@@ -129,6 +129,15 @@ class TestVerify(unittest.TestCase):
             self.assertTrue(ok_edge["leftover_below_tau_unless_cap"])
             self.assertFalse(mut(lambda t: t["leftover"].__setitem__(s, 2e-6))["leftover_below_tau_unless_cap"])
 
+    def test_qs_p_17c_offsets_start_at_zero_and_tail_ids_in_range(self):
+        t = {k: v.copy() for k, v in self.t.items()}
+        t["row_off"] = t["row_off"] + 1
+        self.assertFalse(self.names(t, self.md)["offsets_monotone"])
+        t = {k: v.copy() for k, v in self.t.items()}
+        if len(t["tail_ids"]):
+            t["tail_ids"][0] = 10 ** 6
+            self.assertFalse(self.names(t, self.md)["tail_outside_head"])
+
     def test_qs_p_17b_f32_zero_leftover_draws_nothing(self):
         # a leftover that is 0 in float32 draws no tail samples, and verify accepts it
         t, md, _ = direct_reference(2, "serve", cap=64)

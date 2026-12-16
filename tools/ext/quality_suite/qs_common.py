@@ -312,6 +312,8 @@ def read_request(path):
         for _ in range(n_seq):
             n_tok, n_prompt, conv = struct.unpack_from("<3i", buf, off)
             off += 12
+            if n_tok < 0 or n_tok * 4 > len(buf) - off or not 0 <= n_prompt <= n_tok:
+                raise FormatError("%s: bad sequence (n_tok %d, n_prompt %d)" % (path, n_tok, n_prompt))
             toks = np.frombuffer(buf, "<i4", n_tok, off).copy()
             off += 4 * n_tok
             n_rows = struct.unpack_from("<i", buf, off)[0]
@@ -559,3 +561,33 @@ def write_bytes(path, data):
 def read_bytes(path):
     with open(path, "rb") as f:
         return f.read()
+
+
+SECRET_WORDS = ("TOKEN", "KEY", "SECRET", "PASSWORD", "AUTH")
+RECORD_ENV_PREFIXES = ("LLAMA_EXT_", "GGML_", "LLAMA_ARG_", "CUDA_", "HIP_", "ROCR_", "ZE_", "ONEAPI_", "SYCL_")
+
+
+def secret_name(name):
+    return any(w in name.upper() for w in SECRET_WORDS)
+
+
+def record_env(env):
+    """The part of an environment that goes into store records and keys: the suite's own switches and device pins, never
+    anything that looks like a secret."""
+    return {k: v for k, v in sorted(env.items()) if k.startswith(RECORD_ENV_PREFIXES) and not secret_name(k)}
+
+
+def qsdp_header(path):
+    """(n_vocab, n_rows) of a dump file."""
+    with open(path, "rb") as f:
+        return _header(f.read(24), b"QSDP", path)
+
+
+def model_files_of(model):
+    """Basenames and sizes of the model file, or of all its shards (-0000N-of-0000M.gguf) in the same folder."""
+    d, base = os.path.split(os.path.abspath(model))
+    m = re.match(r"^(.*)-\d+-of-(\d+)\.gguf$", base)
+    names = [base]
+    if m:
+        names = sorted(f for f in os.listdir(d) if re.match(r"^%s-\d+-of-%s\.gguf$" % (re.escape(m.group(1)), m.group(2)), f))
+    return [{"file": n, "size": os.path.getsize(os.path.join(d, n))} for n in names]

@@ -21,7 +21,7 @@ import numpy as np  # noqa: E402
 import qs_common as qc  # noqa: E402
 
 REQUIRED_META = ("format", "compat", "row_semantics", "roles", "mode", "reference_engine", "model_file", "model_sha256",
-                 "model_files", "n_vocab", "vocab_sha256", "build_commit", "projector_sha256", "binary_files", "ref_args",
+                 "model_files", "model_sha256_source", "n_vocab", "vocab_sha256", "build_commit", "projector_sha256", "binary_files", "ref_args",
                  "ref_env", "settings", "generation", "corpus_sha256", "prompts_sha256", "manifest_sha256",
                  "manifest_format", "manifest_seed", "ids", "kinds", "sources", "licences", "n_convs", "ref_key", "created")
 FORMAT = "llama-qsuite-reference-v1"
@@ -124,8 +124,8 @@ def _settings(metadata):
         return {}
 
 
-def verify(tensors, metadata):
-    """Release check 1: [(name, ok, detail)]."""
+def verify(tensors, metadata, allow_unverified_model=False):
+    """Release check 1: [(name, ok, detail)]. The model identity must have been computed from the file."""
     res = []
     ro, to, co = tensors["row_off"], tensors["tail_off"], tensors["conv_off"]
     N = len(tensors["tokens"])
@@ -137,8 +137,10 @@ def verify(tensors, metadata):
 
     def add(name, ok, detail=""):
         res.append((name, bool(ok), detail))
+    src = metadata.get("model_sha256_source")
+    add("model_identity_computed", src == "computed" or allow_unverified_model, "model_sha256_source: %s" % src)
     mono = all(len(x) >= 1 and np.all(np.diff(x) >= 0) for x in (ro, to, co))
-    add("offsets_monotone", mono and ro[-1] == len(tensors["topk_ids"]) and to[-1] == len(tensors["tail_ids"]) and co[-1] == N and len(ro) == N + 1 and len(to) == N + 1,
+    add("offsets_monotone", mono and ro[0] == 0 and to[0] == 0 and co[0] == 0 and ro[-1] == len(tensors["topk_ids"]) and to[-1] == len(tensors["tail_ids"]) and co[-1] == N and len(ro) == N + 1 and len(to) == N + 1,
         "row_off, tail_off and conv_off are non-decreasing and end at the array lengths")
     if not mono:
         return res + [("rest_skipped", False, "offsets are broken")]
@@ -172,9 +174,10 @@ def verify(tensors, metadata):
             ok_left = False
         t0, t1 = int(to[g]), int(to[g + 1])
         want = left > 0 and int(st.get("tail_samples", 8)) > 0
-        if (t1 > t0) != want:
+        if (t1 > t0) != want or (want and t1 - t0 != int(st.get("tail_samples", 8))):
             ok_tail_iff = False
-        if t1 > t0 and np.any(np.isin(tensors["tail_ids"][t0:t1], ids)):
+        if t1 > t0 and (np.any(np.isin(tensors["tail_ids"][t0:t1], ids)) or tensors["tail_ids"][t0:t1].min() < 0
+                        or tensors["tail_ids"][t0:t1].max() >= n_vocab):
             ok_tail_out = False
     for g in np.nonzero((k == 0) & (m > 0))[0]:
         ok_tail_iff = False
@@ -266,16 +269,24 @@ def slim(tensors, keep_roles, **recut):
 # ---------------------------------------------------------------------------------------------------- ref key and runs
 def ref_key(meta):
     st = _settings(meta)
-    parts = [meta["model_sha256"], meta["build_commit"], meta["projector_sha256"], json.loads(meta["ref_args"]),
-             json.loads(meta["ref_env"]), meta["mode"], st.get("tau"), st.get("cap"), st.get("tail_samples"), st.get("seed"),
+    parts = [meta["model_sha256"], meta["build_commit"], meta["projector_sha256"], qc.normalize_args(json.loads(meta["ref_args"])),
+             json.loads(meta["ref_env"]), st.get("limit_per_kind"), meta["mode"], st.get("tau"), st.get("cap"), st.get("tail_samples"), st.get("seed"),
              meta["prompts_sha256"], meta["manifest_sha256"]]
     return hashlib.sha256(json.dumps(parts, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:12]
 
 
-def _env(ref_env):
+def _extras(ref_env):
+    """The variables the suite sets itself: LLAMA_EXT_MODEL_TUNE=0 and the user's --ref-env (no scrubbed prefixes)."""
+    bad = [k for k in (ref_env or {}) if k.startswith(("LLAMA_ARG_", "LLAMA_EXT_", "GGML_")) or qc.secret_name(k)]
+    if bad:
+        raise BuildError("--ref-env may not set %s (the scrub removes them; LLAMA_EXT_MODEL_TUNE is always 0)" % ", ".join(bad), 2)
     e = {"LLAMA_EXT_MODEL_TUNE": "0"}
     e.update(ref_env or {})
-    return qc.scrubbed_env(e)
+    return e
+
+
+def _env(ref_env):
+    return qc.scrubbed_env(_extras(ref_env))
 
 
 def _parse_kv(items):
@@ -296,7 +307,8 @@ def _store(a, cfg, bin_dir, model, argv, env, workload, results, ok, failure, lo
     if a.get("no_store") or not cfg.get("measurements_store"):
         return
     import qs_store
-    qs_store.record(a["work_dir"], cfg, bin_dir, model, argv, env, workload, results, ok=ok, failure=failure, log_path=log)
+    qs_store.record(a["work_dir"], cfg, bin_dir, model, argv, qc.record_env(env), workload, results, ok=ok, failure=failure, log_path=log,
+                    store_mod=a.get("store_mod"), session_cls=a.get("session_cls"))
 
 
 def _run(a, cfg, cmd, env, log, workload, outputs=()):
@@ -304,12 +316,13 @@ def _run(a, cfg, cmd, env, log, workload, outputs=()):
     side = cmd[cmd.index("--qs-out") + 1] + ".json" if "--qs-out" in cmd else None
     ok = rc == 0
     failure = None if ok else "exit %d" % rc
-    if side and os.path.exists(side):
+    if side:
         try:
-            qc.read_sidecar(side)
-        except ValueError as e:
+            ok = qc.read_sidecar(side).get("ok") is not False and ok
+        except (ValueError, OSError) as e:
             ok, failure = False, str(e)
-    _store(a, cfg, os.path.dirname(os.path.abspath(cmd[0])), a["model"], cmd, env, workload, {"exit": rc}, ok, failure, log)
+    out_sha = qc.file_sha256(cmd[cmd.index("--qs-out") + 1]) if side and os.path.exists(cmd[cmd.index("--qs-out") + 1]) else None
+    _store(a, cfg, os.path.dirname(os.path.abspath(cmd[0])), a["model"], cmd, env, workload, {"exit": rc, "out_sha256": out_sha}, ok, failure, log)
     if not ok:
         raise BuildError("%s failed (%s); see %s" % (cmd[1], failure, log), 3 if rc == 3 else 1)
     return qc.read_sidecar(side) if side else {}
@@ -318,6 +331,7 @@ def _run(a, cfg, cmd, env, log, workload, outputs=()):
 def build(a):
     """The build subcommand; `a` is a dict (see main)."""
     cfg = a["cfg"]
+    _extras(a.get("ref_env"))
     ref_args = __import__("shlex").split(a["ref_args"]) if isinstance(a["ref_args"], str) else list(a["ref_args"])
     probs = check_ref_args(ref_args)
     if probs:
@@ -375,6 +389,9 @@ def _build_mode(a, cfg, mode, recs, corpus, corpus_sha, cside, by_id, manifest, 
         side = _run(a, cfg, cmd, env, qsrf + ".log", {"role": "reference", "mode": mode, "label": "reference_%s" % mode})
         nv, rows = qc.read_qsrf(qsrf)
         meta = _meta(a, cfg, mode, recs, corpus_sha, cside, side, by_id, manifest, ref_args, n_ctx, roles_sel)
+        if meta["model_sha256_source"] != "computed" and not a.get("allow_unverified_model"):
+            raise BuildError("the model identity was not computed from the file (source: %s); pass --allow-unverified-model" %
+                             meta["model_sha256_source"], 2)
         tensors, md = assemble(recs, rows, meta)
         n, eq = greedy_consistency(tensors)
         if mode != "serve" or n == eq:
@@ -384,7 +401,7 @@ def _build_mode(a, cfg, mode, recs, corpus, corpus_sha, cside, by_id, manifest, 
     md["ref_key"] = ref_key(md)
     path = os.path.join(out, "ref.%s.safetensors" % mode)
     qc.st_save(path, tensors, md)
-    ver = verify(tensors, md)
+    ver = verify(tensors, md, bool(a.get("allow_unverified_model")))
     sp = _self_project(a, cfg, tensors, md, env, base, common, out, mode)
     ok_ver = all(x[1] for x in ver)
     comp = {"ref_key": md["ref_key"], "file_sha256": qc.file_sha256(path), "metadata": {k: v for k, v in md.items() if k != "ids"},
@@ -415,15 +432,15 @@ def _meta(a, cfg, mode, recs, corpus_sha, cside, side, by_id, manifest, ref_args
     eff.update({"tau": cfg["qsuite_tau"], "cap": cfg["qsuite_cap"], "tail_samples": cfg["qsuite_tail_samples"],
                 "seed": cfg["qsuite_seed"], "qs_roles": roles_sel, "smoke_stride": cfg["qsuite_smoke_stride"]})
     eff["n_ctx"] = eff.get("n_ctx") or n_ctx
+    eff["limit_per_kind"] = a.get("limit_per_kind")
     cuda = {k: v for k, v in (side.get("env") or {}).items() if k.startswith("CUDA_")}
-    ref_env = dict(a.get("ref_env") or {})
-    ref_env.update({"LLAMA_EXT_MODEL_TUNE": "0"})
+    ref_env = _extras(a.get("ref_env"))          # exactly what ran
     ref_env.update(cuda)
     srcs = [by_id[r["id"]].get("repo", "") for r in recs]
     lic = {by_id[r["id"]].get("repo", ""): manifest["repos"].get(by_id[r["id"]].get("repo", ""), {}).get("license", "") for r in recs}
     return {"mode": mode, "reference_engine": "llama.cpp llama-qsuite (%s)" % side.get("build_commit", ""),
             "model_file": side.get("model_file"), "model_sha256": side.get("model_sha256"),
-            "model_files": side.get("model_files", []), "n_vocab": side.get("n_vocab"), "vocab_sha256": side.get("vocab_sha256"),
+            "model_files": qc.model_files_of(a["model"]), "model_sha256_source": side.get("model_sha256_source", "unknown"), "n_vocab": side.get("n_vocab"), "vocab_sha256": side.get("vocab_sha256"),
             "build_commit": side.get("build_commit"), "projector_sha256": side.get("projector_sha256"),
             "binary_files": side.get("binary_files", []), "ref_args": ref_args, "ref_env": ref_env, "settings": eff,
             "generation": cside.get("generation", {}), "corpus_sha256": corpus_sha, "prompts_sha256": prompts_sha,
@@ -461,9 +478,14 @@ def bias_check(a):
     tensors, meta = qc.st_load(a["ref"])
     st = _settings(meta)
     mode = meta["mode"]
+    if meta.get("model_sha256_source") != "computed" and not a.get("allow_unverified_model"):
+        raise BuildError("the reference's model identity was not computed from the file; pass --allow-unverified-model", 2)
     n_ctx = int(st["n_ctx"])
     ref_args = qc.set_arg(json.loads(meta["ref_args"]), "-c", n_ctx)
     cand_args = qc.set_arg(__import__("shlex").split(a["cand_args"]), "-c", n_ctx)
+    cenv = _parse_kv(a.get("cand_env"))
+    if [k for k in cenv if k.startswith("LLAMA_ARG_") or qc.secret_name(k)]:
+        raise BuildError("--cand-env may not set LLAMA_ARG_* or secret-looking names", 2)
     for nm, args_ in (("reference", ref_args), ("candidate", cand_args)):
         pr = check_ref_args(args_)
         if pr:
@@ -481,8 +503,8 @@ def bias_check(a):
     qc.write_request(req, seqs, int(meta["n_vocab"]), meta["vocab_sha256"], mode == "serve")
     dumps = []
     try:
-        for nm, args_, extra in (("ref", ref_args, {}), ("cand", cand_args, _parse_kv(a.get("cand_env")))):
-            env = _env(json.loads(meta["ref_env"]) if nm == "ref" else extra) if nm == "ref" else qc.scrubbed_env(extra)
+        for nm, args_, extra in (("ref", ref_args, {}), ("cand", cand_args, cenv)):
+            env = qc.scrubbed_env(json.loads(meta["ref_env"]) if nm == "ref" else extra)
             d = os.path.join(out, "dump.%s.bin" % nm)
             dumps.append(d)
             cmd = [a["projector"], "dump", "--qs-request", req, "--qs-out", d, "--qs-mode", mode, "-m", a["model"]] + [str(x) for x in args_]
@@ -521,6 +543,7 @@ def build_parser():
     p.add_argument("--out-dir", required=True)
     p.add_argument("--mode", default="both", choices=["serve", "batch", "both"])
     p.add_argument("--limit-per-kind", type=int)
+    p.add_argument("--allow-unverified-model", action="store_true")
     p.add_argument("--no-store", action="store_true")
     p = sub.add_parser("request")
     p.add_argument("--ref", required=True)
@@ -530,14 +553,15 @@ def build_parser():
     p.add_argument("--max-rows", type=int)
     p = sub.add_parser("verify")
     p.add_argument("--ref", required=True)
+    p.add_argument("--allow-unverified-model", action="store_true")
     p.add_argument("--json")
     p = sub.add_parser("bias-check")
     p.add_argument("--ref", required=True)
     p.add_argument("--projector", required=True)
     p.add_argument("--model", required=True)
-    p.add_argument("--ref-args")
     p.add_argument("--cand-args", required=True)
     p.add_argument("--cand-env", action="append")
+    p.add_argument("--allow-unverified-model", action="store_true")
     p.add_argument("--work-dir", required=True)
     p.add_argument("--config")
     p.add_argument("--out-dir", required=True)
@@ -577,7 +601,7 @@ def main(argv=None):
             return 0
         if a.cmd == "verify":
             tensors, meta = qc.st_load(a.ref)
-            res = verify(tensors, meta)
+            res = verify(tensors, meta, a.allow_unverified_model)
             for n, ok, d in res:
                 print("VERIFY %s %s %s" % (n, "PASS" if ok else "FAIL", d))
             if a.json:
@@ -586,7 +610,7 @@ def main(argv=None):
             return 0 if all(r[1] for r in res) else 1
         if a.cmd == "bias-check":
             d = vars(a).copy()
-            d.update(cfg=qc.load_config(a.config), ref_args=None)
+            d.update(cfg=qc.load_config(a.config))
             r = bias_check(d)
             print("BIAS release=%s bias_hat=%.3g bias_bucket=%.3g" % (r["release"], r["bias_hat"][0], r["bias_bucket"][0]))
             return 0 if r["release"] else 1
@@ -595,7 +619,12 @@ def main(argv=None):
                 print("slim: re-cutting is refused; build the reference again", file=sys.stderr)
                 return 2
             tensors, meta = qc.st_load(a.ref)
-            qc.st_save(a.out, slim(tensors, [int(x) for x in a.roles.split(",")]), meta)
+            roles_kept = [int(x) for x in a.roles.split(",")]
+            st = _settings(meta)
+            st["qs_roles"] = roles_kept
+            meta = dict(meta, settings=_enc(st), slimmed_from=meta.get("ref_key", ""))
+            meta["ref_key"] = hashlib.sha256((meta["slimmed_from"] + "|" + ",".join(map(str, roles_kept))).encode()).hexdigest()[:12]
+            qc.st_save(a.out, slim(tensors, roles_kept), meta)
             return 0
     except BuildError as e:
         print("%s: %s" % (a.cmd, e), file=sys.stderr)

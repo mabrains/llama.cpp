@@ -77,7 +77,7 @@ def main():
     proj = hashlib.sha256((exe_sha + json.dumps(bins)).encode()).hexdigest()
     env = {k: v for k, v in os.environ.items() if k.startswith(("LLAMA_", "GGML_", "CUDA_", "OMP_"))
            and not any(w in k for w in ("TOKEN", "KEY", "SECRET", "PASSWORD"))}
-    side.update({"env": env, "model_file": os.path.basename(model), "model_sha256": qc.file_sha256(model),
+    side.update({"env": env, "model_file": os.path.basename(model), "model_sha256": qc.file_sha256(model), "model_sha256_source": os.environ.get("FAKE_MODEL_SOURCE", "computed"),
                  "model_files": [{"file": os.path.basename(model), "size": os.path.getsize(model)}], "n_vocab": V,
                  "vocab_sha256": VOCAB_SHA, "build_commit": "fake0000", "build_number": 0, "projector_sha256": proj,
                  "binary_files": bins, "devices": [], "devices_used": [val.get("-dev")], "split_mode": val.get("-sm", "layer"),
@@ -126,9 +126,9 @@ def main():
             for pos in qc.rows_for_mode(r, qmode, roles):
                 lp, top1 = qc.log_softmax(lg(ids[:pos + 1]))
                 head = qc.head_cut(lp, tau, cap)
-                Lp = float(np.float32(qc.tail_mass(lp, head)))
-                tail = qc.tail_sample(lp, head, Lp, m, seed, c, pos) if Lp > 0 else np.zeros(0, np.int32)
-                rows.append({"seq_index": c, "pos": pos, "leftover": Lp, "target_lp": float(np.float32(lp[ids[pos + 1]])), "top1": top1,
+                Lp = qc.tail_mass(lp, head)
+                tail = qc.tail_sample(lp, head, Lp, m, seed, c, pos) if np.float32(Lp) > 0 else np.zeros(0, np.int32)
+                rows.append({"seq_index": c, "pos": pos, "leftover": float(np.float32(Lp)), "target_lp": float(np.float32(lp[ids[pos + 1]])), "top1": top1,
                              "head_ids": head, "head_lp": lp[head].astype(np.float32), "tail_ids": tail,
                              "tail_lp": lp[tail].astype(np.float32)})
         qc.write_qsrf(out, V, rows)

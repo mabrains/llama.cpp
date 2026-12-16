@@ -100,9 +100,9 @@ def direct_reference(n_convs=4, mode="serve", cap=8, tail=8, seed=0, tau=1e-6, p
         for pos in qc.rows_for_mode(r, mode, sel):
             lp, top1 = qc.log_softmax(fp.logits_of(r["ids"][:pos + 1], perturb, 0, 512, 1.0))
             head = qc.head_cut(lp, tau, cap)
-            Lp = float(np.float32(qc.tail_mass(lp, head)))
-            tl = qc.tail_sample(lp, head, Lp, tail, seed, c, pos) if Lp > 0 else np.zeros(0, np.int32)
-            rows.append({"seq_index": c, "pos": pos, "leftover": Lp, "target_lp": float(np.float32(lp[r["ids"][pos + 1]])), "top1": top1,
+            Lp = qc.tail_mass(lp, head)
+            tl = qc.tail_sample(lp, head, Lp, tail, seed, c, pos) if np.float32(Lp) > 0 else np.zeros(0, np.int32)
+            rows.append({"seq_index": c, "pos": pos, "leftover": float(np.float32(Lp)), "target_lp": float(np.float32(lp[r["ids"][pos + 1]])), "top1": top1,
                          "head_ids": head, "head_lp": lp[head].astype(np.float32), "tail_ids": tl, "tail_lp": lp[tl].astype(np.float32)})
     meta = dummy_meta(mode, cap, tail, seed, tau, len(recs))
     tensors, md = br.assemble(recs, rows, meta)
@@ -112,7 +112,7 @@ def direct_reference(n_convs=4, mode="serve", cap=8, tail=8, seed=0, tau=1e-6, p
 
 def dummy_meta(mode, cap, tail, seed, tau, n):
     sha = "a" * 64
-    return {"mode": mode, "reference_engine": "fake", "model_file": "m.gguf", "model_sha256": sha, "model_files": [],
+    return {"mode": mode, "reference_engine": "fake", "model_file": "m.gguf", "model_sha256": sha, "model_files": [], "model_sha256_source": "computed",
             "n_vocab": fp.V, "vocab_sha256": fp.VOCAB_SHA, "build_commit": "fake", "projector_sha256": sha, "binary_files": [],
             "ref_args": REF_ARGS.split(), "ref_env": {}, "settings": {"tau": tau, "cap": cap, "tail_samples": tail, "seed": seed,
                                                                       "n_ctx": 4096, "qs_roles": [1] if mode == "serve" else [1, 2],

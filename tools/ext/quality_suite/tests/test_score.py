@@ -2,11 +2,12 @@
 # Adapted from Basalt tools/quality_suite/test_score.py (https://github.com/jesdga95/basalt, commit 8ae27925).
 # Copyright (c) 2026 Jesús Gulfo. MIT License; the full text is in LICENSE-basalt in this directory.
 # Changes for llama.cpp: tests of the scorer, the gates, the sessions, the bias check and the store records on synthetic data. The changes are under the llama.cpp licence (MIT, the ggml authors).
+import json
 import math
 import os
 import unittest
 
-from helpers import REF_ARGS, World, br, fp, np, qc, run_cli, score
+from helpers import REF_ARGS, World, br, direct_reference, fp, np, qc, run_cli, score, tmpdir
 
 
 def joined(conv, k, m, rh, rt, Lp, rtgt, rtop1, th, tt, Lq, ttgt, ttop1, n_convs, role=None, cap=None):
@@ -414,6 +415,88 @@ class TestWorld(unittest.TestCase):
         return ["session", "--ref", self.ref, "--projector", self.w.projector, "--model", self.w.model, "--work-dir", self.w.work,
                 "--config", self.w.config, "--out-dir", out] + list(extra)
 
+    def test_qs_p_34b_reference_env_applies_to_control(self):
+        w = World(n_prompts=4)
+        rc, out, text = w.build("serve", "ref_env", env={"FAKE_SKEW": "1.5"})
+        self.assertEqual(rc, 0, text)
+        ref = os.path.join(out, "ref.serve.safetensors")
+        env = qc.jload(os.path.join(out, "ref.serve.safetensors.json"))["metadata"]["ref_env"]
+        self.assertEqual(json.loads(env), {"LLAMA_EXT_MODEL_TUNE": "0", "FAKE_SKEW": "1.5"})
+        so = os.path.join(w.dir, "s")
+        # candidates bring their own environment
+        cenv = {"same": {"FAKE_SKEW": "1.5"}}
+        score.run_session(w.session_args(ref, so, candidates=[("same", REF_ARGS)], allow_unreleased=True, candidate_envs=cenv))
+        rc, text, _ = run_cli(score, ["gate", "--session", os.path.join(so, "session.json"), "--json", os.path.join(so, "g.json")])
+        g = qc.jload(os.path.join(so, "g.json"))
+        self.assertFalse(g["reference_stale"], g["stats"])
+        self.assertEqual(g["stats"]["control_start"]["kld"], 0.0)
+        self.assertEqual(rc, 0, (text, g["candidates"], g["stats"]))
+
+    def test_qs_p_34c_env_refusals_and_identity(self):
+        w = World(n_prompts=2)
+        for bad in ("LLAMA_ARG_THREADS=3", "GGML_CUDA_X=1", "LLAMA_EXT_MODEL_TUNE=1", "MY_TOKEN=abc"):
+            rc, _, _ = w.build("serve", "bad_env", env=dict([bad.split("=")]))
+            self.assertEqual(rc, 2, bad)
+        with self.assertRaises(score.SessionError):
+            score.plan_session(qc.st_load(self.ref), self.w.session_args(self.ref, "x", candidates=[("a", REF_ARGS)],
+                                                                         candidate_envs={"a": {"LLAMA_ARG_THREADS": "3"}}))
+        for nm in ("control_start", "noise_x", "a/b", "dup"):
+            cands = [("dup", REF_ARGS), ("dup", REF_ARGS)] if nm == "dup" else [(nm, REF_ARGS)]
+            with self.assertRaises(score.SessionError):
+                score.plan_session(qc.st_load(self.ref), self.w.session_args(self.ref, "x", candidates=cands))
+        with self.assertRaises(score.SessionError):
+            score.plan_session(qc.st_load(self.ref), self.w.session_args(self.ref, "x", candidates=[("a", REF_ARGS)], expect_identical=["zz"]))
+        # a model identity that was not computed is refused unless allowed
+        os.environ["FAKE_MODEL_SOURCE"] = "given"
+        try:
+            rc, _, _ = w.build("serve", "given")
+            self.assertEqual(rc, 2)
+            rc, out, _ = w.build("serve", "given", extra=["--allow-unverified-model"])
+            self.assertEqual(rc, 0)
+        finally:
+            os.environ.pop("FAKE_MODEL_SOURCE")
+        gref = os.path.join(out, "ref.serve.safetensors")
+        self.assertEqual(run_cli(br, ["verify", "--ref", gref])[0], 1)
+        self.assertEqual(run_cli(br, ["verify", "--ref", gref, "--allow-unverified-model"])[0], 0)
+        t = self.run_project("same_given")
+        self.assertEqual(run_cli(score, ["score", "--ref", gref, "--test", t])[0], 2)
+
+    def test_qs_p_41b_session_store_records_scores_and_allowlisted_env(self):
+        class FakeStore:
+            events = []
+
+            @staticmethod
+            def init(s):
+                pass
+
+            @staticmethod
+            def event(*a, **k):
+                FakeStore.events.append(a)
+                return {"id": "id%d" % len(FakeStore.events)}
+
+        class FakeSession:
+            def __init__(self, work, cfg, ui):
+                pass
+        os.environ["SOME_API_KEY"] = "sekret"
+        try:
+            cfg = dict(self.w.cfg, measurements_store=os.path.join(self.w.dir, "m.jsonl"))
+            a = self.w.session_args(self.ref, os.path.join(self.w.dir, "s41"), candidates=[("a", REF_ARGS)], allow_unreleased=True,
+                                    no_store=False, cfg=cfg, store_mod=FakeStore, session_cls=FakeSession)
+            s = score.run_session(a)
+        finally:
+            os.environ.pop("SOME_API_KEY")
+        self.assertEqual(len(FakeStore.events), len(s["runs"]))
+        self.assertEqual(s["store_records"], ["id%d" % i for i in range(1, len(s["runs"]) + 1)])
+        by = {e[5]["label"]: e for e in FakeStore.events}
+        for e in FakeStore.events:
+            self.assertTrue(all(k.startswith(qc.RECORD_ENV_PREFIXES) for k in e[4]), e[4])
+            self.assertNotIn("PATH", e[4])
+            self.assertFalse(any("KEY" in k for k in e[4]))
+            self.assertEqual(e[4].get("LLAMA_EXT_MODEL_TUNE", "0") if e[5]["role"] != "candidate" else "0", "0")
+        self.assertIn("kld", by["a"][6])
+        self.assertIn("dkld", by["a"][6])
+        self.assertIn("kld", by["control_start"][6])
+
     def test_qs_p_37_session_cli(self):
         out = os.path.join(self.w.dir, "s37")
         cands = ["--candidate", "same=%s" % REF_ARGS, "--candidate", "lossy=%s" % REF_ARGS, "--candidate-env", "lossy:FAKE_PERTURB=0.3"]
@@ -491,7 +574,7 @@ class TestWorld(unittest.TestCase):
 class TestBias(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.w = World(n_prompts=40, config={"qsuite_max_new": {"chat": 60, "code": 60}, "qsuite_tail_samples": 128, "qsuite_smoke_stride": 1})
+        cls.w = World(n_prompts=40, config={"qsuite_max_new": {"chat": 60, "code": 60}, "qsuite_smoke_stride": 1})
         rc, cls.out, text = cls.w.build("serve", "ref")
         assert rc == 0, text
         cls.ref = os.path.join(cls.out, "ref.serve.safetensors")
@@ -513,6 +596,9 @@ class TestBias(unittest.TestCase):
         self.assertTrue(j["release"])
         self.assertLess(j["bias_bucket"][0], 0)                                   # Basalt's estimator is low on cap-hit rows
         self.assertLess(abs(j["bias_hat"][0]), abs(j["bias_bucket"][0]) / 3)       # the correction removes most of it
+        self.assertLessEqual(abs(j["bias_hat"][0]), j["bias_limit"])               # noise only: within 10% KLD + 3 SE(tail samples), at 8 samples
+        self.assertGreater(j["se_tail"], 0)
+        self.assertEqual(qc.st_load(self.ref)[1]["settings"].count('"tail_samples":8'), 1)
         self.assertEqual(j["ref_matches_dump"]["mismatched"], 0)
         self.assertGreater(j["ref_matches_dump"]["matched"], 100)
         self.assertEqual(sorted(j["caps"]), ["1024", "256", "4096", "64"])
@@ -595,6 +681,72 @@ class TestBias(unittest.TestCase):
         r2 = score.bias((bad, md), req, dumps["ref"], dumps["cand"], self.w.cfg)
         self.assertFalse(r2["release"])
         self.assertGreater(r2["ref_matches_dump"]["mismatched"], 0)
+
+
+class TestInjectedBias(unittest.TestCase):
+    def test_qs_p_24b_real_bias_fails_release(self):
+        # no tail samples: K_hat is Basalt's low-biased K_b, a real bias that the allowance must not hide
+        w = World(n_prompts=40, config={"qsuite_max_new": {"chat": 60, "code": 60}, "qsuite_tail_samples": 0, "qsuite_smoke_stride": 1})
+        rc, out, text = w.build("serve", "ref")
+        self.assertEqual(rc, 0, text)
+        ref = os.path.join(out, "ref.serve.safetensors")
+        bo = os.path.join(w.dir, "bb")
+        rc, _, _ = run_cli(br, ["bias-check", "--ref", ref, "--projector", w.projector, "--model", w.model, "--cand-args", REF_ARGS,
+                                "--cand-env", "FAKE_PERTURB=0.5", "--work-dir", w.work, "--config", w.config, "--out-dir", bo, "--no-store"])
+        self.assertEqual(rc, 1)
+        j = qc.jload(os.path.join(bo, "bias.json"))
+        self.assertFalse(j["release"])
+        self.assertGreater(abs(j["bias_hat"][0]), j["bias_limit"])
+        self.assertTrue(any("exceeds" in r for r in j["reasons"]))
+
+    def test_qs_p_24c_double_leftover_redraw(self):
+        # the tail draw uses the double leftover; a float32 leftover gives a different draw for some rows
+        rng = np.random.default_rng(3)
+        V, cap, m = 20000, 4, 8
+        lp = np.log(rng.dirichlet(np.full(V, 50.0)))
+        head = qc.head_cut(lp, 1e-6, cap)
+        Lp = qc.tail_mass(lp, head)
+        hit = None
+        for pos in range(40000):
+            a = qc.tail_sample(lp, head, Lp, m, 0, 0, pos)
+            b = qc.tail_sample(lp, head, float(np.float32(Lp)), m, 0, 0, pos)
+            if not np.array_equal(a, b):
+                hit = pos
+                break
+        self.assertIsNotNone(hit, "no row where the float32 leftover changes the draw")
+        # a reference row built with the double leftover is a match in the bias check
+        lq = lp + rng.normal(scale=0.5, size=V)
+        lq -= np.log(np.exp(lq).sum())
+        ids = [fp.BOS] + [3] * hit + [4]
+        rec = {"id": "x", "kind": "chat", "ids": ids, "n_prompt": hit + 1, "bos": 1, "stop": "cap"}
+        tail = qc.tail_sample(lp, head, Lp, m, 0, 0, hit)
+        row = {"seq_index": 0, "pos": hit, "leftover": float(np.float32(Lp)), "target_lp": float(np.float32(lp[4])), "top1": int(np.argmax(lp)),
+               "head_ids": head, "head_lp": lp[head].astype(np.float32), "tail_ids": tail, "tail_lp": lp[tail].astype(np.float32)}
+        meta = {"mode": "serve", "n_vocab": V, "settings": {"tau": 1e-6, "cap": cap, "tail_samples": m, "seed": 0}}
+        t, md = br.assemble([rec], [row], meta)
+        seqs = br.make_request(t, md, "full", "assistant")
+        d = tmpdir()
+        req = os.path.join(d, "q.bin")
+        qc.write_request(req, seqs, V, "a" * 64, True)
+        qc.write_qsdp(os.path.join(d, "p.bin"), V, [(0, hit, lp.astype(np.float32))])
+        qc.write_qsdp(os.path.join(d, "q.dump"), V, [(0, hit, lq.astype(np.float32))])
+        res = score.bias((t, md), req, os.path.join(d, "p.bin"), os.path.join(d, "q.dump"), qc.load_config(None))
+        self.assertEqual(res["ref_matches_dump"]["mismatched"], 0)
+        self.assertEqual(res["ref_matches_dump"]["matched"], 1)
+
+    def test_qs_p_24d_short_or_wrong_dump_fails_loudly(self):
+        t, md, _ = direct_reference(3, "serve")
+        seqs = br.make_request(t, md, "full", "assistant")
+        d = tmpdir()
+        req = os.path.join(d, "q.bin")
+        qc.write_request(req, seqs, fp.V, fp.VOCAB_SHA, True)
+        rows = [(i, pos, np.zeros(fp.V, np.float32)) for i, s in enumerate(seqs) for pos, _, _ in s["rows"]]
+        qc.write_qsdp(os.path.join(d, "full.bin"), fp.V, rows)
+        qc.write_qsdp(os.path.join(d, "short.bin"), fp.V, rows[:3])
+        qc.write_qsdp(os.path.join(d, "vocab.bin"), fp.V + 1, [(i, p, np.zeros(fp.V + 1, np.float32)) for i, p, _ in rows])
+        for bad in ("short.bin", "vocab.bin"):
+            with self.assertRaises(score.SessionError):
+                score.bias((t, md), req, os.path.join(d, "full.bin"), os.path.join(d, bad), qc.load_config(None))
 
 
 class TestStore(unittest.TestCase):

@@ -13,6 +13,7 @@ import argparse
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import time
@@ -33,6 +34,14 @@ class SessionError(Exception):
 
 
 # ---------------------------------------------------------------------------------------------------- loading
+def model_identity_check(meta, allow=False):
+    """Refuse a reference whose model identity was not computed from the file, unless explicitly allowed."""
+    src = meta.get("model_sha256_source")
+    if src != "computed" and not allow:
+        raise SessionError("the reference's model identity was not computed from the file (source: %s); "
+                           "pass --allow-unverified-model to accept it" % src)
+
+
 def load_ref(path):
     return qc.st_load(path)
 
@@ -91,6 +100,8 @@ def load_test(ref, test_path):
             g = int(conv_off[c]) + pos
             a, b = int(ro[g]), int(ro[g + 1])
             t0, t1 = int(to[g]), int(to[g + 1])
+            if len(head) < 1 or not np.array_equal(s["tokens"], tensors["tokens"][int(conv_off[c]):int(conv_off[c + 1])]):
+                raise SessionError("%s: request conversation %d does not match the reference" % (req_path, c))
             if b - a != len(head) or not np.array_equal(tensors["topk_ids"][a:b], head) or \
                not np.array_equal(tensors["tail_ids"][t0:t1], tail):
                 raise SessionError("%s: request row (conv %d, pos %d) is not a row of this reference" % (req_path, c, pos))
@@ -396,12 +407,18 @@ def bias(ref, req, dump_ref, dump_cand, cfg=None, caps=(64, 256, 1024, 4096)):
     tau, cap, m_ = float(st.get("tau", cfg["qsuite_tau"])), int(st.get("cap", cfg["qsuite_cap"])), int(st.get("tail_samples", cfg["qsuite_tail_samples"]))
     seed = int(st.get("seed", 0))
     conv_off, ro, to = tensors["conv_off"], tensors["row_off"], tensors["tail_off"]
-    rows = [(s["conv_index"], pos, head, tail) for s in req["seqs"] for pos, head, tail in s["rows"]]
-    kl, khat, kb, convs = [], [], [], []
+    rows = [(si, s["conv_index"], pos, head, tail) for si, s in enumerate(req["seqs"]) for pos, head, tail in s["rows"]]
+    for nm, d in (("reference", dump_ref), ("candidate", dump_cand)):
+        nv, nr = qc.qsdp_header(d)
+        if nv != int(meta["n_vocab"]):
+            raise SessionError("bias: the %s dump has n_vocab %d, the reference %s" % (nm, nv, meta["n_vocab"]))
+        if nr != len(rows):
+            raise SessionError("bias: the %s dump has %d rows, the request %d" % (nm, nr, len(rows)))
+    kl, khat, kb, convs, tvar = [], [], [], [], []
     capk = {c: [] for c in caps}
     match = {"matched": 0, "boundary": 0, "mismatched": 0}
-    for (seq, pos, lg_p), (_, pos2, lg_q), (c, rpos, head, tail) in zip(qc.iter_qsdp(dump_ref), qc.iter_qsdp(dump_cand), rows):
-        if pos != rpos or pos2 != rpos:
+    for (seq, pos, lg_p), (seq2, pos2, lg_q), (si, c, rpos, head, tail) in zip(qc.iter_qsdp(dump_ref), qc.iter_qsdp(dump_cand), rows):
+        if pos != rpos or pos2 != rpos or seq != si or seq2 != si:
             raise SessionError("bias: dump rows do not follow the request")
         lp_p, top_p = qc.log_softmax(lg_p)
         lp_q, _ = qc.log_softmax(lg_q)
@@ -410,7 +427,8 @@ def bias(ref, req, dump_ref, dump_cand, cfg=None, caps=(64, 256, 1024, 4096)):
         t0, t1 = int(to[g]), int(to[g + 1])
         h2 = qc.head_cut(lp_p, tau, cap)
         Lp2 = qc.tail_mass(lp_p, h2)
-        tail2 = qc.tail_sample(lp_p, h2, float(np.float32(Lp2)), m_, seed, c, pos)
+        # the draw uses the double leftover, and only when its float32 value is > 0 (as the projector does)
+        tail2 = qc.tail_sample(lp_p, h2, Lp2, m_, seed, c, pos) if np.float32(Lp2) > 0 else np.zeros(0, np.int32)
         sid, slp = tensors["topk_ids"][a:b], tensors["topk_lp"][a:b]
         same_ids = len(sid) == len(h2) and (np.array_equal(sid, h2) or np.array_equal(np.sort(sid), np.sort(h2)))   # a tie only reorders
         ok = bool(same_ids and np.max(np.abs(lp_p[sid] - slp.astype(np.float64))) <= 1e-6
@@ -430,9 +448,12 @@ def bias(ref, req, dump_ref, dump_cand, cfg=None, caps=(64, 256, 1024, 4096)):
         Lp = float(tensors["leftover"][g])
         p = np.exp(slp.astype(np.float64))
         Kb = float(np.sum(p * (slp.astype(np.float64) - lq_h))) + (Lp * (math.log(Lp) - math.log(Lq)) if Lp > 0 else 0.0)
-        tr = 0.0
+        tr, tv = 0.0, 0.0
         if Lp > 0 and len(tail):
-            tr = Lp * float(np.mean((tensors["tail_lp"][t0:t1].astype(np.float64) - math.log(Lp)) - (lp_q[tail] - math.log(Lq))))
+            terms = (tensors["tail_lp"][t0:t1].astype(np.float64) - math.log(Lp)) - (lp_q[tail] - math.log(Lq))
+            tr = Lp * float(np.mean(terms))
+            tv = Lp * Lp * (float(np.var(terms, ddof=1)) / len(terms) if len(terms) > 1 else float(terms[0]) ** 2)
+        tvar.append(tv)
         full = _kl_full(lp_p, lp_q)
         kl.append(full)
         kb.append(Kb)
@@ -463,18 +484,18 @@ def bias(ref, req, dump_ref, dump_cand, cfg=None, caps=(64, 256, 1024, 4096)):
     if kfull[0] <= k_se * kfull[1]:
         release = False
         reasons.append("too close to measure bias: the candidate's KL is not above %g SE" % k_se)
-    if abs(b_hat[0]) > cfg["qsuite_bias_frac"] * kfull[1]:
+    # (rev 1.2, coordinator decision after P5-T17 review S5): the allowance covers the tail-sample noise of the estimate
+    se_tail = math.sqrt(float(np.sum(tvar))) / max(len(tvar), 1)
+    limit = cfg["qsuite_bias_frac"] * kfull[0] + 3.0 * se_tail
+    if abs(b_hat[0]) > limit:
         release = False
-        reasons.append("|bias| %.3g exceeds %g x SE(KL_full) %.3g" % (b_hat[0], cfg["qsuite_bias_frac"], kfull[1]))
-    if abs(b_hat[0]) > k_se * b_hat[1]:
-        release = False
-        reasons.append("|bias| %.3g exceeds %g x SE(bias) %.3g" % (b_hat[0], k_se, b_hat[1]))
+        reasons.append("|bias| %.3g exceeds %g x KLD + 3 x SE(tail samples) = %.3g" % (b_hat[0], cfg["qsuite_bias_frac"], limit))
     if match["mismatched"]:
         release = False
         reasons.append("%d stored rows do not match the reference dump" % match["mismatched"])
     return {"rows": int(len(kl)), "convs": int(len(np.unique(convs))), "kl_full_mean": list(kfull),
             "kld_bucket_mean": list(boot(kb)), "kld_hat_mean": list(boot(khat)), "bias_bucket": list(b_buck),
-            "bias_hat": list(b_hat), "caps": {str(c): list(boot(np.array(v))) for c, v in capk.items()},
+            "bias_hat": list(b_hat), "se_tail": se_tail, "bias_limit": limit, "caps": {str(c): list(boot(np.array(v))) for c, v in capk.items()},
             "ref_matches_dump": match, "release": bool(release), "reasons": reasons}
 
 
@@ -508,7 +529,8 @@ def rank_check(session_scores, kld_results, k_se=2.0):
                 pr = {"diff": session_scores["scores"][a] - session_scores["scores"][b], "se": se}
             ta, tb = kld_results[a], kld_results[b]
             t_diff = ta["kld_mean"] - tb["kld_mean"]
-            t_se = math.hypot(ta["kld_mean_err"], tb["kld_mean_err"])
+            t_se = math.hypot(ta["kld_mean_err"] if ta["kld_mean_err"] is not None else math.inf,
+                              tb["kld_mean_err"] if tb["kld_mean_err"] is not None else math.inf)
             so, to = _order(pr["diff"], pr["se"], k_se), _order(t_diff, t_se, k_se)
             dis = so != "none" and to != "none" and so != to
             bad += dis
@@ -557,7 +579,21 @@ def plan_session(ref, args):
     n_ctx = int(st["n_ctx"])
     control = qc.set_arg(json.loads(meta["ref_args"]), "-c", n_ctx)
     cbin = args.get("control_bin") or args["projector"]
-    base_env = {"LLAMA_EXT_MODEL_TUNE": "0"}
+    base_env = dict(json.loads(meta["ref_env"]))      # the reference's recorded environment (it holds LLAMA_EXT_MODEL_TUNE=0)
+    names = [nm for nm, _ in args.get("candidates", [])]
+    reserved = {"control_start", "control_end"}
+    for nm in names:
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", nm) or nm in reserved or nm.startswith("noise_"):
+            raise SessionError("candidate name %r is not allowed" % nm)
+    if len(set(names)) != len(names):
+        raise SessionError("duplicate candidate names")
+    for nm in args.get("expect_identical", []):
+        if nm not in names:
+            raise SessionError("--expect-identical names an unknown candidate: %s" % nm)
+    for nm, env in args.get("candidate_envs", {}).items():
+        bad = [k for k in env if k.startswith("LLAMA_ARG_") or qc.secret_name(k)]
+        if bad:
+            raise SessionError("candidate %s: environment %s is refused" % (nm, ", ".join(bad)))
     plan = [{"name": "control_start", "role": "control_start", "bin": cbin, "args": control, "env": dict(base_env)}]
     for nm, a in noise_variants(control, cfg):
         plan.append({"name": nm, "role": "noise", "bin": cbin, "args": a, "env": dict(base_env)})
@@ -588,6 +624,10 @@ def run_session(args):
     cfg = args["cfg"]
     ref = _ref_pair(args["ref_path"]) if "ref_path" in args else _ref_pair(args["ref"])
     tensors, meta = ref
+    model_identity_check(meta, args.get("allow_unverified_model"))
+    for k in ("ref_path", "out_dir", "work_dir", "model", "projector", "control_bin"):
+        if args.get(k):
+            args[k] = os.path.abspath(args[k])
     if not args.get("no_store") and not cfg.get("measurements_store") and not args.get("dry_run"):
         raise SessionError("the config has no measurements_store; pass --no-store")
     plan = plan_session(ref, args)
@@ -601,7 +641,7 @@ def run_session(args):
     req = os.path.join(out_dir, "req.%s.%s.bin" % (mode, sl))
     qc.write_request(req, seqs, int(meta["n_vocab"]), meta["vocab_sha256"], mode == "serve")
     req_sha = qc.file_sha256(req)
-    runs = []
+    runs, pending = [], []
     control_tokens = qc.parse_args(plan[0]["args"])
     for p in plan:
         out = os.path.join(out_dir, "%s.%s.bin" % (p["name"], mode))
@@ -611,6 +651,7 @@ def run_session(args):
         # the model is passed once: drop a -m the args carry
         cmd = _dedupe_model(cmd)
         env = qc.scrubbed_env(p["env"])
+        rec_env = qc.record_env(env)
         t0 = time.time()
         with open(log_path, "w") as lf:
             rc = subprocess.run(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT).returncode
@@ -627,17 +668,11 @@ def run_session(args):
                 ok, failure = False, str(e)
         rec = {"name": p["name"], "role": p["role"], "bin": p["bin"], "bin_sha256": qc.file_sha256(p["bin"]) if os.path.exists(p["bin"]) else None,
                "args": [str(x) for x in p["args"]], "args_diff": args_diff(plan[0]["args"], p["args"]),
-               "env": p["env"], "out": out, "out_sha256": qc.file_sha256(out) if os.path.exists(out) else None,
+               "env": rec_env, "out": out, "out_sha256": qc.file_sha256(out) if os.path.exists(out) else None,
                "sidecar": side_path, "ok": bool(ok), "failure": failure, "log": log_path,
                "projector_sha256": side.get("projector_sha256"), "seconds": round(time.time() - t0, 3)}
         runs.append(rec)
-        if not args.get("no_store") and cfg.get("measurements_store"):
-            import qs_store
-            qs_store.record(args["work_dir"], cfg, os.path.dirname(os.path.abspath(p["bin"])), args["model"], cmd, p["env"],
-                            {"role": {"control_start": "control", "control_end": "control"}.get(p["role"], p["role"]),
-                             "mode": mode, "slice": sl, "ref_key": meta.get("ref_key"), "request_sha256": req_sha,
-                             "label": p["name"]}, {"seconds": rec["seconds"], "out_sha256": rec["out_sha256"]},
-                            ok=rec["ok"], failure=rec["failure"], log_path=log_path)
+        pending.append((p, cmd, rec_env, rec))
         if p["role"] == "control_start" and not ok:
             break
     _check_sameness(runs, meta, req_sha)
@@ -653,6 +688,23 @@ def run_session(args):
                "expect_identical": list(args.get("expect_identical", [])), "allow_unreleased": bool(args.get("allow_unreleased")),
                "model": os.path.basename(args["model"]), "started": plan and time.strftime("%Y-%m-%dT%H:%M:%S"), "control_args": control_tokens and plan[0]["args"]}
     session["ended"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    session["store_records"] = []
+    if not args.get("no_store") and cfg.get("measurements_store"):
+        import qs_store
+        stats, _ = score_runs(session, ref)
+        for p, cmd, rec_env, rec in pending:
+            nums = {k: v for k, v in (stats.get(p["name"]) or {}).items() if isinstance(v, (int, float))}
+            if p["name"] == "control_start":
+                nums.update(stats.get("control_start", {}))
+            r = qs_store.record(args["work_dir"], cfg, os.path.dirname(os.path.abspath(p["bin"])), args["model"], cmd, rec_env,
+                                {"role": {"control_start": "control", "control_end": "control"}.get(p["role"], p["role"]),
+                                 "mode": mode, "slice": sl, "ref_key": meta.get("ref_key"), "request_sha256": req_sha,
+                                 "label": p["name"]},
+                                dict({"seconds": rec["seconds"], "out_sha256": rec["out_sha256"]}, **nums),
+                                ok=rec["ok"], failure=rec["failure"], log_path=rec["log"],
+                                store_mod=args.get("store_mod"), session_cls=args.get("session_cls"))
+            if r and r.get("id"):
+                session["store_records"].append(r["id"])
     with open(os.path.join(out_dir, "session.json"), "w") as f:
         json.dump(session, f, indent=1)
     return session
@@ -749,8 +801,16 @@ def _jsonable(x):
     return x
 
 
+def _defaults(a):
+    cfg = qc.load_config(a.config)
+    a.boot = a.boot or int(cfg["qsuite_boot"])
+    a.seed = int(cfg.get("qsuite_seed", 0)) if a.seed is None else a.seed
+
+
 def cmd_score(a):
+    _defaults(a)
     ref = load_ref(a.ref)
+    model_identity_check(ref[1], a.allow_unverified_model)
     d = load_test(ref, a.test)
     pr = per_row(d)
     mask = role_mask(d, a.role) & _slice_mask(d, ref[0], a.slice, int(qc.load_config(a.config)["qsuite_smoke_stride"]))
@@ -773,7 +833,11 @@ def cmd_score(a):
 
 
 def cmd_paired(a):
+    _defaults(a)
     ref = load_ref(a.ref)
+    model_identity_check(ref[1], a.allow_unverified_model)
+    if qc.read_sidecar(a.a + ".json").get("input_sha256") != qc.read_sidecar(a.b + ".json").get("input_sha256"):
+        raise SessionError("paired: A and B did not run the same request")
     dA, dB = load_test(ref, a.a), load_test(ref, a.b)
     pA, pB = per_row(dA), per_row(dB)
     mask = role_mask(dA, a.role) & _slice_mask(dA, ref[0], a.slice, int(qc.load_config(a.config)["qsuite_smoke_stride"]))
@@ -791,6 +855,9 @@ def cmd_gate(a):
     with open(a.session) as f:
         session = json.load(f)
     ref = load_ref(session["ref"]["path"])
+    if session["ref"].get("file_sha256") and qc.file_sha256(session["ref"]["path"]) != session["ref"]["file_sha256"]:
+        raise SessionError("gate: the reference file changed since the session")
+    model_identity_check(ref[1], a.allow_unverified_model)
     stats, _ = score_runs(session, ref)
     other = None
     if a.other_session:
@@ -827,7 +894,7 @@ def cmd_session(a):
     args = {"ref_path": a.ref, "projector": a.projector, "control_bin": a.control_bin, "model": a.model, "work_dir": a.work_dir,
             "cfg": cfg, "out_dir": a.out_dir, "mode": a.mode, "slice": a.slice, "candidates": cands, "candidate_envs": envs,
             "candidate_bins": bins, "expect_identical": a.expect_identical or [], "no_store": a.no_store,
-            "dry_run": a.dry_run, "allow_unreleased": a.allow_unreleased}
+            "dry_run": a.dry_run, "allow_unreleased": a.allow_unreleased, "allow_unverified_model": a.allow_unverified_model}
     try:
         if a.noise == "none":
             cfg["kld_noise_variants"], cfg["qsuite_noise_threads"] = [], []
@@ -839,7 +906,8 @@ def cmd_session(a):
         for p in s["plan"]:
             print("PLAN %-14s %-13s %s" % (p["name"], p["role"], " ".join(str(x) for x in p["args"])))
         return EXIT_OK
-    a2 = argparse.Namespace(session=os.path.join(a.out_dir, "session.json"), json=os.path.join(a.out_dir, "gates.json"), other_session=None)
+    a2 = argparse.Namespace(session=os.path.join(a.out_dir, "session.json"), json=os.path.join(a.out_dir, "gates.json"), other_session=None,
+                            allow_unverified_model=a.allow_unverified_model)
     return cmd_gate(a2)
 
 
@@ -895,8 +963,9 @@ def build_parser():
     def common(p):
         p.add_argument("--role", default="assistant", choices=["assistant", "other", "all"])
         p.add_argument("--slice", default="full", choices=["full", "smoke"])
-        p.add_argument("--boot", type=int, default=2000)
-        p.add_argument("--seed", type=int, default=0)
+        p.add_argument("--boot", type=int)
+        p.add_argument("--seed", type=int)
+        p.add_argument("--allow-unverified-model", action="store_true")
         p.add_argument("--config")
         p.add_argument("--json")
     p = sub.add_parser("score")
@@ -928,11 +997,13 @@ def build_parser():
     p.add_argument("--noise", default="auto", choices=["auto", "none"])
     p.add_argument("--no-store", action="store_true")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--allow-unverified-model", action="store_true")
     p.add_argument("--allow-unreleased", action="store_true")
     p.set_defaults(fn=cmd_session)
     p = sub.add_parser("gate")
     p.add_argument("--session", required=True)
     p.add_argument("--other-session")
+    p.add_argument("--allow-unverified-model", action="store_true")
     p.add_argument("--json")
     p.set_defaults(fn=cmd_gate)
     p = sub.add_parser("bias")
