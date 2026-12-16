@@ -108,9 +108,21 @@ static void extract_graph_ops(ggml_cgraph * cgraph, const char * label, std::set
         test.op_params.resize(GGML_MAX_OP_PARAMS / sizeof(int32_t));
         memcpy(test.op_params.data(), node->op_params, GGML_MAX_OP_PARAMS);
 
+        // keep the holes: an op can have src[k] == nullptr and a later src[k+1] (GATED_DELTA_NET raw gates: src[6] unset,
+        // src[7], src[8] set; FLASH_ATTN_EXT without a mask but with sinks). A null source is written as type
+        // GGML_TYPE_COUNT with zero ne/nb, and test-backend-ops --test-file reads it back as nullptr.
+        int n_src = 0;
         for (size_t s = 0; s < GGML_MAX_SRC; s++) {
+            if (node->src[s] != nullptr) {
+                n_src = (int) s + 1;
+            }
+        }
+        for (int s = 0; s < n_src; s++) {
             if (node->src[s] == nullptr) {
-                break;
+                int64_t ne_null[4] = { 0, 0, 0, 0 };
+                size_t  nb_null[4] = { 0, 0, 0, 0 };
+                test.sources.emplace_back(GGML_TYPE_COUNT, ne_null, nb_null);
+                continue;
             }
 
             test.sources.emplace_back(node->src[s]->type, node->src[s]->ne, node->src[s]->nb);

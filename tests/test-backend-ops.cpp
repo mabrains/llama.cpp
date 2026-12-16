@@ -13441,7 +13441,15 @@ struct input_tensor {
     std::array<size_t, 4> nb; // strides (0 = use default contiguous strides)
 };
 
+// a source slot that is unset (nullptr) in the exported graph: test-export-graph-ops writes it as type GGML_TYPE_COUNT
+static bool is_null_source(const input_tensor & src) {
+    return (int) src.type >= (int) GGML_TYPE_COUNT || (int) src.type < 0;
+}
+
 static bool is_non_contiguous(const input_tensor & src) {
+    if (is_null_source(src)) {
+        return false;
+    }
     if (src.nb[0] == 0) {
         return false;
     }
@@ -13460,6 +13468,11 @@ static std::string var_to_str(const std::vector<input_tensor>& sources) {
     bool first = true;
     for (const auto& src : sources) {
         if (!first) oss << ",";
+        if (is_null_source(src)) {
+            oss << "null";
+            first = false;
+            continue;
+        }
         oss << ggml_type_name(src.type) << "[" << src.ne[0] << "," << src.ne[1] << "," << src.ne[2] << "," << src.ne[3] << "]";
         if (is_non_contiguous(src)) {
             oss << "nb[" << src.nb[0] << "," << src.nb[1] << "," << src.nb[2] << "," << src.nb[3] << "]";
@@ -13514,6 +13527,11 @@ struct test_generic_op : public test_case {
         for (size_t i = 0; i < source_count; ++i) {
             const input_tensor& src = sources[i];
 
+            if (is_null_source(src)) {
+                source_tensors[i] = nullptr;
+                continue;
+            }
+
             if (is_non_contiguous(src)) {
                 size_t total_size;
                 const size_t blck_size = ggml_blck_size(src.type);
@@ -13553,8 +13571,12 @@ struct test_generic_op : public test_case {
         }
 
         ggml_tensor * out;
-        if (inplace && source_count > 0) {
+        if (inplace && source_count > 0 && source_tensors[0] != nullptr) {
             out = ggml_view_tensor(ctx, source_tensors[0]);
+        } else if (op == GGML_OP_SET_ROWS && source_count > 2 && source_tensors[2] != nullptr) {
+            // ggml_set_rows returns a view of the destination, src[2]: the rows that no index selects keep its (initialised)
+            // contents. A fresh output tensor would leave them uninitialised, which gives random NaN/garbage differences.
+            out = ggml_view_tensor(ctx, source_tensors[2]);
         } else {
             out = ggml_new_tensor_4d(ctx, type, ne[0], ne[1], ne[2], ne[3]);
         }
@@ -13602,15 +13624,52 @@ struct test_generic_op : public test_case {
         std::random_device rd;
         std::default_random_engine rng(rd());
 
+        // The harness sentinels are graph nodes and the callback checks them for NaN: initialise them, else
+        // uninitialised buffer memory makes random NaN failures.
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strncmp(t->name, "sent_", 5) == 0) {
+                init_tensor_uniform(t);
+            }
+        }
+
+        // A non-contiguous source is a view of a flat backing tensor: fill the whole backing, not only the first
+        // nelements(view) bytes (the view reads strided elements spread over the backing).
+        auto uniform = [](ggml_tensor * t, float lo = -1.0f, float hi = 1.0f) {
+            init_tensor_uniform(t->view_src ? t->view_src : t, lo, hi);
+        };
+
         for (size_t i = 0; i < sources.size() && i < GGML_MAX_SRC; i++) {
             ggml_tensor * t = out->src[i];
             if (!t) {
-                break;
+                continue;  // an unset source slot (see is_null_source)
             }
 
             // FLASH_ATTN_EXT: src[3] is the KQ mask
             if (op == GGML_OP_FLASH_ATTN_EXT && i == 3) {
                 init_tensor_kq_mask(t);
+                continue;
+            }
+
+            // MUL_MAT with GGML_HINT_SRC0_IS_HADAMARD: the CPU runs a fast Walsh-Hadamard transform instead of the
+            // matmul, which is only equal to the matmul when src0 is the (scaled) Hadamard matrix (as test_mul_mat_hadamard does)
+            if (op == GGML_OP_MUL_MAT && i == 0 && op_params[1] == GGML_HINT_SRC0_IS_HADAMARD &&
+                t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && t->ne[0] > 0 && (t->ne[0] & (t->ne[0] - 1)) == 0) {
+                const int64_t      n_cols = t->ne[0];
+                const int64_t      n_rows = ggml_nrows(t);
+                const float        scale  = 1.0f / sqrtf((float) n_cols);
+                std::vector<float> data(n_cols * n_rows);
+                for (int64_t r = 0; r < n_rows; r++) {
+                    for (int64_t c = 0; c < n_cols; c++) {
+                        data[r * n_cols + c] = (arclab_popcount64((uint64_t) (r & c)) % 2 == 0) ? scale : -scale;
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
+                continue;
+            }
+
+            // LOG, SQRT: positive inputs (random [-1, 1] gives NaN on both backends, which the NaN check reports as a failure)
+            if ((op == GGML_OP_LOG || op == GGML_OP_SQRT) && t->type == GGML_TYPE_F32) {
+                uniform(t, 0.1f, 10.0f);
                 continue;
             }
 
@@ -13655,10 +13714,10 @@ struct test_generic_op : public test_case {
                         ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(int32_t));
                     }
                 } else {
-                    init_tensor_uniform(t);
+                    uniform(t);
                 }
             } else {
-                init_tensor_uniform(t);
+                uniform(t);
             }
         }
     }
