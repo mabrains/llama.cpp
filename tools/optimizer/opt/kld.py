@@ -22,6 +22,7 @@ import os
 import re
 import shlex
 import shutil
+import tempfile
 
 from . import bench, kvbias, store
 from .common import file_sha256_cached, log, read_json, sha256_file, write_json
@@ -78,12 +79,21 @@ def parse(text):
     return out
 
 
-def lossless(cand, noise):
-    """True when the candidate's mean KLD is within the noise floor; None without a noise measurement."""
+BIT_IDENTICAL_MAX = 1e-6     # llama-perplexity prints 6 decimals: a noise run whose max KLD is below this matched the base
+
+
+def bit_identical(noise):
+    """True when the noise run reproduced the base to the printed precision (then it measured no noise at all)."""
+    return bool(noise) and abs(noise["kld_mean"]) <= BIT_IDENTICAL_MAX and noise["kld_max"] <= BIT_IDENTICAL_MAX
+
+
+def lossless(cand, noise, abs_floor=0.0):
+    """True when the candidate's mean KLD is within the noise floor max(noise mean, abs_floor) + 2 * combined error;
+    None without a noise measurement."""
     if not cand or not noise:
         return None
     ec, en = cand.get("kld_mean_err") or 0.0, noise.get("kld_mean_err") or 0.0
-    return cand["kld_mean"] <= noise["kld_mean"] + 2 * math.hypot(ec, en)
+    return cand["kld_mean"] <= max(noise["kld_mean"], float(abs_floor or 0.0)) + 2 * math.hypot(ec, en)
 
 
 def split_args(s):
@@ -189,7 +199,7 @@ def _run(cmd, env, log_path, timeout, parse_output=True):
     return res
 
 
-def _record(bin_dir, model, role, res, cmd, env, ctx, chunks, csha, tag):
+def _record(bin_dir, model, role, res, cmd, env, ctx, chunks, csha, tag, extra=None):
     if not store.enabled():
         return
     st = res.get("stats") or {}
@@ -198,13 +208,15 @@ def _record(bin_dir, model, role, res, cmd, env, ctx, chunks, csha, tag):
     results["seconds"] = res.get("seconds")
     workload = {"kind": "kld", "tool": "llama-perplexity", "role": role, "corpus_sha256": csha, "n_ctx": ctx, "chunks": chunks,
                 "reference_id": res.get("reference_id")}
+    workload.update(extra or {})
     store.event(None, bin_dir, model, cmd[1:], env, workload, results, ok=res.get("failure") is None and res.get("rc") == 0,
                 failure=res.get("failure"), log_path=res.get("log_path"), tag=tag)
 
 
 def measure(work, cfg, bin_dir, model, candidate_args=(), candidate_env=None, common_args=(), corpus_file=None, threads=None,
-            log_dir=None, tag=None):
-    """Run reference, noise and candidate. Returns the result dict (also the file `optimize.py kld --out` writes)."""
+            log_dir=None, tag=None, label=None):
+    """Run reference, noise and candidate. Returns the result dict (also the file `optimize.py kld --out` writes).
+    tag: the quiet-check tag of the machine state (as everywhere); label: the run label in each event's workload."""
     perp = os.path.join(bin_dir, "llama-perplexity")
     if not os.path.exists(perp):
         raise SystemExit("kld: no llama-perplexity in %s" % bin_dir)
@@ -224,12 +236,17 @@ def measure(work, cfg, bin_dir, model, candidate_args=(), candidate_env=None, co
     out["corpus_sha256"], out["corpus"] = csha, cinfo
     chunks = cfg.get("kld_chunks") or None
     vocab = n_vocab(model)
-    base = os.path.join(work, "kld", "base-%s.bin" % stem)
-    os.makedirs(os.path.dirname(base), exist_ok=True)
-    need = base_bytes_estimate(vocab or 262144, ctx, chunks or max(1, int(cfg.get("kld_tokens", 8192)) // ctx))
+    if not vocab:
+        raise SystemExit("kld: the vocabulary size is not in the GGUF header; cannot size the base logits file")
+    label = label or "kld:%s" % os.path.basename(model)[:40]
+    os.makedirs(os.path.join(work, "kld"), exist_ok=True)
+    base_dir = tempfile.mkdtemp(prefix="base-", dir=os.path.join(work, "kld"))     # fresh, so no other run's file is touched
+    base = os.path.join(base_dir, "base.bin")
+    need = base_bytes_estimate(vocab, ctx, chunks or max(1, int(cfg.get("kld_tokens", 8192)) // ctx))
     ok, free, keep = disk_ok(base, need, cfg)
     out["base_estimate_bytes"] = need
     if not ok:
+        shutil.rmtree(base_dir, ignore_errors=True)
         out["failure"] = "base logits file (about %.2f GiB) would leave %.1f GiB free, floor %.1f GiB" % (
             need / 2 ** 30, (free - need) / 2 ** 30, keep / 2 ** 30)
         return out
@@ -243,7 +260,7 @@ def measure(work, cfg, bin_dir, model, candidate_args=(), candidate_env=None, co
         out["reference"]["id"] = ref_id
         r["reference_id"] = ref_id
         _record(bin_dir, model, "reference", r, ppl_cmd(bin_dir, model, corpus, ctx, chunks, ["--kl-divergence-base", base], ref_flags),
-                ref_env, ctx, chunks, csha, tag)
+                ref_env, ctx, chunks, csha, tag, {"label": label + ":reference"})
         if r["failure"] or not os.path.exists(base):
             out["failure"] = "reference: %s" % (r["failure"] or "no base file")
             return out
@@ -255,7 +272,8 @@ def measure(work, cfg, bin_dir, model, candidate_args=(), candidate_env=None, co
             cmd = ppl_cmd(bin_dir, model, corpus, ctx, chunks, ["--kl-divergence-base", base, "--kl-divergence"], flags)
             r = _run(cmd, env, os.path.join(logs, "%s-%s.log" % (stem, role)), timeout)
             r["reference_id"] = ref_id
-            _record(bin_dir, model, role, r, cmd, env, ctx, chunks, csha, tag)
+            extra = {"noise_bit_identical": bit_identical(r["stats"])} if role == "noise" and r.get("stats") else None
+            _record(bin_dir, model, role, r, cmd, env, ctx, chunks, csha, tag, dict(extra or {}, label="%s:%s" % (label, role)))
             if r["failure"]:
                 out["failure"] = "%s: %s" % (role, r["failure"])
                 out[role] = {"failure": r["failure"], "log_path": r["log_path"]}
@@ -265,13 +283,14 @@ def measure(work, cfg, bin_dir, model, candidate_args=(), candidate_env=None, co
             out[role].update(chunk_kld=[c["kld"] for c in st["chunks"]], log_path=r["log_path"], seconds=r["seconds"])
             if role == "noise":
                 out[role]["ubatch"] = ubatch_of(flags, ub0)
-        out["lossless_within_noise"] = lossless(out.get("candidate"), out.get("noise"))
+                out["noise_bit_identical"] = bit_identical(st)
+        out["abs_floor"] = float(cfg.get("kld_abs_floor") or 0.0)
+        out["lossless_within_noise"] = lossless(out.get("candidate"), out.get("noise"), out["abs_floor"])
         out["ok"] = True
         return out
     finally:
-        if os.path.exists(base):
-            os.remove(base)
-            log("kld: deleted %s" % base)
+        shutil.rmtree(base_dir, ignore_errors=True)
+        log("kld: deleted %s" % base_dir)
 
 
 def step_kld(s, model, bin_dir, candidate_args=(), candidate_env=None, common_args=(), corpus_file=None, out_path=None):

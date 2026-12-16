@@ -1702,6 +1702,12 @@ class KldTests(unittest.TestCase):
         self.assertTrue(kld.lossless({"kld_mean": 0.0011, "kld_mean_err": 0.0001}, noise))
         self.assertFalse(kld.lossless({"kld_mean": 0.01, "kld_mean_err": 0.0001}, noise))
         self.assertIsNone(kld.lossless({"kld_mean": 0.01}, None))
+        zero = {"kld_mean": 0.0, "kld_mean_err": 0.0, "kld_max": 0.0}
+        cand = {"kld_mean": 0.0003, "kld_mean_err": 0.00005}
+        self.assertTrue(kld.bit_identical(zero))
+        self.assertFalse(kld.bit_identical({"kld_mean": 0.0001, "kld_mean_err": 0, "kld_max": 0.01}))
+        self.assertFalse(kld.lossless(cand, zero))
+        self.assertTrue(kld.lossless(cand, zero, abs_floor=0.0005))
 
     def test_flag_helpers(self):
         self.assertEqual(kld.with_ubatch(["-ctk", "f16", "-ub", "512", "-t", "4"], 256), ["-ctk", "f16", "-t", "4", "-ub", "256"])
@@ -1764,13 +1770,16 @@ class KldTests(unittest.TestCase):
             self.assertAlmostEqual(res["noise"]["kld_mean"], 0.0001)
             self.assertEqual(res["noise"]["ubatch"], "256")
             self.assertFalse(res["lossless_within_noise"])
+            self.assertFalse(res["noise_bit_identical"])
             self.assertEqual(res["reference"]["base_bytes"], 1000)
             self.assertEqual(res["flags"]["candidate"][-2:], ["-ctk", "q8_0"])
             self.assertEqual(len(res["corpus_sha256"]), 64)
             self.assertEqual(os.listdir(os.path.join(work, "kld")).count("logs"), 1)
-            self.assertFalse([f for f in os.listdir(os.path.join(work, "kld")) if f.startswith("base-")])   # base deleted
+            self.assertFalse([f for f in os.listdir(os.path.join(work, "kld")) if f.startswith("base-")])   # base dir deleted
             recs = [json.loads(x) for x in open(storef)]
             self.assertEqual([r["workload"]["role"] for r in recs], ["reference", "candidate", "noise"])
+            self.assertEqual([r["workload"].get("label") for r in recs], ["kld:m.gguf:reference", "kld:m.gguf:candidate", "kld:m.gguf:noise"])
+            self.assertIs(recs[2]["workload"]["noise_bit_identical"], False)
             self.assertTrue(all(r["workload"]["kind"] == "kld" and r["workload"]["corpus_sha256"] == res["corpus_sha256"] for r in recs))
 
     def test_measure_refuses_when_disk_floor_is_crossed(self):
@@ -1792,7 +1801,7 @@ class KldTests(unittest.TestCase):
                 kld.n_vocab = old
             self.assertFalse(res["ok"])
             self.assertIn("floor", res["failure"])
-            self.assertFalse(os.path.exists(os.path.join(d, "kld", "base-m.gguf-%d.bin" % os.getpid())))
+            self.assertFalse([f for f in os.listdir(os.path.join(d, "kld")) if f.startswith("base-")])
 
 
 if __name__ == "__main__":
