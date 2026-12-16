@@ -4,6 +4,7 @@
 # Blank lines and lines starting with '#' are ignored.
 src/models/qwen4exp.cpp  # Qwen4 MTP graph: replay inputs allocated (6f32419c1); a crash fix for every build, not an option
 src/models/glm5-next.cpp  # GLM5-Next MTP graph: the same replay-input fix (6f32419c1); a crash fix for every build
+ggml/src/ggml-sycl/getrows.cpp  # merge fix: Prism's vectorised get_rows launch now chunked with i10_0 like upstream #33657 (did not compile); every build
 tests/test-kv-mean-center.cpp  # test compile fix (2e561d183): the test builds in every configuration, not an option
 tests/test-backend-ops.cpp  # test tool (file mode inputs, null sources): no runtime effect, builds in every configuration, not an option
 tests/test-export-graph-ops.cpp  # test tool (exports unset sources): no runtime effect, builds in every configuration, not an option
