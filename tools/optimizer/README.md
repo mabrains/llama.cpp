@@ -53,6 +53,7 @@ must not write to the home folder pass `--work-dir`.
 | `--work-dir DIR` | work directory (default `$LLAMA_OPTIMIZER_HOME`, else the user cache directory) |
 | `--config FILE` | JSON config; every key is listed and explained in `opt/config.py` |
 | `--batch` | never ask; use the config and flags |
+| `--hf-offline` (config `hf_offline`) | Hugging Face cache only: no request goes to huggingface.co, the cache TTL is ignored, and a missing entry (listing, header, config) stops the step with a message naming it and exit code 2; fill the cache with one run that has network, or copy it |
 | `--ignore-load` | measure even when the machine is busy; every result is tagged with the load it ran under |
 | `detect --redact FILE` | also write a profile without host name, user and group names, paths and device UUIDs |
 | `detect --measure quick\|full` | micro-benchmarks: RAM, CPU int8, VRAM and PCIe, SSD cold reads on the model storage path, iGPU and NPU probes |

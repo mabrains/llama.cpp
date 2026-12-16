@@ -25,6 +25,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from opt import common, config, quiet, steps  # noqa: E402
+from opt.hf import HFError  # noqa: E402
 
 
 def main():
@@ -35,6 +36,8 @@ def main():
     ap.add_argument("--answers", help="file with one answer per line (simulated interactive session)")
     ap.add_argument("--transcript", help="append every question and answer to this file")
     ap.add_argument("--ignore-load", action="store_true", help="measure even if the machine is busy; results are tagged")
+    ap.add_argument("--hf-offline", action="store_true", help="Hugging Face cache only: no request to huggingface.co; "
+                    "a missing cache entry is an error (exit 2)")
     ap.add_argument("--allow-in-tree", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("-q", "--quiet", action="store_true")
     sub = ap.add_subparsers(dest="cmd")
@@ -123,7 +126,8 @@ def main():
     args = ap.parse_args()
     common.VERBOSE[0] = 0 if args.quiet else 1
     work = common.resolve_work_dir(args.work_dir, args.allow_in_tree)
-    cfg = config.load(args.config, {"ignore_load": True if args.ignore_load else None})
+    cfg = config.load(args.config, {"ignore_load": True if args.ignore_load else None,
+                                    "hf_offline": True if args.hf_offline else None})
     quiet.THRESHOLDS.update(cfg.get("quiet") or {})
     answers = open(args.answers).read().splitlines() if args.answers else None
     ui = common.UI(not args.batch, answers=answers, transcript=args.transcript)
@@ -184,6 +188,11 @@ def main():
     try:
         targets = steps.resolve_targets(s, getattr(args, "target", []), with_ph)
         _run(cmd, s, args, targets)
+    except HFError as e:
+        if e.code != "offline":
+            raise
+        print("hf_offline: %s" % e, file=sys.stderr)
+        sys.exit(2)
     finally:
         if need_ph:
             modelsflow.drop_phantoms(s)

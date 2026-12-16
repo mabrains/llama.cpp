@@ -310,6 +310,8 @@ class Analyzer:
         cp = os.path.join(self.work, "hf_cache", "text_" + hashlib.sha1(("%s|%s|%s" % (repo, fname, revision)).encode()).hexdigest()[:20])
         if os.path.exists(cp):
             return open(cp, errors="replace").read()
+        if self.hf.offline:
+            return ""                      # nothing is fetched or cached offline
         try:
             loc = "https://huggingface.co/%s/resolve/%s/%s" % (repo, revision, fname)
             import urllib.request

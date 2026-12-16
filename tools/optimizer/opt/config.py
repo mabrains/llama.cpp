@@ -28,6 +28,7 @@ DEFAULTS = {
     # --- Hugging Face client ---
     "hf_min_gap_s": 0.35,         # minimum gap between requests (no bursts)
     "hf_cache_ttl_s": 86400,
+    "hf_offline": False,          # cache only: never contact huggingface.co (the TTL is ignored; a miss is an error, exit 2)
     "derivative_name_words": ["abliterat", "uncensor", "heretic", "merge", "finetune", "fine-tune", "distill", "roleplay"],
     "max_variants_per_base": 40,
     "only_quants": {},            # {base repo, variant repo or "*": [quant group names]}: analyse only these groups (each

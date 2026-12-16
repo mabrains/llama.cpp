@@ -2708,5 +2708,87 @@ class TLongctxPlan(unittest.TestCase):
         self.assertTrue(all(c["name"].startswith("m~long-256k") for c in r["configs"]))
 
 
+class THFOffline(unittest.TestCase):
+    """hf_offline: the cache is the only source; nothing opens a URL (no network in these tests)."""
+
+    @staticmethod
+    def _fill(hf, path, data, age_s=0, params=None):
+        url = "https://huggingface.co" + path
+        if params:
+            import urllib.parse
+            url += ("&" if "?" in url else "?") + urllib.parse.urlencode(params, doseq=True)
+        cp = hf._cache_path(url)
+        with open(cp, "w") as f:
+            json.dump(data, f)
+        import time as _t
+        old = _t.time() - age_s
+        os.utime(cp, (old, old))
+
+    def test_offline_hit_ignores_ttl(self):
+        from opt import hf as hfmod
+        with tempfile.TemporaryDirectory() as d, mock.patch("urllib.request.urlopen", side_effect=AssertionError("network")):
+            hf = hfmod.HF(os.path.join(d, "hfc"), min_gap_s=0, ttl_s=10, offline=True)
+            self._fill(hf, "/api/collections/x/y", {"items": [1]}, age_s=100000)
+            self.assertEqual(hf.collection("x/y"), {"items": [1]})
+            self._fill(hf, "/x/r/resolve/main/config.json", {"a": 1}, age_s=100000)
+            self.assertEqual(hf.raw_json("x/r", "config.json"), {"a": 1})
+            self.assertEqual(hf.stats["cache_hits"], 2)
+            fresh = hfmod.HF(os.path.join(d, "hfc"), min_gap_s=0, ttl_s=10)
+            self.assertFalse(fresh.offline)
+
+    def test_offline_miss_is_an_error_without_network(self):
+        from opt import hf as hfmod
+        with tempfile.TemporaryDirectory() as d, mock.patch("urllib.request.urlopen", side_effect=AssertionError("network")), \
+                mock.patch("urllib.request.build_opener", side_effect=AssertionError("network")):
+            hf = hfmod.HF(os.path.join(d, "hfc"), min_gap_s=0, offline=True)
+            with self.assertRaises(hfmod.HFError) as c:
+                hf.model_info("o/r")
+            self.assertEqual(c.exception.code, "offline")
+            self.assertIn("o/r", str(c.exception))
+            self.assertIn("not in the HF cache", str(c.exception))
+            with self.assertRaises(hfmod.HFError):
+                hf.read_range("o/r", "f.gguf", "main", 0, 10)
+            self.assertIsNone(hf.raw_json("o/r", "config.json"))
+            hf._token = "secret"
+            self.assertEqual(hf.check_token(), "anonymous")        # no whoami request
+
+    def test_offline_header_and_text_from_cache(self):
+        from opt import hf as hfmod
+        with tempfile.TemporaryDirectory() as d, mock.patch("urllib.request.urlopen", side_effect=AssertionError("network")):
+            hf = hfmod.HF(os.path.join(d, "hfc"), min_gap_s=0, offline=True)
+            an = models.Analyzer(hf, d)
+            self.assertEqual(an._small_text("o/r", "README.md", "main"), "")
+            self.assertEqual(os.listdir(os.path.join(d, "hf_cache")).count("gguf_skip.json"), 0)
+            key = __import__("hashlib").sha1(b"o/r|main|f.gguf").hexdigest()[:20]
+            with open(os.path.join(an.hdr_dir, key + ".json"), "w") as f:
+                json.dump({"file_size": 5, "data_start": 1}, f)
+            self.assertEqual(an.remote_header("o/r", "main", [("f.gguf", 5, None)])["file_size"], 5)
+            with self.assertRaises(hfmod.HFError):
+                an.remote_header("o/r", "main", [("other.gguf", 5, None)])
+
+    def test_cli_exit_2_on_offline_miss(self):
+        import runpy
+        from opt import hf as hfmod
+        with tempfile.TemporaryDirectory() as d:
+            argv = ["optimize.py", "--work-dir", d, "--hf-offline", "--batch", "--allow-in-tree", "models", "--refit"]
+            seen = {}
+
+            def boom(cmd, s, args, targets):
+                seen["offline"] = s.cfg["hf_offline"]
+                raise hfmod.HFError("offline", "https://huggingface.co/api/models/o/r")
+            sys_path = list(sys.path)
+            with mock.patch.object(sys, "argv", argv), mock.patch("opt.steps.resolve_targets", return_value=[]), \
+                    mock.patch("opt.store.init"):
+                mod = runpy.run_path(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "optimize.py"),
+                                     run_name="optimize_under_test")
+                with mock.patch.dict(mod["main"].__globals__, {"_run": boom}):
+                    with self.assertRaises(SystemExit) as c, mock.patch("sys.stderr", new=io.StringIO()) as err:
+                        mod["main"]()
+            sys.path[:] = sys_path
+            self.assertEqual(c.exception.code, 2)
+            self.assertTrue(seen["offline"])
+            self.assertIn("not in the HF cache", err.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

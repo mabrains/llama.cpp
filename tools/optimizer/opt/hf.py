@@ -32,7 +32,11 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 class HFError(Exception):
     def __init__(self, code, url, msg=""):
-        Exception.__init__(self, "HTTP %s for %s %s" % (code, url, msg))
+        if code == "offline":
+            Exception.__init__(self, "%s is not in the HF cache (hf_offline: no network access); run once with network or "
+                               "copy the cache" % url)
+        else:
+            Exception.__init__(self, "HTTP %s for %s %s" % (code, url, msg))
         self.code = code
 
 
@@ -73,7 +77,7 @@ class HF:
 
     def check_token(self):
         """Validate the token once (/api/whoami-v2); on 401 fall back to anonymous. Returns 'user', 'anonymous'."""
-        if not self._token:
+        if not self._token or self.offline:
             return "anonymous"
         try:
             d = self._get_json("/api/whoami-v2", cache=False)
@@ -112,6 +116,8 @@ class HF:
         return 30
 
     def _open(self, req, timeout=60):
+        if self.offline:
+            raise HFError("offline", req.full_url)
         for attempt in range(6):
             if req.full_url.startswith(API):
                 self._pace()          # API and resolver calls are paced; signed CDN range reads are only sequential
@@ -232,6 +238,8 @@ class HF:
     # -------------------------------------------------------------------------------- range reads
     def _signed_url(self, repo, path, revision):
         key = (repo, path, revision)
+        if self.offline:
+            raise HFError("offline", "%s/%s/resolve/%s/%s" % (API, repo, revision, path))
         if key in self._signed and time.time() - self._signed[key][1] < 1500:
             return self._signed[key][0]
         url = "%s/%s/resolve/%s/%s" % (API, repo, revision, urllib.parse.quote(path))

@@ -30,7 +30,8 @@ def _hf(s):
     tok = HF.find_token(s.cfg.get("hf_token_file"))
     if s.ui.interactive and not tok:
         tok = s.ui.secret("Hugging Face token (read-only is enough; empty = anonymous)")
-    hf = HF(os.path.join(s.work, "hf_cache"), token=tok, min_gap_s=s.cfg.get("hf_min_gap_s", 0.35), ttl_s=s.cfg.get("hf_cache_ttl_s", 86400))
+    hf = HF(os.path.join(s.work, "hf_cache"), token=tok, min_gap_s=s.cfg.get("hf_min_gap_s", 0.35),
+            ttl_s=s.cfg.get("hf_cache_ttl_s", 86400), offline=bool(s.cfg.get("hf_offline")))
     who = hf.check_token()
     log("Hugging Face access: %s" % who)
     return hf
