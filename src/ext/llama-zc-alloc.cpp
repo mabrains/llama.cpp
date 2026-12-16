@@ -2,7 +2,11 @@
 
 #    include "llama-zc-alloc.h"
 
+#    include "llama-zc-ze.h"
+
+#    include <dlfcn.h>
 #    include <fcntl.h>
+#    include <linux/dma-buf.h>
 #    include <linux/udmabuf.h>
 #    include <sys/ioctl.h>
 #    include <sys/mman.h>
@@ -14,6 +18,13 @@
 #    include <cstdlib>
 #    include <cstring>
 #    include <memory>
+#    include <mutex>
+#    include <vector>
+
+#    if defined(__x86_64__) || defined(__i386__)
+#        include <cpuid.h>
+#        include <immintrin.h>
+#    endif
 
 static std::string zc_errno(const char * what) {
     return std::string(what) + ": " + std::strerror(errno);
@@ -52,7 +63,32 @@ bool llama_zc_enabled() {
     return !std::strcmp(v, "1") || !std::strcmp(v, "on") || !std::strcmp(v, "true");
 }
 
+const char * llama_zc_kind_name(llama_zc_kind kind) {
+    switch (kind) {
+        case LLAMA_ZC_ANON:
+            return "anon";
+        case LLAMA_ZC_UDMABUF:
+            return "udmabuf";
+        case LLAMA_ZC_NPU_HOST:
+            return "npu_host";
+    }
+    return "unknown";
+}
+
+bool llama_zc_kind_from_str(const std::string & s, llama_zc_kind & kind) {
+    for (llama_zc_kind k : llama_zc_kind_order) {
+        if (s == llama_zc_kind_name(k)) {
+            kind = k;
+            return true;
+        }
+    }
+    return false;
+}
+
 llama_zc_region::~llama_zc_region() {
+    if (kind_ == LLAMA_ZC_NPU_HOST) {
+        release_npu_host();  // frees the allocation in the NPU's context and sets ptr_ = nullptr; fd_ is closed below
+    }
     if (ptr_) {
         munmap(ptr_, size_);
     }
@@ -233,6 +269,9 @@ llama_zc_region * llama_zc_region::create(size_t size, llama_zc_kind kind, std::
     }
     const size_t page = llama_zc_page_size();
     size              = (size + page - 1) / page * page;
+    if (kind == LLAMA_ZC_NPU_HOST) {
+        return create_npu_host(size, err);  // end of this file
+    }
     std::unique_ptr<llama_zc_region> r(new llama_zc_region());
     r->size_ = size;
     r->kind_ = kind;
@@ -414,7 +453,412 @@ bool llama_zc_region::fill_from_file(const std::string & path,
         err = eno ? (std::string("read: ") + std::strerror(eno)) : std::string("read: file is shorter than requested");
         return false;
     }
+    // the buffered parts and the bounce copies are CPU writes: make them visible to non-snooping dma-buf importers
+    return sync_for_device(region_off, len, err);
+}
+
+#    if defined(__x86_64__) || defined(__i386__)
+__attribute__((target("clflushopt"))) static void zc_clflushopt(const char * p, const char * end, size_t line) {
+    for (; p < end; p += line) {
+        _mm_clflushopt(const_cast<char *>(p));
+    }
+}
+
+// write the cache lines of [ptr, ptr + n) back to memory: clflushopt when the CPU has it (CPUID.(7,0):EBX bit 23),
+// else clflush; the line size is CPUID.1:EBX[15:8] * 8 bytes
+static void zc_write_back(const void * ptr, size_t n) {
+    static const size_t line = [] {
+        unsigned     a = 0, b = 0, c = 0, d = 0;
+        const size_t l = __get_cpuid(1, &a, &b, &c, &d) ? ((b >> 8) & 0xff) * 8 : 0;
+        return l ? l : (size_t) 64;
+    }();
+    static const bool opt = [] {
+        unsigned a = 0, b = 0, c = 0, d = 0;
+        return __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b & (1u << 23));
+    }();
+    const char * p   = (const char *) ptr - (uintptr_t) ptr % line;
+    const char * end = (const char *) ptr + n;
+    if (opt) {
+        zc_clflushopt(p, end, line);
+    } else {
+        for (; p < end; p += line) {
+            _mm_clflush(p);
+        }
+    }
+    _mm_sfence();  // clflushopt is ordered only by fences
+}
+#    endif
+
+bool llama_zc_region::sync_for_device(size_t off, size_t len, std::string & err) const {
+    if (off > size_ || len > size_ - off) {
+        err = "range does not fit the region";
+        return false;
+    }
+    if (fd_ < 0 || len == 0) {
+        return true;  // no dma-buf: no importer that could miss the CPU's cache lines
+    }
+#    if defined(__x86_64__) || defined(__i386__)
+    zc_write_back((const char *) ptr_ + off, len);
+#    endif
+    // START then END, both WRITE: exporters that track the access need the pair (udmabuf builds its table at START and
+    // refuses an END without one, EINVAL). START waits for the devices' fences; the lines are already written back, so
+    // it cannot drop the CPU's bytes. END does the exporter's cache maintenance, if it has any.
+    const uint64_t steps[2] = { DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE };
+    for (const uint64_t flags : steps) {
+        struct dma_buf_sync s;
+        s.flags = flags;
+        while (ioctl(fd_, DMA_BUF_IOCTL_SYNC, &s) < 0) {
+            if (errno != EINTR && errno != EAGAIN) {
+                err = zc_errno((flags & DMA_BUF_SYNC_END) ? "DMA_BUF_IOCTL_SYNC END|WRITE" :
+                                                            "DMA_BUF_IOCTL_SYNC START|WRITE");
+                return false;
+            }
+        }
+    }
     return true;
+}
+
+// ---- npu_host (P2-T19): a Level Zero host allocation in the NPU's context, exported as a dma-buf. ptr() is the
+// driver's CPU mapping, fd() the exported dma-buf that other devices import. Level Zero is opened with dlopen
+// (llama-zc-ze.h), so neither its headers nor its library are needed at build time.
+
+static std::string zc_hex(uint64_t v) {
+    char b[32];
+    std::snprintf(b, sizeof(b), "0x%llx", (unsigned long long) v);
+    return b;
+}
+
+namespace zc_ze {
+
+template <typename T> static bool zc_sym(void * lib, const char * name, T & fn) {
+    fn = reinterpret_cast<T>(dlsym(lib, name));
+    return fn != nullptr;
+}
+
+const api * get(std::string & err) {
+    static api         table;
+    static std::string load_err;
+    static const bool  ok = [] {
+        void * lib = dlopen("libze_loader.so.1", RTLD_NOW | RTLD_LOCAL);
+        if (!lib) {
+            const char * e = dlerror();
+            load_err       = std::string("dlopen libze_loader.so.1: ") + (e ? e : "unknown error");
+            return false;
+        }
+        const char * missing = nullptr;
+        auto         need    = [&](const char * name, auto & fn) {
+            if (!zc_sym(lib, name, fn) && !missing) {
+                missing = name;
+            }
+        };
+        need("zeDeviceGet", table.DeviceGet);
+        need("zeDeviceGetProperties", table.DeviceGetProperties);
+        need("zeDeviceGetExternalMemoryProperties", table.DeviceGetExternalMemoryProperties);
+        need("zeContextCreate", table.ContextCreate);
+        need("zeContextDestroy", table.ContextDestroy);
+        need("zeMemAllocHost", table.MemAllocHost);
+        need("zeMemAllocDevice", table.MemAllocDevice);
+        need("zeMemFree", table.MemFree);
+        need("zeMemGetAllocProperties", table.MemGetAllocProperties);
+        need("zeCommandListCreateImmediate", table.CommandListCreateImmediate);
+        need("zeCommandListAppendMemoryCopy", table.CommandListAppendMemoryCopy);
+        need("zeCommandListDestroy", table.CommandListDestroy);
+        if (missing) {
+            load_err = std::string("libze_loader.so.1 has no ") + missing;
+            return false;
+        }
+        zc_sym(lib, "zeCommandListHostSynchronize", table.CommandListHostSynchronize);  // optional
+        if (zc_sym(lib, "zeInitDrivers", table.InitDrivers)) {
+            uint32_t              n  = 0;
+            init_driver_type_desc d  = { STYPE_INIT_DRIVER_TYPE_DESC, nullptr,
+                                         INIT_DRIVER_TYPE_FLAG_GPU | INIT_DRIVER_TYPE_FLAG_NPU };
+            const result          rc = table.InitDrivers(&n, nullptr, &d);
+            if (rc != 0) {
+                load_err = "zeInitDrivers(GPU | NPU): " + zc_hex((uint32_t) rc);
+                return false;
+            }
+            return true;  // the library stays loaded for the life of the process
+        }
+        if (!zc_sym(lib, "zeInit", table.Init) || !zc_sym(lib, "zeDriverGet", table.DriverGet)) {
+            load_err = "libze_loader.so.1 has neither zeInitDrivers nor zeInit and zeDriverGet";
+            return false;
+        }
+        const result rc = table.Init(0);
+        if (rc != 0) {
+            load_err = "zeInit(0): " + zc_hex((uint32_t) rc);
+            return false;
+        }
+        return true;
+    }();
+    if (!ok) {
+        err = load_err;
+        return nullptr;
+    }
+    return &table;
+}
+
+// the GPU and NPU driver handles, through the same entry point that initialised them
+static bool zc_drivers(const api & ze, std::vector<handle> & out) {
+    init_driver_type_desc d    = { STYPE_INIT_DRIVER_TYPE_DESC, nullptr,
+                                   INIT_DRIVER_TYPE_FLAG_GPU | INIT_DRIVER_TYPE_FLAG_NPU };
+    auto                  list = [&](uint32_t * n, handle * h) {
+        return ze.InitDrivers ? ze.InitDrivers(n, h, &d) : ze.DriverGet(n, h);
+    };
+    uint32_t n = 0;
+    if (list(&n, nullptr) != 0 || n == 0) {
+        return false;
+    }
+    out.resize(n);
+    if (list(&n, out.data()) != 0) {
+        return false;
+    }
+    out.resize(n);
+    return true;
+}
+
+bool find_device(const api &         ze,
+                 uint32_t            type,
+                 uint32_t            flags,
+                 handle &            driver,
+                 handle &            device,
+                 device_properties * props) {
+    std::vector<handle> drivers;
+    if (!zc_drivers(ze, drivers)) {
+        return false;
+    }
+    const uint32_t nd = (uint32_t) drivers.size();
+    for (uint32_t i = 0; i < nd; i++) {
+        uint32_t n = 0;
+        if (ze.DeviceGet(drivers[i], &n, nullptr) != 0 || n == 0) {
+            continue;
+        }
+        std::vector<handle> devs(n);
+        if (ze.DeviceGet(drivers[i], &n, devs.data()) != 0) {
+            continue;
+        }
+        for (uint32_t j = 0; j < n; j++) {
+            device_properties p;
+            std::memset(&p, 0, sizeof(p));
+            p.stype = STYPE_DEVICE_PROPERTIES;
+            if (ze.DeviceGetProperties(devs[j], &p) != 0 || p.type != type || (p.flags & flags) != flags) {
+                continue;
+            }
+            driver = drivers[i];
+            device = devs[j];
+            if (props) {
+                *props = p;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace zc_ze
+
+// One Level Zero context on the NPU, shared by all npu_host regions and reference-counted: created with the first
+// region, destroyed with the last. Heap-allocated and never freed, so a region destroyed during exit still finds it.
+struct zc_npu_state {
+    std::mutex    mu;
+    zc_ze::handle driver      = nullptr;
+    zc_ze::handle device      = nullptr;
+    zc_ze::handle ctx         = nullptr;
+    uint64_t      max_alloc   = 0;           // the device's maxMemAllocSize
+    int           refs        = 0;
+    int           pinnable[2] = { -1, -1 };  // host_pinnable of this context's mappings, by caching flag; -1 = unknown
+};
+
+static zc_npu_state & zc_npu() {
+    static zc_npu_state * s = new zc_npu_state();
+    return *s;
+}
+
+static bool zc_npu_acquire(const zc_ze::api *& ze, zc_ze::handle & ctx, uint64_t & max_alloc, std::string & err) {
+    ze = zc_ze::get(err);
+    if (!ze) {
+        return false;
+    }
+    zc_npu_state &              s = zc_npu();
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (s.refs == 0) {
+        zc_ze::device_properties props;
+        if (!zc_ze::find_device(*ze, zc_ze::DEVICE_TYPE_VPU, 0, s.driver, s.device, &props)) {
+            err = "no NPU (a Level Zero device of type VPU)";
+            return false;
+        }
+        zc_ze::device_external_memory_properties em;
+        std::memset(&em, 0, sizeof(em));
+        em.stype = zc_ze::STYPE_DEVICE_EXTERNAL_MEMORY_PROPERTIES;
+        // a driver without the query still gets the allocation attempt; one that answers must list dma-buf export
+        if (ze->DeviceGetExternalMemoryProperties(s.device, &em) == 0 &&
+            !(em.memoryAllocationExportTypes & zc_ze::EXTERNAL_MEMORY_TYPE_FLAG_DMA_BUF)) {
+            err = "the NPU driver does not export allocations as dma-buf (export types " +
+                  zc_hex(em.memoryAllocationExportTypes) + ")";
+            return false;
+        }
+        zc_ze::context_desc cd = { zc_ze::STYPE_CONTEXT_DESC, nullptr, 0 };
+        const zc_ze::result rc = ze->ContextCreate(s.driver, &cd, &s.ctx);
+        if (rc != 0) {
+            s.ctx = nullptr;
+            err   = "zeContextCreate on the NPU: " + zc_hex((uint32_t) rc);
+            return false;
+        }
+        s.max_alloc = props.maxMemAllocSize;
+    }
+    s.refs++;
+    ctx       = s.ctx;
+    max_alloc = s.max_alloc;
+    return true;
+}
+
+static void zc_npu_drop() {
+    std::string                 err;
+    const zc_ze::api *          ze = zc_ze::get(err);
+    zc_npu_state &              s  = zc_npu();
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (s.refs > 0 && --s.refs == 0) {
+        if (ze && s.ctx) {
+            ze->ContextDestroy(s.ctx);
+        }
+        s.ctx         = nullptr;
+        s.pinnable[0] = s.pinnable[1] = -1;
+    }
+}
+
+// Whether every mapping of [p, p + n) holds ordinary pages that get_user_pages can pin (O_DIRECT, cudaHostRegister):
+// false when /proc/self/smaps shows VmFlags pf (VM_PFNMAP) or io (VM_IO) for a part of it, or a part is not mapped.
+// Unknown (no smaps) counts as pinnable: the consumers still check their own calls.
+static bool zc_range_pinnable(const void * p, size_t n) {
+    FILE * f = std::fopen("/proc/self/smaps", "r");
+    if (!f) {
+        return true;
+    }
+    const uintptr_t lo = (uintptr_t) p, hi = lo + n;
+    uintptr_t       covered  = lo;  // the vmas are listed in address order
+    bool            in       = false;
+    bool            pinnable = true;
+    char            line[1024];
+    while (std::fgets(line, sizeof(line), f)) {
+        unsigned long a = 0, b = 0;
+        char          perms[8];
+        if (std::sscanf(line, "%lx-%lx %7s", &a, &b, perms) == 3 && std::strlen(perms) == 4) {
+            in = a < hi && b > lo;
+            if (in) {
+                if (a > covered) {
+                    pinnable = false;  // a hole in the range
+                }
+                if (b > covered) {
+                    covered = b;
+                }
+            }
+            continue;
+        }
+        if (in && std::strncmp(line, "VmFlags:", 8) == 0) {
+            char * save = nullptr;
+            for (char * t = strtok_r(line + 8, " \n", &save); t; t = strtok_r(nullptr, " \n", &save)) {
+                if (!std::strcmp(t, "pf") || !std::strcmp(t, "io")) {
+                    pinnable = false;
+                }
+            }
+        }
+    }
+    std::fclose(f);
+    return pinnable && covered >= hi;
+}
+
+// host_pinnable of an npu_host mapping: the mapping type is the driver's choice for the allocation flags, the same for
+// every allocation of one context, so smaps (which walks every vma of the process) is read once per context and flags
+static bool zc_npu_pinnable(const void * p, size_t n, bool cached) {
+    zc_npu_state &              s = zc_npu();
+    std::lock_guard<std::mutex> lock(s.mu);
+    int &                       v = s.pinnable[cached ? 1 : 0];
+    if (v < 0) {
+        v = zc_range_pinnable(p, n) ? 1 : 0;
+    }
+    return v == 1;
+}
+
+bool llama_zc_npu_present(std::string & why) {
+    const zc_ze::api * ze = zc_ze::get(why);
+    if (!ze) {
+        return false;
+    }
+    zc_ze::handle driver = nullptr, device = nullptr;
+    if (!zc_ze::find_device(*ze, zc_ze::DEVICE_TYPE_VPU, 0, driver, device, nullptr)) {
+        why = "no NPU (a Level Zero device of type VPU)";
+        return false;
+    }
+    return true;
+}
+
+llama_zc_region * llama_zc_region::create_npu_host(size_t size, std::string & err) {
+    const zc_ze::api * ze        = nullptr;
+    zc_ze::handle      ctx       = nullptr;
+    uint64_t           max_alloc = 0;
+    if (!zc_npu_acquire(ze, ctx, max_alloc, err)) {
+        err = "npu_host: " + err;
+        return nullptr;
+    }
+    std::unique_ptr<llama_zc_region> r(new llama_zc_region());
+    r->size_   = size;
+    r->kind_   = LLAMA_ZC_NPU_HOST;
+    r->ze_ctx_ = ctx;  // from here on the destructor frees the allocation and drops the context reference
+    if (max_alloc && size > max_alloc) {
+        err = "npu_host: region of " + std::to_string(size) + " bytes exceeds the NPU's maxMemAllocSize " +
+              std::to_string(max_alloc);
+        return nullptr;
+    }
+    zc_ze::external_memory_export_desc ex = { zc_ze::STYPE_EXTERNAL_MEMORY_EXPORT_DESC, nullptr,
+                                              zc_ze::EXTERNAL_MEMORY_TYPE_FLAG_DMA_BUF };
+    zc_ze::host_mem_alloc_desc hd = { zc_ze::STYPE_HOST_MEM_ALLOC_DESC, &ex, zc_ze::HOST_MEM_ALLOC_FLAG_BIAS_CACHED };
+    void *                     p  = nullptr;
+    zc_ze::result              rc = ze->MemAllocHost(ctx, &hd, size, llama_zc_page_size(), &p);
+    if (rc != 0) {
+        hd.flags = 0;  // a driver that refuses the caching hint picks its own
+        p        = nullptr;
+        rc       = ze->MemAllocHost(ctx, &hd, size, llama_zc_page_size(), &p);
+    }
+    if (rc != 0 || !p) {
+        err = "npu_host: zeMemAllocHost with a dma-buf export descriptor (" + std::to_string(size) +
+              " bytes): " + zc_hex((uint32_t) rc);
+        return nullptr;
+    }
+    r->ptr_                                 = p;
+    zc_ze::external_memory_export_fd    efd = { zc_ze::STYPE_EXTERNAL_MEMORY_EXPORT_FD, nullptr,
+                                                zc_ze::EXTERNAL_MEMORY_TYPE_FLAG_DMA_BUF, -1 };
+    zc_ze::memory_allocation_properties mp;
+    std::memset(&mp, 0, sizeof(mp));
+    mp.stype = zc_ze::STYPE_MEMORY_ALLOCATION_PROPERTIES;
+    mp.pNext = &efd;
+    rc       = ze->MemGetAllocProperties(ctx, p, &mp, nullptr);
+    if (rc != 0 || efd.fd < 0) {
+        err = "npu_host: zeMemGetAllocProperties gave no dma-buf fd: " + zc_hex((uint32_t) rc);
+        return nullptr;
+    }
+    r->fd_ = efd.fd;  // owned by the region, closed by the destructor
+    // the driver exports without DRM_CLOEXEC: until this fcntl, a fork + exec in another thread can inherit the fd
+    if (fcntl(r->fd_, F_SETFD, FD_CLOEXEC) < 0) {
+        err = "npu_host: " + zc_errno("fcntl(FD_CLOEXEC) on the exported dma-buf");
+        return nullptr;
+    }
+    r->pinnable_ = zc_npu_pinnable(p, size, hd.flags != 0);
+    return r.release();
+}
+
+void llama_zc_region::release_npu_host() {
+    if (!ze_ctx_) {
+        return;
+    }
+    if (ptr_) {
+        std::string        err;
+        const zc_ze::api * ze = zc_ze::get(err);
+        if (ze) {
+            ze->MemFree(ze_ctx_, ptr_);
+        }
+        ptr_ = nullptr;  // freed by the driver, not munmap
+    }
+    ze_ctx_ = nullptr;
+    zc_npu_drop();
 }
 
 #endif  // LLAMA_EXT_ZERO_COPY && __linux__

@@ -389,9 +389,11 @@ if (LLAMA_EXT_MODEL_TUNE)
     # tools/optimizer layer B: env.* keys in router presets
     llama_build_and_test(test-ext-preset-env.cpp  LABEL behavior)
 endif()
-if (LLAMA_EXT_ZERO_COPY)
-    # tools/optimizer P2-T18: zero-copy allocator (self-contained: compiles the allocator source itself)
-    llama_build_and_test(test-ext-zc-alloc.cpp ../src/ext/llama-zc-alloc.cpp  LABEL behavior  LINK Threads::Threads
+if (LLAMA_EXT_ZERO_COPY AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # tools/optimizer P2-T18: zero-copy allocator (self-contained: compiles the allocator sources itself)
+    # P2-T19: npu_host kind and the device legs (--kind K); Level Zero, OpenCL and CUDA are opened with dlopen
+    llama_build_and_test(test-ext-zc-alloc.cpp test-ext-zc-devices.cpp ../src/ext/llama-zc-alloc.cpp
+                         LABEL behavior  LINK Threads::Threads ${CMAKE_DL_LIBS}
                          ARGS ${CMAKE_CURRENT_BINARY_DIR})
     target_compile_definitions(test-ext-zc-alloc PRIVATE LLAMA_EXT_ZERO_COPY ZC_TEST_DIR="${CMAKE_CURRENT_BINARY_DIR}")
 endif()

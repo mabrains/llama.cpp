@@ -3,6 +3,9 @@
 // Zero-copy allocator (tools/optimizer P2-T18). Compiled only with LLAMA_EXT_ZERO_COPY on Linux; OFF = upstream.
 // A region is a page-aligned block of host memory that is either plain anonymous memory or a udmabuf (a memfd
 // exported as a dma-buf through /dev/udmabuf), so another device can import it by file descriptor.
+// P2-T19 adds npu_host: a Level Zero host allocation in the NPU's context, exported as a dma-buf (Level Zero is
+// opened with dlopen at run time; declarations in llama-zc-ze.h). Its CPU mapping is a driver mapping that
+// cudaHostRegister refuses (host_pinnable() is false); see docs/plans/contracts/P2-T19.md for the CUDA consequence.
 // Run-time switch: env LLAMA_EXT_ZERO_COPY = 0|1|auto (auto = off unless a tune table or preset enables it).
 //
 // udmabuf size limit: the kernel module refuses a region larger than its parameter
@@ -17,9 +20,24 @@
 #    include <string>
 
 enum llama_zc_kind {
-    LLAMA_ZC_ANON    = 0,  // anonymous mmap, fd() == -1
-    LLAMA_ZC_UDMABUF = 1,  // memfd + UDMABUF_CREATE, fd() is the dma-buf
+    LLAMA_ZC_ANON     = 0,  // anonymous mmap, fd() == -1
+    LLAMA_ZC_UDMABUF  = 1,  // memfd + UDMABUF_CREATE, fd() is the dma-buf
+    LLAMA_ZC_NPU_HOST = 2,  // Level Zero host allocation of the NPU, fd() is its exported dma-buf
 };
+
+// the order in which a consumer that needs a dma-buf tries the kinds when none is named (decision Q4: NPU-owned
+// memory first, udmabuf next, anonymous pages last): it takes the first kind whose create() succeeds
+inline constexpr llama_zc_kind llama_zc_kind_order[] = { LLAMA_ZC_NPU_HOST, LLAMA_ZC_UDMABUF, LLAMA_ZC_ANON };
+
+// the kind names of --zc-kind and env LLAMA_EXT_ZC_KIND: "anon", "udmabuf", "npu_host"
+const char * llama_zc_kind_name(llama_zc_kind kind);
+
+// true and kind set for one of the kind names; false for anything else, including "auto" and "" (the caller's default)
+bool llama_zc_kind_from_str(const std::string & s, llama_zc_kind & kind);
+
+// whether an npu_host region can be tried: the Level Zero loader opens, the drivers initialise and one has an NPU
+// (device type VPU); false with why set otherwise. create(..., LLAMA_ZC_NPU_HOST) can still fail after true.
+bool llama_zc_npu_present(std::string & why);
 
 // system page size (sysconf)
 size_t llama_zc_page_size();
@@ -66,8 +84,16 @@ class llama_zc_region {
     // (the errno text is included, e.g. when /dev/udmabuf cannot be opened).
     static llama_zc_region * create(size_t size, llama_zc_kind kind, std::string & err);
 
-    // dma-buf fd to export (udmabuf), -1 for anonymous regions
+    // dma-buf fd to export (udmabuf, npu_host), -1 for anonymous regions
     int fd() const { return fd_; }
+
+    // whether other drivers can pin ptr() through the page tables (O_DIRECT, cudaHostRegister): true for anon and
+    // udmabuf (ordinary pages); for npu_host read from /proc/self/smaps, false for a driver PFN or IO mapping (then
+    // cudaHostRegister fails and fill_from_file's O_DIRECT reads go through a bounce buffer)
+    bool host_pinnable() const { return pinnable_; }
+
+    // the Level Zero context (ze_context_handle_t) that owns an npu_host allocation, nullptr for the other kinds
+    void * ze_context() const { return ze_ctx_; }
 
     void * ptr() const { return ptr_; }
 
@@ -96,13 +122,33 @@ class llama_zc_region {
                         size_t              region_off  = 0,
                         bool *              used_direct = nullptr);
 
+    // Make CPU writes to [off, off + len) visible to a device that reads the region's dma-buf without snooping the
+    // CPU's caches: an iGPU whose driver maps the import non-coherently (i915 on parts whose GPU does not share the
+    // CPU's last-level cache, e.g. Arrow Lake) writes the CPU caches back only when it first maps the import, so a
+    // later CPU write can stay in the CPU caches while the GPU reads the old bytes from memory (P2-T19b). The exporters
+    // do not help here: DMA_BUF_IOCTL_SYNC on the NPU driver's dma-buf (generic DRM PRIME ops) only waits for fences,
+    // and udmabuf does no cache maintenance on x86. So this writes the range's cache lines back to memory (x86:
+    // clflushopt, else clflush, then sfence), then brackets the access with DMA_BUF_IOCTL_SYNC START | WRITE and
+    // END | WRITE for exporters that do maintain caches (START also waits for the devices' fences on the dma-buf).
+    // Call it after CPU writes and before a device reads them through an import;
+    // fill_from_file does it for the bytes it placed. Cost: one pass over the cache lines of the range, no copy and no
+    // re-import. No-op for a region without a dma-buf (anon). False and err set when the range does not fit the region
+    // or the ioctl fails.
+    bool sync_for_device(size_t off, size_t len, std::string & err) const;
+
   private:
     llama_zc_region()    = default;
-    int           fd_    = -1;  // dma-buf fd (udmabuf only)
+    int           fd_    = -1;  // dma-buf fd (udmabuf, npu_host)
     int           memfd_ = -1;  // backing memfd (udmabuf only)
     void *        ptr_   = nullptr;
     size_t        size_  = 0;
     llama_zc_kind kind_  = LLAMA_ZC_ANON;
+
+    // npu_host (the end of llama-zc-alloc.cpp)
+    static llama_zc_region * create_npu_host(size_t size, std::string & err);
+    void                     release_npu_host();   // zeMemFree and the context reference; not munmap
+    void *                   ze_ctx_   = nullptr;  // the NPU's Level Zero context (shared, counted)
+    bool                     pinnable_ = true;     // host_pinnable()
 };
 
 #endif  // LLAMA_EXT_ZERO_COPY && __linux__
