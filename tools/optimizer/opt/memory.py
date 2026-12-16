@@ -27,6 +27,16 @@ def sparse_header_file(src, header, out_path):
     return out_path
 
 
+def sparse_shard_files(hf, repo, revision, files, shards, out_dir):
+    """One sparse header-only file per shard under the real shard names (the loader finds the others by name).
+    files: [(path, size, sha)] of the quant; shards: per-shard {data_start, file_size} (opt.gguf.merge_shards'
+    shard_files). Only each shard's header is range-read. Returns the first shard's path (what llama-fit-params gets)."""
+    from .hf import RemoteSource
+    for fl, info in zip(files, shards):
+        sparse_header_file(RemoteSource(hf, repo, fl[0], revision, fl[1]), info, os.path.join(out_dir, os.path.basename(fl[0])))
+    return os.path.join(out_dir, os.path.basename(files[0][0]))
+
+
 LINE = re.compile(r"^(\S+)\s+(\d+)\s+(\d+)\s+(\d+)\s*$")
 
 

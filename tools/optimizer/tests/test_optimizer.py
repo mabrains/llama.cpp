@@ -631,6 +631,79 @@ class TSplitMoe(unittest.TestCase):
             with open(out, "rb") as f:
                 self.assertEqual(f.read(h["data_start"]), open(a, "rb").read()[:h["data_start"]])
 
+    def test_split_projection_end_to_end(self):
+        """Two synthetic shards served by a local range server: only headers are fetched, one sparse file per shard
+        with the real name, and the (fake) llama-fit-params gets the first shard."""
+        import http.server
+        import threading
+        from opt import hf as hfmod
+
+        served, ranges = {}, []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                b = served.get(self.path.rsplit("/", 1)[-1])
+                if b is None:
+                    self.send_error(404)
+                    return
+                a, z = self.headers["Range"].split("=")[1].split("-")
+                a, z = int(a), min(int(z), len(b) - 1)
+                ranges.append((self.path.rsplit("/", 1)[-1], a, z))
+                body = b[a:z + 1]
+                self.send_response(206)
+                self.send_header("Content-Range", "bytes %d-%d/%d" % (a, z, len(b)))
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        with tempfile.TemporaryDirectory() as d:
+            names = ["m-00001-of-00002.gguf", "m-00002-of-00002.gguf"]
+            for nm, nv in zip(names, (300, 20)):
+                p = os.path.join(d, "src_" + nm)
+                tiny_gguf(p, n_vocab=nv)
+                with open(p, "rb") as f:
+                    served[nm] = f.read() + b"\2" * (1 << 20)         # weights far beyond the header
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                with mock.patch.object(hfmod, "API", "http://127.0.0.1:%d" % srv.server_address[1]):
+                    hf = hfmod.HF(os.path.join(d, "hfc"), min_gap_s=0)
+                    files = [(nm, len(served[nm]), None) for nm in names]
+                    hs = [gguf.read_header(hfmod.RemoteSource(hf, "o/r", nm, "main", sz), {}, chunk=1 << 10)
+                          for nm, sz, _ in files]
+                    m = gguf.merge_shards(hs)
+                    first = memory.sparse_shard_files(hf, "o/r", "main", files, m["shard_files"], os.path.join(d, "sp"))
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                th.join()
+            self.assertTrue(ranges)
+            for nm in names:
+                ds = next(x["data_start"] for x, n in zip(m["shard_files"], names) if n == nm)
+                mine = [r for r in ranges if r[0] == nm]
+                self.assertTrue(mine)
+                self.assertTrue(all(z < ds + 1024 for _, a, z in mine), mine)     # no weight bytes (1 MiB of them)
+                self.assertTrue(all(z - a < 1 << 20 for _, a, z in mine))
+            self.assertEqual(sorted(os.listdir(os.path.join(d, "sp"))), names)
+            for nm in names:
+                self.assertEqual(os.path.getsize(os.path.join(d, "sp", nm)), len(served[nm]))
+            self.assertEqual(first, os.path.join(d, "sp", names[0]))
+            os.makedirs(os.path.join(d, "bin"))
+            exe = os.path.join(d, "bin", "llama-fit-params")
+            with open(exe, "w") as f:
+                f.write("#!/bin/sh\necho \"$@\" > '%s'\necho 'CUDA0 100 20 5'\n" % os.path.join(d, "argv.txt"))
+            os.chmod(exe, 0o755)
+            proj = memory.project(os.path.join(d, "bin"), first, ["-c", "1024"])
+            self.assertTrue(proj["ok"])
+            with open(os.path.join(d, "argv.txt")) as f:
+                argv = f.read().split()
+            self.assertEqual(argv[argv.index("-m") + 1], os.path.join(d, "sp", names[0]))
+            self.assertNotIn(names[1], argv)
+
     def test_placement_bytes_moe(self):
         from opt import modelsflow as mf
         t = lambda name, size: [name, [1], 0, 0, size]  # noqa: E731

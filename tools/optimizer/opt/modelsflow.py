@@ -489,9 +489,7 @@ def fit_row(s, an, repo, rev, g, h, f, mach, cal, dry_run=True):
     if not shards or len(shards) != len(g["files"]):
         return {"note": "split GGUF: the per-shard header sizes are missing; re-read the headers"}
     try:
-        for fl, info in zip(g["files"], shards):
-            memory.sparse_header_file(RemoteSource(an.hf, repo, fl[0], rev, fl[1]), info,
-                                      os.path.join(sp_dir, os.path.basename(fl[0])))
+        memory.sparse_shard_files(an.hf, repo, rev, g["files"], shards, sp_dir)
     except (HFError, OSError) as e:
         return {"error": str(e)[:200]}
     if not dry_run:
