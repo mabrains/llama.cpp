@@ -112,7 +112,7 @@ def direct_reference(n_convs=4, mode="serve", cap=8, tail=8, seed=0, tau=1e-6, p
 
 def dummy_meta(mode, cap, tail, seed, tau, n):
     sha = "a" * 64
-    return {"mode": mode, "reference_engine": "fake", "model_file": "m.gguf", "model_sha256": sha, "model_files": [], "model_sha256_source": "computed",
+    return {"mode": mode, "reference_engine": "fake", "model_file": "m.gguf", "model_sha256": sha, "model_sha256_all": sha, "model_files": [], "model_sha256_source": "computed",
             "n_vocab": fp.V, "vocab_sha256": fp.VOCAB_SHA, "build_commit": "fake", "projector_sha256": sha, "binary_files": [],
             "ref_args": REF_ARGS.split(), "ref_env": {}, "settings": {"tau": tau, "cap": cap, "tail_samples": tail, "seed": seed,
                                                                       "n_ctx": 4096, "qs_roles": [1] if mode == "serve" else [1, 2],

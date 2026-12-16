@@ -20,7 +20,7 @@ import numpy as np  # noqa: E402
 
 import qs_common as qc  # noqa: E402
 
-REQUIRED_META = ("format", "compat", "row_semantics", "roles", "mode", "reference_engine", "model_file", "model_sha256",
+REQUIRED_META = ("format", "compat", "row_semantics", "roles", "mode", "reference_engine", "model_file", "model_sha256", "model_sha256_all",
                  "model_files", "model_sha256_source", "n_vocab", "vocab_sha256", "build_commit", "projector_sha256", "binary_files", "ref_args",
                  "ref_env", "settings", "generation", "corpus_sha256", "prompts_sha256", "manifest_sha256",
                  "manifest_format", "manifest_seed", "ids", "kinds", "sources", "licences", "n_convs", "ref_key", "created")
@@ -61,6 +61,13 @@ def check_ref_args(args):
             probs.append("several devices need -sm none or an explicit -ts")
     if any(f.startswith("--chat-template") for f, _ in pa):
         probs.append("--chat-template* is not allowed")
+    toks = [qc.option_name(t) for t in (__import__("shlex").split(args) if isinstance(args, str) else list(args))]
+    bad = sorted({t for t in toks if t in qc.NETWORK_OPTIONS})
+    if bad:
+        probs.append("network-fetch options are refused (local files only): %s" % ", ".join(bad))
+    bad = sorted({t for t in toks if t in qc.EXTRA_FILE_OPTIONS})
+    if bad:
+        probs.append("options that load files outside the model identity are refused: %s" % ", ".join(bad))
     return probs
 
 
@@ -269,7 +276,7 @@ def slim(tensors, keep_roles, **recut):
 # ---------------------------------------------------------------------------------------------------- ref key and runs
 def ref_key(meta):
     st = _settings(meta)
-    parts = [meta["model_sha256"], meta["build_commit"], meta["projector_sha256"], qc.normalize_args(json.loads(meta["ref_args"])),
+    parts = [meta["model_sha256"], meta.get("model_sha256_all"), meta["build_commit"], meta["projector_sha256"], qc.normalize_args(json.loads(meta["ref_args"])),
              json.loads(meta["ref_env"]), st.get("limit_per_kind"), meta["mode"], st.get("tau"), st.get("cap"), st.get("tail_samples"), st.get("seed"),
              meta["prompts_sha256"], meta["manifest_sha256"]]
     return hashlib.sha256(json.dumps(parts, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:12]
@@ -318,7 +325,10 @@ def _run(a, cfg, cmd, env, log, workload, outputs=()):
     failure = None if ok else "exit %d" % rc
     if side:
         try:
-            ok = qc.read_sidecar(side).get("ok") is not False and ok
+            sd = qc.read_sidecar(side)
+            if sd.get("ok") is False:
+                ok = False
+                failure = failure or str(sd.get("failure") or "sidecar ok:false")
         except (ValueError, OSError) as e:
             ok, failure = False, str(e)
     out_sha = qc.file_sha256(cmd[cmd.index("--qs-out") + 1]) if side and os.path.exists(cmd[cmd.index("--qs-out") + 1]) else None
@@ -433,14 +443,15 @@ def _meta(a, cfg, mode, recs, corpus_sha, cside, side, by_id, manifest, ref_args
                 "seed": cfg["qsuite_seed"], "qs_roles": roles_sel, "smoke_stride": cfg["qsuite_smoke_stride"]})
     eff["n_ctx"] = eff.get("n_ctx") or n_ctx
     eff["limit_per_kind"] = a.get("limit_per_kind")
-    cuda = {k: v for k, v in (side.get("env") or {}).items() if k.startswith("CUDA_")}
+    cuda = {k: v for k, v in (side.get("env") or {}).items() if k.startswith("CUDA_") and not qc.secret_name(k)}
     ref_env = _extras(a.get("ref_env"))          # exactly what ran
     ref_env.update(cuda)
     srcs = [by_id[r["id"]].get("repo", "") for r in recs]
     lic = {by_id[r["id"]].get("repo", ""): manifest["repos"].get(by_id[r["id"]].get("repo", ""), {}).get("license", "") for r in recs}
     return {"mode": mode, "reference_engine": "llama.cpp llama-qsuite (%s)" % side.get("build_commit", ""),
             "model_file": side.get("model_file"), "model_sha256": side.get("model_sha256"),
-            "model_files": qc.model_files_of(a["model"]), "model_sha256_source": side.get("model_sha256_source", "unknown"), "n_vocab": side.get("n_vocab"), "vocab_sha256": side.get("vocab_sha256"),
+            "model_files": side.get("model_files") or qc.model_files_of(a["model"]), "model_sha256_all": side.get("model_sha256_all"),
+            "model_sha256_source": side.get("model_sha256_source", "unknown"), "n_vocab": side.get("n_vocab"), "vocab_sha256": side.get("vocab_sha256"),
             "build_commit": side.get("build_commit"), "projector_sha256": side.get("projector_sha256"),
             "binary_files": side.get("binary_files", []), "ref_args": ref_args, "ref_env": ref_env, "settings": eff,
             "generation": cside.get("generation", {}), "corpus_sha256": corpus_sha, "prompts_sha256": prompts_sha,

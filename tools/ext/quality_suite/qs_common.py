@@ -446,7 +446,7 @@ def iter_qsdp(path):
 
 
 SIDECAR_REQUIRED = ("format", "mode", "ok", "argv")
-SIDECAR_OK_REQUIRED = ("env", "model_sha256", "n_vocab", "vocab_sha256", "build_commit", "projector_sha256",
+SIDECAR_OK_REQUIRED = ("env", "model_sha256", "model_sha256_all", "model_files", "model_sha256_source", "n_vocab", "vocab_sha256", "build_commit", "projector_sha256",
                        "binary_files", "n_ctx", "n_batch", "n_ubatch", "n_threads", "type_k", "type_v", "flash_attn",
                        "n_gpu_layers", "fit_params", "output_sha256")
 
@@ -481,6 +481,20 @@ ARG_ALIASES = {
     "-ot": "-ot", "--override-tensor": "-ot", "-m": "-m", "--model": "-m", "-ncmoe": "-ncmoe",
     "--n-cpu-moe": "-ncmoe",
 }
+
+
+def option_name(tok):
+    """An option-name token as the parser sees it: the part before '=', with '_' turned into '-' in '--' names; '' for a non-option."""
+    if len(tok) < 2 or not tok.startswith("-"):
+        return ""
+    n = tok.split("=", 1)[0]
+    return n.replace("_", "-") if n.startswith("--") else n
+
+
+# the same names as is_network_option() / the lora, control-vector and config-file refusals in llama-qsuite.cpp
+NETWORK_OPTIONS = frozenset(("-hf", "-hfr", "--hf-repo", "-hff", "--hf-file", "-hft", "--hf-token", "-mu", "--model-url", "-dr",
+                             "--docker-repo", "-mmu", "--mmproj-url", "--spec-draft-hf", "-hfd", "-hfrd", "--hf-repo-draft"))
+EXTRA_FILE_OPTIONS = frozenset(("--lora", "--lora-scaled", "--control-vector", "--control-vector-scaled", "--preset", "--config", "--config-file"))
 
 
 def parse_args(args):

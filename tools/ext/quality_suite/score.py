@@ -319,10 +319,13 @@ def decide(session, stats, other_noise=None):
                 reasons.append("no noise variant: no verdict")
             else:
                 nf = st.get("nonfinite_rows", 0) > 0
-                v["lossless"] = "pass" if (not nf and st["dkld"] <= num["threshold_kld"]) else "fail"
-                v["top1"] = "pass" if st["dtop1"] <= num["threshold_top1"] else "fail"
+                bad = [x for x in ("dkld", "dkld_se", "dtop1", "dtop1_se") if not math.isfinite(st[x])]
+                v["lossless"] = "pass" if (not nf and not bad and st["dkld"] <= num["threshold_kld"]) else "fail"
+                v["top1"] = "pass" if (not bad and st["dtop1"] <= num["threshold_top1"]) else "fail"
                 if nf:
                     reasons.append("non-finite log-probabilities in %d rows" % st["nonfinite_rows"])
+                if bad:
+                    reasons.append("non-finite numbers (%s): the gate fails" % ", ".join(bad))
             if nm in expect and not (unreleased or stale):
                 if not deterministic:
                     v["identical"] = "nondeterministic"
@@ -332,7 +335,7 @@ def decide(session, stats, other_noise=None):
                 if not have_noise or N == 0:
                     v["budget"] = "no_noise"
                 else:
-                    v["budget"] = "pass" if st["dkld"] <= budget_k * N else "fail"
+                    v["budget"] = "pass" if (math.isfinite(st["dkld"]) and st["dkld"] <= budget_k * N) else "fail"
         for val in v.values():
             failed = failed or val == "fail"
             no_verdict = no_verdict or val in ("no_verdict", "nondeterministic", "no_noise")
@@ -396,6 +399,13 @@ def _kl_full(lp_p, lp_q):
     return float(np.cumsum(t)[-1])
 
 
+def _ln(x):
+    """ln x with ln 0 = -inf (a zero tail mass makes the KL infinite) and NaN for a NaN or negative input."""
+    if x > 0:
+        return math.log(x)
+    return -math.inf if x == 0 else math.nan
+
+
 def bias(ref, req, dump_ref, dump_cand, cfg=None, caps=(64, 256, 1024, 4096)):
     """Release check 4: K_hat and K_b against the exact full-vocabulary KL on the dumped rows, plus the recomputation of
     the stored rows from the reference dump. `req` is the request (path or dict); the dumps are paths."""
@@ -415,6 +425,7 @@ def bias(ref, req, dump_ref, dump_cand, cfg=None, caps=(64, 256, 1024, 4096)):
         if nr != len(rows):
             raise SessionError("bias: the %s dump has %d rows, the request %d" % (nm, nr, len(rows)))
     kl, khat, kb, convs, tvar = [], [], [], [], []
+    nonfinite = 0
     capk = {c: [] for c in caps}
     match = {"matched": 0, "boundary": 0, "mismatched": 0}
     for (seq, pos, lg_p), (seq2, pos2, lg_q), (si, c, rpos, head, tail) in zip(qc.iter_qsdp(dump_ref), qc.iter_qsdp(dump_cand), rows):
@@ -447,23 +458,26 @@ def bias(ref, req, dump_ref, dump_cand, cfg=None, caps=(64, 256, 1024, 4096)):
         Lq = qc.tail_mass(lp_q, head)
         Lp = float(tensors["leftover"][g])
         p = np.exp(slp.astype(np.float64))
-        Kb = float(np.sum(p * (slp.astype(np.float64) - lq_h))) + (Lp * (math.log(Lp) - math.log(Lq)) if Lp > 0 else 0.0)
+        Kb = float(np.sum(p * (slp.astype(np.float64) - lq_h))) + (Lp * (_ln(Lp) - _ln(Lq)) if Lp > 0 else 0.0)
         tr, tv = 0.0, 0.0
         if Lp > 0 and len(tail):
-            terms = (tensors["tail_lp"][t0:t1].astype(np.float64) - math.log(Lp)) - (lp_q[tail] - math.log(Lq))
-            tr = Lp * float(np.mean(terms))
-            tv = Lp * Lp * (float(np.var(terms, ddof=1)) / len(terms) if len(terms) > 1 else float(terms[0]) ** 2)
+            with np.errstate(all="ignore"):
+                terms = (tensors["tail_lp"][t0:t1].astype(np.float64) - _ln(Lp)) - (lp_q[tail] - _ln(Lq))
+                tr = Lp * float(np.mean(terms))
+                tv = Lp * Lp * (float(np.var(terms, ddof=1)) / len(terms) if len(terms) > 1 else float(terms[0]) ** 2)
         tvar.append(tv)
         full = _kl_full(lp_p, lp_q)
         kl.append(full)
         kb.append(Kb)
         khat.append(Kb + tr)
+        if not all(math.isfinite(x) for x in (full, Kb, Kb + tr, tv)):
+            nonfinite += 1
         convs.append(c)
         for cp in caps:
             hc = qc.head_cut(lp_p, tau, min(cp, len(lp_p)))
             Lc = qc.tail_mass(lp_p, hc)
             Lqc = qc.tail_mass(lp_q, hc)
-            kc = float(np.sum(np.exp(lp_p[hc]) * (lp_p[hc] - lp_q[hc]))) + (Lc * (math.log(Lc) - math.log(Lqc)) if Lc > 0 else 0.0)
+            kc = float(np.sum(np.exp(lp_p[hc]) * (lp_p[hc] - lp_q[hc]))) + (Lc * (_ln(Lc) - _ln(Lqc)) if Lc > 0 else 0.0)
             capk[cp].append(kc - full)
     kl, khat, kb, convs = np.array(kl), np.array(khat), np.array(kb), np.array(convs)
     B = int(cfg["qsuite_boot"])
@@ -475,28 +489,45 @@ def bias(ref, req, dump_ref, dump_cand, cfg=None, caps=(64, 256, 1024, 4096)):
         cnt = np.bincount(c, minlength=nk).astype(float)
         idx = _boot_idx(nk, B, seed_b)
         return float(S.sum() / cnt.sum()), float((S[idx].sum(1) / cnt[idx].sum(1)).std(ddof=1))
+    with np.errstate(all="ignore"):
+        return _bias_result(cfg, boot, kl, khat, kb, tvar, capk, convs, match, nonfinite, caps)
+
+
+def _bias_result(cfg, boot, kl, khat, kb, tvar, capk, convs, match, nonfinite, caps):
     kfull = boot(kl)
     b_hat = boot(khat - kl)
     b_buck = boot(kb - kl)
     k_se = float(cfg["qsuite_gate_k_se"])
-    reasons = []
+    reasons, notes = [], []
     release = True
-    if kfull[0] <= k_se * kfull[1]:
-        release = False
-        reasons.append("too close to measure bias: the candidate's KL is not above %g SE" % k_se)
     # (rev 1.2, coordinator decision after P5-T17 review S5): the allowance covers the tail-sample noise of the estimate
     se_tail = math.sqrt(float(np.sum(tvar))) / max(len(tvar), 1)
-    limit = cfg["qsuite_bias_frac"] * kfull[0] + 3.0 * se_tail
-    if abs(b_hat[0]) > limit:
+    frac = float(cfg["qsuite_bias_frac"])
+    limit = frac * kfull[0] + 3.0 * se_tail
+    finite = all(math.isfinite(x) for x in (kfull[0], kfull[1], b_hat[0], limit))
+    if not finite or nonfinite:
+        # every comparison below is False on NaN: refuse here, with the reason
         release = False
-        reasons.append("|bias| %.3g exceeds %g x KLD + 3 x SE(tail samples) = %.3g" % (b_hat[0], cfg["qsuite_bias_frac"], limit))
+        reasons.append("non-finite KL or bias (%d non-finite rows)" % nonfinite)
+    else:
+        if kfull[0] <= k_se * kfull[1]:
+            release = False
+            reasons.append("too close to measure bias: the candidate's KL is not above %g SE" % k_se)
+        if abs(b_hat[0]) > limit:
+            release = False
+            reasons.append("|bias| %.3g exceeds %g x KLD + 3 x SE(tail samples) = %.3g" % (abs(b_hat[0]), frac, limit))
+        if 3.0 * se_tail > frac * kfull[0]:
+            notes.append("3 x SE(tail samples) %.3g exceeds %g x KLD %.3g: release certifies |bias| <= %.3g only; raise "
+                         "qsuite_bias_rows or the tail samples for a %g%% certificate" % (3.0 * se_tail, frac, frac * kfull[0], limit, 100 * frac))
     if match["mismatched"]:
         release = False
         reasons.append("%d stored rows do not match the reference dump" % match["mismatched"])
+    res = float(limit / kfull[0]) if math.isfinite(limit) and kfull[0] > 0 and math.isfinite(kfull[0]) else None
     return {"rows": int(len(kl)), "convs": int(len(np.unique(convs))), "kl_full_mean": list(kfull),
             "kld_bucket_mean": list(boot(kb)), "kld_hat_mean": list(boot(khat)), "bias_bucket": list(b_buck),
-            "bias_hat": list(b_hat), "se_tail": se_tail, "bias_limit": limit, "caps": {str(c): list(boot(np.array(v))) for c, v in capk.items()},
-            "ref_matches_dump": match, "release": bool(release), "reasons": reasons}
+            "bias_hat": list(b_hat), "se_tail": se_tail, "bias_limit": limit, "bias_resolution": res, "nonfinite_rows": int(nonfinite),
+            "caps": {str(c): list(boot(np.array(v))) for c, v in capk.items()},
+            "ref_matches_dump": match, "release": bool(release), "reasons": reasons, "notes": notes}
 
 
 def tokens_at(tensors, g):
@@ -670,44 +701,59 @@ def run_session(args):
                "args": [str(x) for x in p["args"]], "args_diff": args_diff(plan[0]["args"], p["args"]),
                "env": rec_env, "out": out, "out_sha256": qc.file_sha256(out) if os.path.exists(out) else None,
                "sidecar": side_path, "ok": bool(ok), "failure": failure, "log": log_path,
-               "projector_sha256": side.get("projector_sha256"), "seconds": round(time.time() - t0, 3)}
+               "projector_sha256": side.get("projector_sha256"), "model_sha256_all": side.get("model_sha256_all"),
+               "seconds": round(time.time() - t0, 3)}
         runs.append(rec)
         pending.append((p, cmd, rec_env, rec))
         if p["role"] == "control_start" and not ok:
             break
-    _check_sameness(runs, meta, req_sha)
+    stats_box = {}
+    try:
+        _check_sameness(runs, meta, req_sha)
+    except BaseException:
+        _store_runs(args, cfg, mode, sl, meta, req_sha, pending, stats_box, {"store_records": []})     # an aborted session keeps what ran
+        raise
     c0 = next((r for r in runs if r["role"] == "control_start"), {})
     c1 = next((r for r in runs if r["role"] == "control_end"), {})
     ref_info = {"path": args.get("ref_path"), "file_sha256": qc.file_sha256(args["ref_path"]) if args.get("ref_path") else None,
                 "ref_key": meta.get("ref_key"), "released": bool(args.get("released", _released(args))),
-                "projector_sha256": meta.get("projector_sha256")}
+                "projector_sha256": meta.get("projector_sha256"), "model_sha256": meta.get("model_sha256"),
+                "model_sha256_all": meta.get("model_sha256_all"), "model_files": json.loads(meta["model_files"]) if meta.get("model_files") else None}
     session = {"format": "llama-qsuite-session-v1", "ref": ref_info,
                "mode": mode, "slice": sl, "request_sha256": req_sha, "runs": runs,
                "deterministic": bool(c0.get("out_sha256") and c0.get("out_sha256") == c1.get("out_sha256")),
                "noise_variants": [r["name"] for r in runs if r["role"] == "noise"], "cfg": gate_cfg(cfg),
                "expect_identical": list(args.get("expect_identical", [])), "allow_unreleased": bool(args.get("allow_unreleased")),
-               "model": os.path.basename(args["model"]), "started": plan and time.strftime("%Y-%m-%dT%H:%M:%S"), "control_args": control_tokens and plan[0]["args"]}
+               "model": os.path.basename(args["model"]), "model_sha256_all": c0.get("model_sha256_all"),
+               "model_files": _sidecar_files(c0), "started": plan and time.strftime("%Y-%m-%dT%H:%M:%S"), "control_args": control_tokens and plan[0]["args"]}
     session["ended"] = time.strftime("%Y-%m-%dT%H:%M:%S")
     session["store_records"] = []
-    if not args.get("no_store") and cfg.get("measurements_store"):
-        import qs_store
-        stats, _ = score_runs(session, ref)
-        for p, cmd, rec_env, rec in pending:
-            nums = {k: v for k, v in (stats.get(p["name"]) or {}).items() if isinstance(v, (int, float))}
-            if p["name"] == "control_start":
-                nums.update(stats.get("control_start", {}))
-            r = qs_store.record(args["work_dir"], cfg, os.path.dirname(os.path.abspath(p["bin"])), args["model"], cmd, rec_env,
-                                {"role": {"control_start": "control", "control_end": "control"}.get(p["role"], p["role"]),
-                                 "mode": mode, "slice": sl, "ref_key": meta.get("ref_key"), "request_sha256": req_sha,
-                                 "label": p["name"]},
-                                dict({"seconds": rec["seconds"], "out_sha256": rec["out_sha256"]}, **nums),
-                                ok=rec["ok"], failure=rec["failure"], log_path=rec["log"],
-                                store_mod=args.get("store_mod"), session_cls=args.get("session_cls"))
-            if r and r.get("id"):
-                session["store_records"].append(r["id"])
+    try:
+        if not args.get("no_store") and cfg.get("measurements_store"):
+            stats_box.update(score_runs(session, ref)[0])
+    finally:
+        _store_runs(args, cfg, mode, sl, meta, req_sha, pending, stats_box, session)
     with open(os.path.join(out_dir, "session.json"), "w") as f:
         json.dump(session, f, indent=1)
     return session
+
+
+def _store_runs(args, cfg, mode, sl, meta, req_sha, pending, stats, session):
+    """One store event per run; with the scores when they exist (an aborted session still records what ran)."""
+    if args.get("no_store") or not cfg.get("measurements_store"):
+        return
+    import qs_store
+    for p, cmd, rec_env, rec in pending:
+        nums = {k: v for k, v in (stats.get(p["name"]) or {}).items() if isinstance(v, (int, float))}
+        r = qs_store.record(args["work_dir"], cfg, os.path.dirname(os.path.abspath(p["bin"])), args["model"], cmd, rec_env,
+                            {"role": {"control_start": "control", "control_end": "control"}.get(p["role"], p["role"]),
+                             "mode": mode, "slice": sl, "ref_key": meta.get("ref_key"), "request_sha256": req_sha,
+                             "label": p["name"]},
+                            dict({"seconds": rec["seconds"], "out_sha256": rec["out_sha256"]}, **nums),
+                            ok=rec["ok"], failure=rec["failure"], log_path=rec["log"],
+                            store_mod=args.get("store_mod"), session_cls=args.get("session_cls"))
+        if r and r.get("id"):
+            session["store_records"].append(r["id"])
 
 
 def _released(args):
@@ -736,6 +782,13 @@ def _dedupe_model(cmd):
     return out
 
 
+def _sidecar_files(rec):
+    try:
+        return qc.read_sidecar(rec["sidecar"]).get("model_files")
+    except (KeyError, ValueError, OSError):
+        return None
+
+
 def _check_sameness(runs, meta, req_sha):
     st = json.loads(meta["settings"])
     sides = []
@@ -746,9 +799,11 @@ def _check_sameness(runs, meta, req_sha):
         return
     first = sides[0][1]
     for nm, s in sides:
-        for key in ("model_sha256", "vocab_sha256"):
+        for key in ("model_sha256", "model_sha256_all", "vocab_sha256"):
             if s[key] != first[key]:
                 raise SessionError("run %s differs in %s from the control" % (nm, key))
+        if meta.get("model_sha256_all") and s["model_sha256_all"] != meta["model_sha256_all"]:
+            raise SessionError("run %s uses another model than the reference (model_sha256_all differs)" % nm)
         if int(s["n_ctx"]) != int(st["n_ctx"]):
             raise SessionError("run %s has n_ctx %s, the reference has %s" % (nm, s["n_ctx"], st["n_ctx"]))
         if s.get("input_sha256") != req_sha:

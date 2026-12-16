@@ -34,6 +34,19 @@ class TestRefArgs(unittest.TestCase):
         bad(REF_ARGS + " --chat-template chatml", "chat-template")
         self.assertEqual(br.check_ref_args(REF_ARGS.split()), [])        # a list works too
 
+    def test_qs_p_15b_network_and_extra_file_options_refused(self):
+        # the names the projector refuses (llama-qsuite.cpp is_network_option), normalised like the parser; never values or paths
+        for opt in ("-hf a/b", "-hfr a/b", "--hf-repo a/b", "--hf-repo=a/b", "--hf_repo a/b", "-hff f", "--hf-file f", "-hft T", "--hf-token=T",
+                    "-mu http://x/y", "--model-url http://x/y", "--model_url=http://x/y", "-dr x/y", "--docker-repo x/y", "-mmu u",
+                    "--mmproj-url u", "--spec-draft-hf a/b", "-hfd a/b", "-hfrd a/b", "--hf-repo-draft a/b"):
+            probs = br.check_ref_args(REF_ARGS + " " + opt)
+            self.assertTrue(any("network" in p for p in probs), (opt, probs))
+        for opt in ("--lora x.gguf", "--lora-scaled x.gguf 0.5", "--control-vector c.gguf", "--control_vector=c.gguf", "--preset p.ini", "--config c.ini"):
+            probs = br.check_ref_args(REF_ARGS + " " + opt)
+            self.assertTrue(any("outside the model identity" in p for p in probs), (opt, probs))
+        self.assertEqual(br.check_ref_args(REF_ARGS + " --alias my-hf-model.gguf -m /models/x-hf.gguf"), [])   # values are never matched
+        self.assertTrue(br.check_ref_args(REF_ARGS.split() + ["--hf_repo=a/b"]))                                # a list works too
+
 
 class TestAssemble(unittest.TestCase):
     def setUp(self):

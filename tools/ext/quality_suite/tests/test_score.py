@@ -782,6 +782,177 @@ class TestStore(unittest.TestCase):
         with self.assertRaises(qs_store.StoreRefused):
             qs_store.record(w.work, w.cfg, "/bin", "m", [], {}, {}, {}, store_mod=FakeStore, session_cls=FakeSession)
 
+    def test_qs_p_41c_aborted_session_keeps_its_records(self):
+        class FakeStore:
+            calls = []
+
+            @staticmethod
+            def init(s):
+                pass
+
+            @staticmethod
+            def event(*a, **k):
+                FakeStore.calls.append((a, k))
+                return {"id": "r%d" % len(FakeStore.calls)}
+
+        class FakeSession:
+            def __init__(self, work, cfg, ui):
+                pass
+        w = World(n_prompts=4)
+        rc, out, text = w.build("serve", "ref")
+        self.assertEqual(rc, 0, text)
+        ref = os.path.join(out, "ref.serve.safetensors")
+        cfg = dict(w.cfg, measurements_store=os.path.join(w.dir, "m.jsonl"))
+        args = w.session_args(ref, os.path.join(w.dir, "sa"), candidates=[("a", REF_ARGS)], allow_unreleased=True, cfg=cfg, no_store=False,
+                              candidate_envs={"a": {"FAKE_ALL_SHA": "x"}}, store_mod=FakeStore, session_cls=FakeSession)
+        with self.assertRaises(score.SessionError):                      # the sameness check aborts after the runs ran
+            score.run_session(args)
+        labels = [a[5]["label"] for a, _ in FakeStore.calls]
+        self.assertIn("control_start", labels)
+        self.assertIn("a", labels)
+        self.assertTrue(all(k["ok"] for _, k in FakeStore.calls))
+
+
+class TestBiasHardening(unittest.TestCase):
+    """RB1 (non-finite and zero-mass candidates), RS1 (resolution), RS3 (se_tail, tail count, identity)."""
+    V, CAP, M, HIT = 2000, 4, 8, 3
+
+    @classmethod
+    def rows(cls, n=8, scale=0.5):
+        """A reference of n one-row conversations and the reference and candidate log-probabilities of each."""
+        rng = np.random.default_rng(11)
+        recs, rowsl, lps, lqs = [], [], [], []
+        for c in range(n):
+            lp = np.log(rng.dirichlet(np.full(cls.V, 20.0)))
+            lq = lp + rng.normal(scale=scale, size=cls.V)
+            lq -= np.log(np.exp(lq).sum())
+            head = qc.head_cut(lp, 1e-6, cls.CAP)
+            Lp = qc.tail_mass(lp, head)
+            tail = qc.tail_sample(lp, head, Lp, cls.M, 0, c, cls.HIT)
+            recs.append({"id": "%012x" % c, "kind": "chat", "ids": [fp.BOS] + [3] * cls.HIT + [4], "n_prompt": cls.HIT + 1, "bos": 1, "stop": "cap"})
+            rowsl.append({"seq_index": c, "pos": cls.HIT, "leftover": float(np.float32(Lp)), "target_lp": float(np.float32(lp[4])),
+                          "top1": int(np.argmax(lp)), "head_ids": head, "head_lp": lp[head].astype(np.float32), "tail_ids": tail,
+                          "tail_lp": lp[tail].astype(np.float32)})
+            lps.append(lp)
+            lqs.append(lq)
+        return recs, rowsl, lps, lqs
+
+    def run_bias(self, mutate=None, cfg_over=None, n=8):
+        recs, rowsl, lps, lqs = self.rows(n)
+        if mutate:
+            mutate(lqs)
+        meta = {"mode": "serve", "n_vocab": self.V, "settings": {"tau": 1e-6, "cap": self.CAP, "tail_samples": self.M, "seed": 0}}
+        t, md = br.assemble(recs, rowsl, meta)
+        seqs = br.make_request(t, md, "full", "assistant")
+        d = tmpdir()
+        req = os.path.join(d, "q.bin")
+        qc.write_request(req, seqs, self.V, "a" * 64, True)
+        qc.write_qsdp(os.path.join(d, "p.bin"), self.V, [(c, self.HIT, lp.astype(np.float32)) for c, lp in enumerate(lps)])
+        qc.write_qsdp(os.path.join(d, "q.dump"), self.V, [(c, self.HIT, np.asarray(lq, np.float64).astype(np.float32)) for c, lq in enumerate(lqs)])
+        cfg = qc.load_config(None)
+        cfg.update(cfg_over or {})
+        return score.bias((t, md), req, os.path.join(d, "p.bin"), os.path.join(d, "q.dump"), cfg), (recs, rowsl, lps, lqs)
+
+    def test_qs_p_24e_nan_rows_refuse_release(self):
+        def nan_rows(lqs):
+            for c in (1, 4, 6):
+                lqs[c] = np.full(self.V, np.nan)
+        res, _ = self.run_bias(nan_rows)
+        self.assertFalse(res["release"])
+        self.assertTrue(any("non-finite" in r and "3 non-finite rows" in r for r in res["reasons"]), res["reasons"])
+        self.assertEqual(res["nonfinite_rows"], 3)
+
+    def test_qs_p_24f_zero_tail_mass_is_infinite_kl(self):
+        def zero_mass(lqs):
+            for c in (0, 5):
+                lq = np.full(self.V, -np.inf)
+                lq[:self.CAP * 4] = np.log(np.full(self.CAP * 4, 1.0 / (self.CAP * 4)))   # all mass on ids that are not the whole vocabulary
+                lqs[c] = lq
+        res, _ = self.run_bias(zero_mass)               # a bare ValueError (log 0) before the guard
+        self.assertFalse(res["release"])
+        self.assertTrue(any("non-finite" in r for r in res["reasons"]), res["reasons"])
+        self.assertGreaterEqual(res["nonfinite_rows"], 1)
+
+    def test_qs_p_24g_se_tail_and_resolution(self):
+        res, (recs, rowsl, lps, lqs) = self.run_bias()
+        # an independent recomputation of SE_tail = sqrt(sum v_r) / n with v_r = Lp^2 var(terms, ddof=1) / m
+        v = 0.0
+        for lp, lq, row in zip(lps, lqs, rowsl):
+            Lp = qc.tail_mass(lp, row["head_ids"])
+            lq32 = np.asarray(lq, np.float32).astype(np.float64)
+            lq32 = lq32 - np.log(np.exp(lq32).sum())
+            Lq = qc.tail_mass(lq32, row["head_ids"])
+            tail = row["tail_ids"]
+            terms = (row["tail_lp"].astype(np.float64) - math.log(Lp)) - (lq32[tail] - math.log(Lq))
+            v += Lp * Lp * float(np.var(terms, ddof=1)) / len(terms)
+        self.assertAlmostEqual(res["se_tail"], math.sqrt(v) / len(rowsl), delta=1e-4 * res["se_tail"])
+        self.assertAlmostEqual(res["bias_limit"], 0.1 * res["kl_full_mean"][0] + 3 * res["se_tail"], delta=1e-9)   # the S5 allowance
+        self.assertAlmostEqual(res["bias_resolution"], res["bias_limit"] / res["kl_full_mean"][0], delta=1e-9)
+        # a coarser bias fraction raises the limit; the note appears when the tail noise dominates
+        res2, _ = self.run_bias(cfg_over={"qsuite_bias_frac": 1e-4})
+        self.assertTrue(any("raise" in n for n in res2["notes"]), res2["notes"])
+        for r in res["reasons"] + res2["reasons"]:
+            if "|bias|" in r:
+                self.assertNotRegex(r, r"\|bias\| -")                       # the magnitude, not the signed value
+
+    def test_qs_p_17d_only_first_row_offset_shifted(self):
+        t, md, _ = direct_reference(3, "serve", cap=8)
+        t = {k: v.copy() for k, v in t.items()}
+        t["row_off"][0] = 1                                                 # the end offset still matches
+        names = {n: ok for n, ok, _ in br.verify(t, md)}
+        self.assertFalse(names["offsets_monotone"])
+
+    def test_qs_p_17e_tail_count_must_equal_m(self):
+        t, md, _ = direct_reference(4, "serve", cap=4)
+        h = [i for i in range(len(t["tail_off"]) - 1) if t["tail_off"][i + 1] - t["tail_off"][i] > 1]
+        self.assertTrue(h)
+        g = h[0]
+        t2 = {k: v.copy() for k, v in t.items()}
+        e = int(t2["tail_off"][g + 1]) - 1
+        t2["tail_ids"] = np.delete(t2["tail_ids"], e)
+        t2["tail_lp"] = np.delete(t2["tail_lp"], e)
+        to = t2["tail_off"].copy()
+        to[g + 1:] -= 1
+        t2["tail_off"] = to
+        names = {n: ok for n, ok, _ in br.verify(t2, md)}
+        self.assertTrue(names["offsets_monotone"])
+        self.assertFalse(names["tail_samples_iff_leftover"])
+
+    def test_qs_p_24h_bias_check_refuses_unverified_identity(self):
+        w = World(n_prompts=4)
+        rc, out, text = w.build("serve", "ref")
+        self.assertEqual(rc, 0, text)
+        ref = os.path.join(out, "ref.serve.safetensors")
+        t, md = qc.st_load(ref)
+        md["model_sha256_source"] = "given"
+        bad = os.path.join(w.dir, "bad.safetensors")
+        qc.st_save(bad, t, md)
+        argv = ["bias-check", "--ref", bad, "--projector", w.projector, "--model", w.model, "--cand-args", REF_ARGS, "--cand-env", "FAKE_PERTURB=0.5",
+                "--work-dir", w.work, "--config", w.config, "--out-dir", os.path.join(w.dir, "bb"), "--no-store"]
+        self.assertEqual(run_cli(br, argv)[0], 2)
+        self.assertFalse(os.path.exists(os.path.join(w.dir, "bb", "bias.json")))
+
+
+class TestModelIdentityAll(unittest.TestCase):
+    def test_qs_p_34e_model_sha256_all_carried_and_compared(self):
+        w = World(n_prompts=4)
+        rc, out, text = w.build("serve", "ref")
+        self.assertEqual(rc, 0, text)
+        ref = os.path.join(out, "ref.serve.safetensors")
+        t, md = qc.st_load(ref)
+        self.assertEqual(len(md["model_sha256_all"]), 64)
+        self.assertEqual(json.loads(md["model_files"])[0]["sha256"], md["model_sha256"])
+        s = score.run_session(w.session_args(ref, os.path.join(w.dir, "s1"), candidates=[("a", REF_ARGS)], allow_unreleased=True))
+        self.assertEqual(s["ref"]["model_sha256_all"], md["model_sha256_all"])
+        self.assertEqual(s["model_sha256_all"], md["model_sha256_all"])
+        self.assertEqual(s["model_files"][0]["sha256"], md["model_sha256"])
+        self.assertTrue(all(r["model_sha256_all"] == md["model_sha256_all"] for r in s["runs"] if r["ok"]))
+        # a candidate whose shard 1 is the same but whose set of files differs is refused
+        with self.assertRaises(score.SessionError) as cm:
+            score.run_session(w.session_args(ref, os.path.join(w.dir, "s2"), candidates=[("a", REF_ARGS)], allow_unreleased=True,
+                                             candidate_envs={"a": {"FAKE_ALL_SHA": "x"}}))
+        self.assertIn("model_sha256_all", str(cm.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

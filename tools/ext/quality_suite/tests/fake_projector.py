@@ -78,7 +78,8 @@ def main():
     env = {k: v for k, v in os.environ.items() if k.startswith(("LLAMA_", "GGML_", "CUDA_", "OMP_"))
            and not any(w in k for w in ("TOKEN", "KEY", "SECRET", "PASSWORD"))}
     side.update({"env": env, "model_file": os.path.basename(model), "model_sha256": qc.file_sha256(model), "model_sha256_source": os.environ.get("FAKE_MODEL_SOURCE", "computed"),
-                 "model_files": [{"file": os.path.basename(model), "size": os.path.getsize(model)}], "n_vocab": V,
+                 "model_files": [{"file": os.path.basename(model), "bytes": os.path.getsize(model), "sha256": qc.file_sha256(model)}],
+                 "model_sha256_all": hashlib.sha256((qc.file_sha256(model) + os.environ.get("FAKE_ALL_SHA", "")).encode()).hexdigest(), "n_vocab": V,
                  "vocab_sha256": VOCAB_SHA, "build_commit": "fake0000", "build_number": 0, "projector_sha256": proj,
                  "binary_files": bins, "devices": [], "devices_used": [val.get("-dev")], "split_mode": val.get("-sm", "layer"),
                  "main_gpu": 0, "tensor_split": [], "n_ctx": n_ctx, "n_batch": int(val.get("-b", 512)), "n_ubatch": ub,
