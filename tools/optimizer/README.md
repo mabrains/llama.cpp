@@ -241,6 +241,15 @@ Three measurements answer "how fast on this machine" for models that are not dow
 P1 has no quality measurement. Configurations carry a **quality proxy** (weight bits per element from the tensor mix,
 KV bits, drafting on/off) and say so. Quality measurements arrive with the quality suite in a later phase.
 
+### KLD reference runs (`kld --reference-only`, `--base-dir`)
+
+`optimize.py kld` normally runs reference, candidate and noise and deletes the base logits file. With `--base-dir DIR`
+(config `kld_base_dir`) the file is kept in DIR as `<model sha8>-<build commit8>-<corpus sha8>-<flags hash>.bin`
+(+ `.json` with the reference perplexity) and reused by a later run with the same key (`base_reused: true`).
+With `--reference-only` (config `kld_reference_only`) the step stops after the reference run; the result carries
+`reference.ppl` / `reference.ppl_err` (llama-perplexity's `Final estimate: PPL` line). The candidate runs with the same
+`LLAMA_EXT_MODEL_TUNE=0` pin as the reference unless `--candidate-env LLAMA_EXT_MODEL_TUNE=...` sets it.
+
 ## User-facing toggles
 
 Only switches that change what the model does are asked (`opt/features.py`, a registry): vision (or other projector

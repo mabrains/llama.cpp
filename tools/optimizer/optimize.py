@@ -93,6 +93,9 @@ def main():
     kl.add_argument("--candidate-args", default="", help="llama-perplexity flags of the candidate, one quoted string, e.g. '-ctk q8_0 -ctv q8_0'")
     kl.add_argument("--common-args", default="", help="flags of every run, one quoted string, e.g. '-ngl 0 -t 8'")
     kl.add_argument("--corpus", help="text file to score (default: the model's own greedy answers, cached per model and build)")
+    kl.add_argument("--reference-only", action="store_true", default=None,
+                    help="stop after the reference run (config kld_reference_only)")
+    kl.add_argument("--base-dir", help="keep and reuse the base logits file in this directory (config kld_base_dir)")
     kl.add_argument("--out", required=True, help="result JSON: reference, candidate, noise, corpus_sha256, flags")
     tr = sub.add_parser("tune-run", help="measure run configurations per target model")
     tr.add_argument("--stages", default="A,S,C,D,V,R,K", help="stages to run (A needs the rest of the record; e.g. C,R re-runs those; K measures the thinking reserve; G recomputes the drafting agreement from saved outputs)")
@@ -161,7 +164,8 @@ def main():
     if cmd == "kld":
         from opt import kld
         res = kld.step_kld(s, os.path.abspath(args.model), os.path.abspath(args.bin_dir), kld.split_args(args.candidate_args),
-                           kld.parse_env(args.candidate_env), kld.split_args(args.common_args), args.corpus, args.out)
+                           kld.parse_env(args.candidate_env), kld.split_args(args.common_args), args.corpus, args.out,
+                           reference_only=args.reference_only, base_dir=args.base_dir)
         c = res.get("candidate") or {}
         print("kld: %s mean %s p99.9 %s max %s same-top-p %s noise %s lossless %s" % (
             "ok" if res["ok"] else "FAILED (%s)" % res.get("failure"), c.get("kld_mean"), c.get("kld_p999"), c.get("kld_max"),

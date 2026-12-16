@@ -10,7 +10,10 @@
    base. MMQ's stream-k split changes the last bits, so this is the run-to-run noise. A candidate counts as lossless
    when its mean KLD is within the noise: kld_mean <= noise mean + 2 * sqrt(err_c^2 + err_n^2).
 5. The base logits file is sized first (about 2 bytes per vocabulary entry per token) and refused when the disk
-   floor would be crossed; it is deleted after the runs, also on failure.
+   floor would be crossed; it is deleted after the runs, also on failure, unless a base dir is given (config
+   kld_base_dir / --base-dir): then it is kept there as <model sha8>-<build commit8>-<corpus sha8>-<flags hash>.bin
+   (+ .json with the reference ppl) and reused by a later run with the same key. kld_reference_only /
+   --reference-only stops after the reference run (its perplexity is in out["reference"]["ppl"]).
 6. Parser: llama-perplexity's summary (tools/fixtures/llama_perplexity_kld_sample.log in the eval repo): mean, 99.9%,
    99%, median, max KLD, same-top-p, PPL pair, and the per-chunk table (running values).
 7. Store: one event per run, workload.kind = kld, role reference | noise | candidate, corpus sha256, flags.
@@ -37,6 +40,19 @@ BASE_SLACK = 1.25
 
 class ParseError(ValueError):
     pass
+
+
+PPL_RE = re.compile(r"Final estimate:\s*PPL\s*=\s*" + NUM + r"(?:\s*\+/-\s*" + NUM + ")?")
+
+
+def parse_ppl(text):
+    """(ppl, ppl_err) from llama-perplexity's `Final estimate: PPL = x +/- y` line (printed also with
+    --kl-divergence-base, after a log prefix); (None, None) when it is missing."""
+    ms = PPL_RE.findall(text or "")
+    if not ms:
+        return None, None
+    ppl, err = ms[-1]
+    return float(ppl), float(err) if err else None
 
 
 def _one(rx, text, what):
@@ -191,6 +207,8 @@ def ensure_corpus(work, cfg, bin_dir, model, server_args, threads=None, corpus_f
 def _run(cmd, env, log_path, timeout, parse_output=True):
     r = bench.run_measured(cmd, env=env, timeout=timeout, log_path=log_path)
     res = {"rc": r["rc"], "seconds": r["seconds"], "failure": r.get("failure"), "log_path": log_path}
+    if r["rc"] == 0 and not parse_output:
+        res["ppl"], res["ppl_err"] = parse_ppl((r.get("stdout") or "") + "\n" + (r.get("stderr") or ""))
     if r["rc"] == 0 and parse_output:
         try:
             res["stats"] = parse((r.get("stdout") or "") + "\n" + (r.get("stderr") or ""))
@@ -206,6 +224,8 @@ def _record(bin_dir, model, role, res, cmd, env, ctx, chunks, csha, tag, extra=N
     results = {k: v for k, v in st.items() if k != "chunks"}
     results["chunk_kld"] = [c["kld"] for c in st.get("chunks", [])]
     results["seconds"] = res.get("seconds")
+    if res.get("ppl") is not None:
+        results["ppl"], results["ppl_err"] = res["ppl"], res.get("ppl_err")
     workload = {"kind": "kld", "tool": "llama-perplexity", "role": role, "corpus_sha256": csha, "n_ctx": ctx, "chunks": chunks,
                 "reference_id": res.get("reference_id")}
     workload.update(extra or {})
@@ -213,10 +233,22 @@ def _record(bin_dir, model, role, res, cmd, env, ctx, chunks, csha, tag, extra=N
                 failure=res.get("failure"), log_path=res.get("log_path"), tag=tag)
 
 
+def base_key(model_sha, build_commit, corpus_sha, ref_flags, ctx, chunks):
+    """Deterministic base-file stem: model, build, corpus and the reference's flags never collide with another reference."""
+    fh = hashlib.sha256(json.dumps([list(ref_flags), int(ctx), chunks], sort_keys=True).encode()).hexdigest()[:8]
+    return "%s-%s-%s-%s" % (model_sha[:8], (build_commit or "unknown")[:8], corpus_sha[:8], fh)
+
+
 def measure(work, cfg, bin_dir, model, candidate_args=(), candidate_env=None, common_args=(), corpus_file=None, threads=None,
-            log_dir=None, tag=None, label=None):
+            log_dir=None, tag=None, label=None, reference_only=None, base_dir_keep=None):
     """Run reference, noise and candidate. Returns the result dict (also the file `optimize.py kld --out` writes).
-    tag: the quiet-check tag of the machine state (as everywhere); label: the run label in each event's workload."""
+    tag: the quiet-check tag of the machine state (as everywhere); label: the run label in each event's workload.
+    base_dir_keep (default cfg kld_base_dir): keep the base logits file there under a deterministic name and reuse it
+    when it exists (out["base_reused"]); reference_only (default cfg kld_reference_only): stop after the reference."""
+    if reference_only is None:
+        reference_only = bool(cfg.get("kld_reference_only"))
+    keep_dir = base_dir_keep or cfg.get("kld_base_dir")
+    keep_dir = os.path.abspath(keep_dir) if keep_dir else None
     perp = os.path.join(bin_dir, "llama-perplexity")
     if not os.path.exists(perp):
         raise SystemExit("kld: no llama-perplexity in %s" % bin_dir)
@@ -227,7 +259,7 @@ def measure(work, cfg, bin_dir, model, candidate_args=(), candidate_env=None, co
     ref_flags = with_ubatch(split_args(cfg.get("kld_ref_args", ["-ctk", "f16", "-ctv", "f16"])) + common, ub0)
     cand_flags = ref_flags + [str(a) for a in candidate_args]
     ref_env = {"LLAMA_EXT_MODEL_TUNE": "0"}
-    cand_env = dict(candidate_env or {})
+    cand_env = dict(ref_env, **(candidate_env or {}))     # same tune pin as the reference unless the caller sets it
     out = {"model_file": os.path.basename(model), "flags": {"reference": ref_flags, "candidate": cand_flags},
            "env": {"reference": ref_env, "candidate": cand_env}, "n_ctx": ctx, "ok": False}
     logs = log_dir or os.path.join(work, "kld", "logs")
@@ -240,29 +272,55 @@ def measure(work, cfg, bin_dir, model, candidate_args=(), candidate_env=None, co
         raise SystemExit("kld: the vocabulary size is not in the GGUF header; cannot size the base logits file")
     label = label or "kld:%s" % os.path.basename(model)[:40]
     os.makedirs(os.path.join(work, "kld"), exist_ok=True)
-    base_dir = tempfile.mkdtemp(prefix="base-", dir=os.path.join(work, "kld"))     # fresh, so no other run's file is touched
-    base = os.path.join(base_dir, "base.bin")
+    if keep_dir:
+        os.makedirs(keep_dir, exist_ok=True)
+        stem_key = base_key(file_sha256_cached(model, work), (store.build_id(bin_dir) or {}).get("commit"), csha, ref_flags, ctx, chunks)
+        base_dir, base = None, os.path.join(keep_dir, stem_key + ".bin")
+        out["base_file"] = base
+    else:
+        base_dir = tempfile.mkdtemp(prefix="base-", dir=os.path.join(work, "kld"))     # fresh, so no other run's file is touched
+        base = os.path.join(base_dir, "base.bin")
+    meta_path = base + ".json"
+    reused = bool(keep_dir) and os.path.exists(base) and os.path.getsize(base) > 0 and os.path.exists(meta_path)
+    out["base_reused"] = reused
     need = base_bytes_estimate(vocab, ctx, chunks or max(1, int(cfg.get("kld_tokens", 8192)) // ctx))
     ok, free, keep = disk_ok(base, need, cfg)
     out["base_estimate_bytes"] = need
-    if not ok:
-        shutil.rmtree(base_dir, ignore_errors=True)
+    if not ok and not reused:
+        if base_dir:
+            shutil.rmtree(base_dir, ignore_errors=True)
         out["failure"] = "base logits file (about %.2f GiB) would leave %.1f GiB free, floor %.1f GiB" % (
             need / 2 ** 30, (free - need) / 2 ** 30, keep / 2 ** 30)
         return out
     timeout = cfg.get("kld_timeout_s", 7200)
     try:
-        r = _run(ppl_cmd(bin_dir, model, corpus, ctx, chunks, ["--kl-divergence-base", base], ref_flags),
-                 ref_env, os.path.join(logs, stem + "-reference.log"), timeout, parse_output=False)
-        out["reference"] = {"rc": r["rc"], "seconds": r["seconds"], "failure": r["failure"], "log_path": r["log_path"],
-                            "base_bytes": os.path.getsize(base) if os.path.exists(base) else None, "ubatch": ubatch_of(ref_flags, ub0)}
         ref_id = hashlib.sha256(json.dumps([csha, ref_flags, ctx, chunks], sort_keys=True).encode()).hexdigest()[:12]
-        out["reference"]["id"] = ref_id
-        r["reference_id"] = ref_id
-        _record(bin_dir, model, "reference", r, ppl_cmd(bin_dir, model, corpus, ctx, chunks, ["--kl-divergence-base", base], ref_flags),
-                ref_env, ctx, chunks, csha, tag, {"label": label + ":reference"})
-        if r["failure"] or not os.path.exists(base):
-            out["failure"] = "reference: %s" % (r["failure"] or "no base file")
+        if reused:
+            meta = read_json(meta_path) or {}
+            out["reference"] = {"rc": 0, "seconds": 0.0, "failure": None, "log_path": meta.get("log_path"), "id": ref_id,
+                                "base_bytes": os.path.getsize(base), "ubatch": ubatch_of(ref_flags, ub0),
+                                "ppl": meta.get("ppl"), "ppl_err": meta.get("ppl_err"), "reused": True}
+        else:
+            part = base + ".part" if keep_dir else base
+            rcmd = ppl_cmd(bin_dir, model, corpus, ctx, chunks, ["--kl-divergence-base", part], ref_flags)
+            r = _run(rcmd, ref_env, os.path.join(logs, stem + "-reference.log"), timeout, parse_output=False)
+            out["reference"] = {"rc": r["rc"], "seconds": r["seconds"], "failure": r["failure"], "log_path": r["log_path"],
+                                "base_bytes": os.path.getsize(part) if os.path.exists(part) else None,
+                                "ubatch": ubatch_of(ref_flags, ub0), "id": ref_id, "ppl": r.get("ppl"), "ppl_err": r.get("ppl_err")}
+            r["reference_id"] = ref_id
+            _record(bin_dir, model, "reference", r, rcmd, ref_env, ctx, chunks, csha, tag, {"label": label + ":reference"})
+            if r["failure"] or not os.path.exists(part):
+                if keep_dir and os.path.exists(part):
+                    os.remove(part)
+                out["failure"] = "reference: %s" % (r["failure"] or "no base file")
+                return out
+            if keep_dir:
+                os.replace(part, base)
+                write_json(meta_path, {"ppl": r.get("ppl"), "ppl_err": r.get("ppl_err"), "log_path": r["log_path"], "ctx": ctx,
+                                       "chunks": chunks, "corpus_sha256": csha, "flags": ref_flags, "env": ref_env})
+        if reference_only:
+            out["reference_only"] = True
+            out["ok"] = True
             return out
         runs = [("candidate", cand_flags, cand_env)]
         variants = [str(u) for u in (cfg.get("kld_noise_variants") or [256]) if str(u) != ubatch_of(ref_flags, ub0)]
@@ -289,18 +347,21 @@ def measure(work, cfg, bin_dir, model, candidate_args=(), candidate_env=None, co
         out["ok"] = True
         return out
     finally:
-        shutil.rmtree(base_dir, ignore_errors=True)
-        log("kld: deleted %s" % base_dir)
+        if base_dir:
+            shutil.rmtree(base_dir, ignore_errors=True)
+            log("kld: deleted %s" % base_dir)
 
 
-def step_kld(s, model, bin_dir, candidate_args=(), candidate_env=None, common_args=(), corpus_file=None, out_path=None):
+def step_kld(s, model, bin_dir, candidate_args=(), candidate_env=None, common_args=(), corpus_file=None, out_path=None,
+             reference_only=None, base_dir=None):
     """optimize.py kld: returns the result dict; writes it to out_path."""
     from . import probe
     threads = None
     prof = s.profile()
     if prof:
         threads = probe.threads_rule(prof)[0]
-    res = measure(s.work, s.cfg, bin_dir, model, candidate_args, candidate_env, common_args, corpus_file, threads)
+    res = measure(s.work, s.cfg, bin_dir, model, candidate_args, candidate_env, common_args, corpus_file, threads,
+                  reference_only=reference_only, base_dir_keep=base_dir)
     if out_path:
         write_json(out_path, res)
     s.state.setdefault("kld", {})[os.path.basename(model)] = {k: res.get(k) for k in ("ok", "failure", "corpus_sha256", "lossless_within_noise")}

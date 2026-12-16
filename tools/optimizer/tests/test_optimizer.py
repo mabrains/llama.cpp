@@ -1782,6 +1782,70 @@ class KldTests(unittest.TestCase):
             self.assertIs(recs[2]["workload"]["noise_bit_identical"], False)
             self.assertTrue(all(r["workload"]["kind"] == "kld" and r["workload"]["corpus_sha256"] == res["corpus_sha256"] for r in recs))
 
+    def _fake_ppl_env(self, d, counter):
+        binp = os.path.join(d, "bin")
+        os.makedirs(binp)
+        tool = os.path.join(binp, "llama-perplexity")
+        with open(tool, "w") as f:
+            f.write("#!/usr/bin/env python3\nimport sys, os\na = sys.argv[1:]\n"
+                    "open(%r, 'a').write(os.environ.get('LLAMA_EXT_MODEL_TUNE', '-') + ('K' if '--kl-divergence' in a else 'R') + '\\n')\n"
+                    "if '--kl-divergence' not in a:\n"
+                    "    open(a[a.index('--kl-divergence-base') + 1], 'wb').write(b'x' * 1000)\n"
+                    "    print('0.25.670.392 I Final estimate: PPL = 8.5000 +/- 0.2500'); sys.exit(0)\n"
+                    "print(%r)\n" % (counter, kld_sample("0.020000")))
+        os.chmod(tool, 0o755)
+        model, corpus = os.path.join(d, "m.gguf"), os.path.join(d, "c.txt")
+        with open(model, "wb") as f:
+            f.write(b"GGUFfake")
+        with open(corpus, "w") as f:
+            f.write("some corpus text\n" * 50)
+        work = os.path.join(d, "work")
+        os.makedirs(work)
+        return binp, model, corpus, work
+
+    def test_parse_ppl_line(self):
+        self.assertEqual(kld.parse_ppl("0.25.1 I Final estimate: PPL = 312.7604 +/- 102.04303\n"), (312.7604, 102.04303))
+        self.assertEqual(kld.parse_ppl("nothing"), (None, None))
+
+    def test_reference_only_keeps_and_reuses_base_dir(self):
+        with tempfile.TemporaryDirectory() as d:
+            counter = os.path.join(d, "calls.txt")
+            binp, model, corpus, work = self._fake_ppl_env(d, counter)
+            keep = os.path.join(d, "bases")
+            old = kld.n_vocab
+            kld.n_vocab = lambda m: 1000
+            try:
+                r1 = kld.measure(work, {"kld_chunks": 2}, binp, model, corpus_file=corpus, reference_only=True, base_dir_keep=keep)
+                r2 = kld.measure(work, {"kld_chunks": 2, "kld_reference_only": True, "kld_base_dir": keep}, binp, model,
+                                 corpus_file=corpus)
+                r3 = kld.measure(work, {"kld_chunks": 2}, binp, model, ["-ctk", "q8_0"], corpus_file=corpus, base_dir_keep=keep)
+            finally:
+                kld.n_vocab = old
+            self.assertTrue(r1["ok"] and r1["reference_only"] and "candidate" not in r1 and "noise" not in r1)
+            self.assertEqual((r1["reference"]["ppl"], r1["reference"]["ppl_err"]), (8.5, 0.25))
+            self.assertFalse(r1["base_reused"])
+            self.assertTrue(r2["base_reused"] and r2["reference"]["ppl"] == 8.5 and r2["base_file"] == r1["base_file"])
+            self.assertTrue(os.path.getsize(r1["base_file"]) == 1000 and not os.path.exists(r1["base_file"] + ".part"))
+            self.assertEqual(len([f for f in os.listdir(keep) if f.endswith(".bin")]), 1)
+            self.assertTrue(r3["ok"] and r3["base_reused"] and "candidate" in r3 and "noise" in r3)
+            calls = open(counter).read().split()
+            self.assertEqual(calls.count("0R"), 1)           # the reference ran once
+            # candidate and noise runs pin the tune switch like the reference
+            self.assertEqual(r3["env"]["candidate"], {"LLAMA_EXT_MODEL_TUNE": "0"})
+            self.assertEqual([c for c in calls if c.endswith("K")], ["0K", "0K"])
+
+    def test_candidate_env_may_override_tune_pin(self):
+        with tempfile.TemporaryDirectory() as d:
+            binp, model, corpus, work = self._fake_ppl_env(d, os.path.join(d, "calls.txt"))
+            old = kld.n_vocab
+            kld.n_vocab = lambda m: 1000
+            try:
+                r = kld.measure(work, {"kld_chunks": 2}, binp, model, candidate_env={"LLAMA_EXT_MODEL_TUNE": "1"}, corpus_file=corpus)
+            finally:
+                kld.n_vocab = old
+            self.assertEqual(r["env"]["candidate"], {"LLAMA_EXT_MODEL_TUNE": "1"})
+            self.assertEqual(r["env"]["reference"], {"LLAMA_EXT_MODEL_TUNE": "0"})
+
     def test_measure_refuses_when_disk_floor_is_crossed(self):
         with tempfile.TemporaryDirectory() as d:
             binp = os.path.join(d, "bin")

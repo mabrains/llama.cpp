@@ -107,6 +107,8 @@ DEFAULTS = {
     "kld_noise_variants": [256],  # ubatch of the noise-floor re-run (differs from kld_ubatch)
     "kld_abs_floor": 0.0,         # absolute KLD floor of the lossless rule: max(noise mean, this) + 2 * error (0 = noise only)
     "kld_server_args": None,      # llama-server arguments for the corpus (default: the --common-args of the step)
+    "kld_reference_only": False,  # stop after the reference run (base logits file + reference perplexity)
+    "kld_base_dir": None,         # keep (and reuse) the base logits file in this directory instead of a temporary one
     "kld_timeout_s": 7200,        # longest llama-perplexity run
     "measure_ctx": "auto",        # context for the spill placement of measure-variants (auto = min_ctx)
 
