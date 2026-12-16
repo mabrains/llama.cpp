@@ -154,6 +154,9 @@ option(LLAMA_EXT_MODEL_TUNE "llama-common: apply tuned per-model switches from a
 set(LLAMA_EXT_MODEL_TUNE_TABLE "${CMAKE_CURRENT_SOURCE_DIR}/common/ext/model-tune-table.inc" CACHE FILEPATH
     "llama-common: generated model tune table (tools/optimizer); the committed file is an empty stub")
 
+# tools/optimizer P2-T18: zero-copy allocator (anonymous and udmabuf regions), default OFF = upstream
+option(LLAMA_EXT_ZERO_COPY "src/ext: zero-copy allocator for co-processing (udmabuf), run-time switch env LLAMA_EXT_ZERO_COPY" OFF)
+
 
 # Required for relocatable CMake package
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/build-info.cmake)

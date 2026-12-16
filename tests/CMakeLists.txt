@@ -389,6 +389,12 @@ if (LLAMA_EXT_MODEL_TUNE)
     # tools/optimizer layer B: env.* keys in router presets
     llama_build_and_test(test-ext-preset-env.cpp  LABEL behavior)
 endif()
+if (LLAMA_EXT_ZERO_COPY)
+    # tools/optimizer P2-T18: zero-copy allocator (self-contained: compiles the allocator source itself)
+    llama_build_and_test(test-ext-zc-alloc.cpp ../src/ext/llama-zc-alloc.cpp  LABEL behavior  LINK Threads::Threads
+                         ARGS ${CMAKE_CURRENT_BINARY_DIR})
+    target_compile_definitions(test-ext-zc-alloc PRIVATE LLAMA_EXT_ZERO_COPY)
+endif()
 llama_build_and_test(test-quantize-target.cpp  LABEL "main behavior backend"  LINK llama)
 llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
 llama_build_and_test(test-mtp-catchup-batch.cpp LABEL behavior)
