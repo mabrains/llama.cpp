@@ -2032,9 +2032,11 @@ class TRopeScaling(unittest.TestCase):
 
     def test_only_gguf_keys(self):
         f = self.facts({"rope.scaling.type": "yarn", "rope.scaling.factor": 4.0,
-                        "rope.scaling.original_context_length": 4096, "rope.scaling.yarn_beta_fast": 32.0})
+                        "rope.scaling.original_context_length": 4096, "rope.scaling.yarn_beta_fast": 32.0,
+                        "rope.scaling.alpha": 1.5, "rope.scaling.attn_factor": 0.9, "rope.scaling.finetuned": True})
         self.assertEqual(f["rope_scaling"], {"type": "yarn", "factor": 4.0, "original_context_length": 4096,
-                                             "yarn_beta_fast": 32.0})
+                                             "yarn_beta_fast": 32.0, "alpha": 1.5, "attn_factor": 0.9,
+                                             "finetuned": True})
         self.assertIn("rope.freq_base", f["rope"])
         rec = models.Analyzer.reconcile_rope_scaling(f["rope_scaling"], None)
         self.assertEqual((rec["source"], rec["conflict"], rec["card"]), ("gguf", False, None))

@@ -157,7 +157,7 @@ def is_moe(facts, tensors=None):
 
 
 ROPE_SCALING_KEYS = ("type", "factor", "original_context_length", "yarn_ext_factor", "yarn_attn_factor",
-                     "yarn_beta_fast", "yarn_beta_slow", "yarn_log_multiplier")
+                     "yarn_beta_fast", "yarn_beta_slow", "yarn_log_multiplier", "alpha", "attn_factor", "finetuned")
 
 
 def rope_scaling_from_rope(rope):
