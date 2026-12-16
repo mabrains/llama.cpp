@@ -7,7 +7,9 @@ import struct
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -2250,6 +2252,69 @@ class TRetrieval(unittest.TestCase):
         self.assertEqual(retrieval.reserve_for(T(), {"retrieval_max_tokens": 5}), 15)
         with self.assertRaises(ValueError):
             retrieval.verdict([], {"retrieval_pass": "lenient"})
+
+
+class TFaPairs(unittest.TestCase):
+    def test_collect_f16_first_dedupe_reasons(self):
+        pairs, why = buildopts.collect_fa_pairs([("m1", ["q8_0-q8_0", "f16-q8_0"]), ("m2", ["q8_0-q8_0", "bogus"]),
+                                                 ("config fa_pairs", ["F16-Q8_0"])])
+        self.assertEqual(pairs, ["f16-f16", "q8_0-q8_0", "f16-q8_0"])
+        self.assertEqual(why["q8_0-q8_0"], "m1, m2")
+        self.assertEqual(why["f16-q8_0"], "m1, config fa_pairs")
+
+    def test_pair_of_profile_and_run_record(self):
+        self.assertEqual(buildopts.pair_of_profile({"kv": "q8_0"}), "q8_0-q8_0")
+        self.assertEqual(buildopts.pair_of_profile({"kv": "f16", "kv_v": "q8_0"}), "f16-q8_0")
+        self.assertEqual(buildopts.pair_of_profile({"cache_type_k": "q4_0", "cache_type_v": "q8_0"}), "q4_0-q8_0")
+        self.assertIsNone(buildopts.pair_of_profile({"ub": 512}))
+        self.assertEqual(buildopts.run_profile_pairs({"server_point": {"kv": "q8_0"}}), ["q8_0-q8_0"])
+        self.assertEqual(buildopts.run_profile_pairs({}), [])
+
+    def test_nearest_rule(self):
+        comp = buildopts.compiled_pairs("f16-f16;q8_0-q8_0;q8_0-q4_0")
+        self.assertEqual(buildopts.nearest_compiled_pair("q8_0-f16", comp), "q8_0-q4_0")   # same K type
+        self.assertEqual(buildopts.nearest_compiled_pair("q4_0-q4_0", comp), "f16-f16")    # no same K: f16-f16
+        self.assertIsNone(buildopts.compiled_pairs("all"))
+        self.assertIsNone(buildopts.compiled_pairs(None))
+
+    def test_check_refuse_and_warn(self):
+        prof = [("a", "f16-f16"), ("b", "f16-q8_0"), ("c", "q8_0-q8_0")]
+        r = buildopts.check_fa_pairs(prof, "f16-f16;q8_0-q8_0")
+        self.assertEqual(r["ok"], ["a", "c"])
+        self.assertEqual([x["name"] for x in r["refused"]], ["b"])
+        self.assertEqual(r["refused"][0]["nearest"], "f16-f16")
+        self.assertIn("f16-f16", r["refused"][0]["message"])
+        w = buildopts.check_fa_pairs(prof, "f16-f16;q8_0-q8_0", "warn")
+        self.assertEqual((w["refused"], [x["name"] for x in w["warned"]]), ([], ["b"]))
+        self.assertEqual(buildopts.check_fa_pairs(prof, None)["refused"], [])
+
+    def test_coverage_builds_mixed_pairs(self):
+        fa = {"vec": {128: {("f16", "f16"), ("q8_0", "q8_0")}}, "mma_f16": {(128, 128)}, "tile_f16": set(), "mma_kv": {}}
+        facts = {"head_dim_k": 128, "head_dim_v": 128, "types": {}}
+        prof = {"gpus": [{"vendor": "NVIDIA", "name": "g", "compute_capability": "12.0", "access": {"ok": True}}]}
+        with mock.patch.object(buildopts, "fa_head_dims", return_value=fa), \
+                mock.patch.object(buildopts, "cuda_toolkit", return_value={"version": "13", "path": "/x"}), \
+                mock.patch.object(buildopts, "cuda_archs", return_value=["120a"]), \
+                mock.patch.object(buildopts, "cccl_version", return_value=None):
+            flags, reasons, pm = buildopts.coverage(prof, [{"name": "m", "facts": facts, "kv_types": ["q8_0"], "fa_pairs": ["f16-q8_0", "q4_0-q4_0"]}],
+                                                    fa_pairs=["q8_0-f16"])
+        self.assertEqual(flags["GGML_CUDA_FA_QUANTS"], "f16-f16;q8_0-q8_0;f16-q8_0;q8_0-f16")
+        self.assertEqual(pm["m"]["fa_pairs_unsupported"], ["q4_0-q4_0"])
+        self.assertTrue(any(r.startswith("f16-q8_0: m") for r in reasons["GGML_CUDA_FA_QUANTS"]))
+
+    def test_presets_step_refuses_uncompiled_pair(self):
+        from opt import flow
+        said = []
+        s = types.SimpleNamespace(state={"union_build": {"bin_dir": "/fake"}}, cfg={}, ui=types.SimpleNamespace(say=said.append))
+        sel = [{"preset": "a", "kv": "q8_0"}, {"preset": "b", "kv": "f16", "kv_v": "q8_0"}]
+        with mock.patch.object(flow.capabilities, "backend_features", return_value={"features": {"FA_QUANTS": "f16-f16;q8_0-q8_0"}}):
+            dropped = []
+            out = flow.refuse_uncompiled_pairs(s, sel, dropped)
+            self.assertEqual([c["preset"] for c in out], ["a"])
+            self.assertEqual(dropped[0]["preset"], "b")
+            self.assertTrue(any("nearest compiled pair: f16-f16" in m for m in said))
+            s.cfg["fa_pair_policy"] = "warn"
+            self.assertEqual(len(flow.refuse_uncompiled_pairs(s, sel, [])), 2)
 
 
 if __name__ == "__main__":

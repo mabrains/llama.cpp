@@ -121,8 +121,10 @@ def step_build_options(s, targets):
     for o in opts:
         if o["group"] in ("speed", "coverage"):
             o["used_at"] = buildopts.option_usage(TREE_DIR, o["name"])
+    for t in targets:
+        t["fa_pairs"] = buildopts.run_profile_pairs(read_json((s.state.get("runtune") or {}).get(t["name"]) or "", {}) or {})
     flags, reasons, per_model = buildopts.coverage(prof, targets, cccl=s.cfg.get("cccl_version", "auto"),
-                                                   fetchcontent_dir=s.cfg.get("fetchcontent_dir"))
+                                                   fetchcontent_dir=s.cfg.get("fetchcontent_dir"), fa_pairs=s.cfg.get("fa_pairs"))
     for t in targets:
         per_model[t["name"]]["cpu_weights"] = t["cpu_weights"]
         per_model[t["name"]]["kv_candidates"] = t["kv_types"]

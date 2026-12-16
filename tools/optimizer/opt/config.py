@@ -37,6 +37,10 @@ DEFAULTS = {
     "build_jobs": "auto",         # auto = min(logical CPUs, available RAM GiB // build_gib_per_job)
     "build_gib_per_job": 2,
     "build_tune_cap_gib": 15,     # disk cap for <tree>/build-tune
+    "fa_pairs": [],               # extra mixed FA K-V pairs to compile (e.g. "f16-q8_0"), besides the approved run profiles'
+                                  # pairs; f16-f16 is always compiled
+    "fa_pair_policy": "refuse",   # refuse | warn: a run profile whose K-V pair the build did not compile is dropped from
+                                  # the presets (refuse) or kept with a warning (warn; CUDA converts K/V to f16 then)
     "cccl_version": "auto",       # auto = reuse the version a previous build of this tree fetched, else the toolkit's
     "speed_candidates": "auto",   # auto = every option classified 'speed' that applies to the detected hardware
     "keep_losers": False,

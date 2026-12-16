@@ -185,6 +185,20 @@ rate. The profile records the limits under `memory.cgroup_memory_limits`.
 8. **router-test** starts one `llama-server --models-preset ... --models-max 1` and alternates requests between
    models, comparing each model's speed after a swap with its tuned value.
 
+### Mixed FA K-V pairs and the refusal of uncompiled pairs
+
+`GGML_CUDA_FA_QUANTS` is built from the pairs the approved run profiles use (the `server_point` K/V types of each
+run-tune record; `kv` alone means `kv-kv`, `kv_v` makes a mixed pair), the per-model FlashAttention types the head
+dims support, and the config list `fa_pairs` (e.g. `["f16-q8_0"]`). A mixed pair is only built when both types have
+FA kernels at the model's head dims. The list is deduplicated, `f16-f16` is first (always compiled), and the build
+options record a reason per pair.
+
+The `presets` step reads the build's `FA_QUANTS` feature (llama-bench `--list-devices`) and applies `fa_pair_policy`:
+`refuse` (default) drops a configuration whose pair is not compiled and prints `nearest compiled pair: ...`; `warn`
+keeps it (CUDA then converts K and V to f16 at run time, slow but correct). Nearest pair = a compiled pair with the
+same K type (alphabetically first), else `f16-f16`. A build that does not report the feature, or reports `all`,
+refuses nothing.
+
 ## Measured speed without the weights
 
 Three measurements answer "how fast on this machine" for models that are not downloaded:

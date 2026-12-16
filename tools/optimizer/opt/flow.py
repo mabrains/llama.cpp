@@ -968,6 +968,27 @@ def render_ini(selected, recs, model_paths, layer_b, provenance, sep="@"):
     return "\n".join(out) + "\n"
 
 
+def refuse_uncompiled_pairs(s, selected, dropped):
+    """Apply fa_pair_policy to the approved configurations: a configuration whose K-V pair is not in the union build's
+    GGML_CUDA_FA_QUANTS feature is dropped (refuse) or kept with a warning (warn); the message names the nearest
+    compiled pair. Unknown feature (no CUDA backend, build not readable) refuses nothing."""
+    bin_dir = (s.state.get("union_build") or {}).get("bin_dir") or chosen_bin(s)
+    try:
+        feats = capabilities.backend_features(bin_dir)["features"] if bin_dir else {}
+    except Exception:  # noqa: BLE001
+        feats = {}
+    policy = s.cfg.get("fa_pair_policy") or "refuse"
+    prof = [(c["preset"], buildopts.pair_of_profile(c)) for c in selected]
+    res = buildopts.check_fa_pairs(prof, feats.get("FA_QUANTS"), policy)
+    for r in res["refused"] + res["warned"]:
+        s.ui.say(("refused: " if r in res["refused"] else "warning: ") + r["message"])
+    bad = {r["name"] for r in res["refused"]}
+    for c in selected:
+        if c["preset"] in bad:
+            dropped.append(dict(c, dropped="FA pair %s not compiled" % buildopts.pair_of_profile(c)))
+    return [c for c in selected if c["preset"] not in bad]
+
+
 def step_presets(s, targets):
     """Questionnaire over the measured configurations, then the preset INI and the model tune table (both local)."""
     ui = s.ui
@@ -1029,6 +1050,7 @@ def step_presets(s, targets):
         elif a != "none":
             idx = {int(x) for x in re.findall(r"\d+", a)}
             selected += [c for i, c in enumerate(ks, 1) if i in idx]
+    selected = refuse_uncompiled_pairs(s, selected, all_other)
     layer_b = bool(s.state.get("union_build", {}).get("layer_b"))
     paths = {t["name"]: t["path"] for t in targets}
     sep = s.cfg.get("preset_separator") or "@"

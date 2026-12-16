@@ -259,8 +259,92 @@ def kv_candidates(build_kv_types, facts, fa, bits_of):
     return [classes[c] for c in sorted(classes, reverse=True)]
 
 
-def coverage(profile, models, kv_types=None, tree=TREE_DIR, cccl="auto", fetchcontent_dir=None):
-    """Coverage options for the union of target models. models: list of dicts with 'name' and 'facts' (opt.modelinfo).
+F16_PAIR = "f16-f16"
+
+
+def parse_pair(p):
+    """'K-V' -> (k, v) lower-case, or None when it is not a pair."""
+    m = re.fullmatch(r"\s*([A-Za-z0-9_]+)\s*-\s*([A-Za-z0-9_]+)\s*", str(p or ""))
+    return (m.group(1).lower(), m.group(2).lower()) if m else None
+
+
+def pair_of_profile(p):
+    """The FA pair of a run profile / preset configuration: keys kv (K and V alike) with optional kv_v, or
+    cache_type_k / cache_type_v (the preset INI names). None when the profile carries no K/V type."""
+    k = p.get("cache_type_k") or p.get("kv")
+    v = p.get("cache_type_v") or p.get("kv_v") or k
+    return "%s-%s" % (str(k).lower(), str(v).lower()) if k and v else None
+
+
+def run_profile_pairs(rec):
+    """Pairs of one run-tune record: the server point it ended on (the profile the presets are built from)."""
+    sp = (rec or {}).get("server_point") or {}
+    pr = pair_of_profile(sp)
+    return [pr] if pr else []
+
+
+def collect_fa_pairs(sources):
+    """sources: [(owner, [pairs])] (approved run profiles first, then configured candidates). Returns (pairs, reasons):
+    deduplicated, f16-f16 first (always compiled, common.cmake), one reason per pair naming who asked for it."""
+    why = {F16_PAIR: ["always compiled (common.cmake)"]}
+    order = [F16_PAIR]
+    for owner, pairs in sources:
+        for p in pairs or []:
+            kv = parse_pair(p)
+            if not kv:
+                continue
+            key = "%s-%s" % kv
+            if key not in why:
+                why[key] = []
+                order.append(key)
+            if owner not in why[key]:
+                why[key].append(owner)
+    return order, {p: ", ".join(why[p]) for p in order}
+
+
+def compiled_pairs(feature):
+    """The pairs a build's FA_QUANTS feature lists: a set, or None when it compiles every pair ('all') or the build
+    does not report the feature (unknown: nothing can be refused). f16-f16 is always compiled."""
+    if feature is None or str(feature).strip().lower() in ("", "all", "1", "on"):
+        return None
+    out = {F16_PAIR}
+    for t in re.split(r"[;,\s]+", str(feature)):
+        kv = parse_pair(t)
+        if kv:
+            out.add("%s-%s" % kv)
+    return out
+
+
+def nearest_compiled_pair(pair, compiled):
+    """The rule: the compiled pair with the same K type (f16-f16 first when it is among them), else f16-f16."""
+    kv = parse_pair(pair)
+    same_k = sorted(p for p in compiled if kv and parse_pair(p)[0] == kv[0] and p != pair)
+    if same_k:
+        return same_k[0]
+    return F16_PAIR
+
+
+def check_fa_pairs(profiles, feature, policy="refuse"):
+    """profiles: [(name, pair)]. For each profile whose pair the build did not compile: refuse it (policy 'refuse') or
+    keep it with a warning (policy 'warn'; at run time CUDA converts K and V to f16 for an uncompiled pair, which is
+    slow but correct). Returns {'ok': [...], 'refused': [...], 'warned': [...]} with a message naming the nearest
+    compiled pair."""
+    comp = compiled_pairs(feature)
+    res = {"ok": [], "refused": [], "warned": [], "compiled": sorted(comp) if comp is not None else None, "policy": policy}
+    for name, pair in profiles:
+        if comp is None or pair is None or pair in comp:
+            res["ok"].append(name)
+            continue
+        near = nearest_compiled_pair(pair, comp)
+        msg = ("%s: FA pair %s is not in the build's GGML_CUDA_FA_QUANTS (%s); nearest compiled pair: %s"
+               % (name, pair, ";".join(sorted(comp)), near))
+        (res["refused"] if policy != "warn" else res["warned"]).append({"name": name, "pair": pair, "nearest": near, "message": msg})
+    return res
+
+
+def coverage(profile, models, kv_types=None, tree=TREE_DIR, cccl="auto", fetchcontent_dir=None, fa_pairs=None):
+    """Coverage options for the union of target models. models: list of dicts with 'name' and 'facts' (opt.modelinfo);
+    a model may carry 'fa_pairs' (its approved run profiles' K-V pairs); fa_pairs = configured extra candidates.
     Returns (flags, reasons, per_model) where reasons maps flag -> list of human-readable reasons with their inputs."""
     flags, reasons, per_model = {}, {}, {}
     nv = [g for g in profile.get("gpus", []) if g.get("vendor") == "NVIDIA" and (g.get("access") or {}).get("ok", True)]
@@ -275,7 +359,7 @@ def coverage(profile, models, kv_types=None, tree=TREE_DIR, cccl="auto", fetchco
         flags["CMAKE_CUDA_ARCHITECTURES"] = ";".join(a + "-real" for a in archs)
         reasons["CMAKE_CUDA_ARCHITECTURES"] = ["detected compute capability -> %s (real SASS only: the build runs on this machine)" % ",".join(archs)]
     fa = fa_head_dims(tree)
-    pairs = []
+    sources = []
     for m in models:
         f = m["facts"]
         name = m["name"]
@@ -286,22 +370,29 @@ def coverage(profile, models, kv_types=None, tree=TREE_DIR, cccl="auto", fetchco
                            "quant_types": sorted((f.get("types") or {}).keys()),
                            "fp4": [t for t in (f.get("types") or {}) if t in FP4_TYPES], "nextn": f.get("nextn") or 0,
                            "arch": f.get("arch")}
-        for t in use:
-            p = "%s-%s" % (t, t)
-            if p not in pairs:
-                pairs.append(p)
+        mine = ["%s-%s" % (t, t) for t in use]
+        bad = []
+        for p in (m.get("fa_pairs") or []):
+            kv = parse_pair(p)
+            if kv and kv[0] in sup and kv[1] in sup:
+                mine.append("%s-%s" % kv)
+            elif kv:
+                bad.append(p)
+        if bad:
+            per_model[name]["fa_pairs_unsupported"] = bad
+        per_model[name]["fa_pairs"] = mine
+        sources.append((name, mine))
         for d in m.get("drafters", []):
             if d.get("facts", {}).get("arch") in ("dflash", "dspark"):
                 per_model[name]["drafter"] = d["facts"]["arch"]
         if per_model[name]["fp4"] and flags.get("CMAKE_CUDA_ARCHITECTURES") and "a-real" not in flags["CMAKE_CUDA_ARCHITECTURES"]:
             reasons.setdefault("warnings", []).append("%s has FP4 tensors but no 'a' architecture is selected" % name)
     if flags.get("GGML_CUDA"):
-        if "f16-f16" in pairs:
-            pairs.remove("f16-f16")
-        pairs = ["f16-f16"] + pairs          # f16-f16 is always compiled (common.cmake)
+        sources.append(("config fa_pairs", fa_pairs or []))
+        pairs, why = collect_fa_pairs(sources)   # f16-f16 first: it is always compiled (common.cmake)
         flags["GGML_CUDA_FA_QUANTS"] = ";".join(pairs)
         reasons["GGML_CUDA_FA_QUANTS"] = ["%s: head dims %s -> FA K/V types %s" % (n, pm["head_dim"], ",".join(pm["kv_types_fa"]))
-                                          for n, pm in per_model.items()]
+                                          for n, pm in per_model.items()] + ["%s: %s" % (p, why[p]) for p in pairs]
         cv = cccl_version(tree, cccl, fetchcontent_dir)
         if cv:
             flags["GGML_CUDA_CCCL_VERSION"] = cv["version"]
