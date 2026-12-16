@@ -282,6 +282,30 @@ class Analyzer:
                         "source": url.replace("/raw/", "/blob/"), "kind": "card"}
         return None
 
+    @staticmethod
+    def reconcile_rope_scaling(gguf_scaling, card):
+        """Record what the GGUF and the card (an `extension_from_card` dict, or None) say about rope scaling, side by side.
+        `conflict` is true when both state a type or a factor and they differ; nothing is resolved here."""
+        g = dict(gguf_scaling or {})
+        gt = str(g["type"]).lower() if g.get("type") is not None else None
+        if gt in ("none", ""):
+            g, gt = {}, None
+        c = dict(card) if card else None
+        rec = {"gguf": g or None, "card": c, "source": "both" if g and c else "gguf" if g else "card" if c else "gguf",
+               "conflict": False}
+        if g and c:
+            msgs = []
+            ct = str(c.get("type")).lower() if c.get("type") else None
+            if gt and ct and gt != ct:
+                msgs.append("type: gguf %s, card %s" % (gt, ct))
+            gf, cf = g.get("factor"), c.get("factor")
+            if gf is not None and cf is not None and abs(float(gf) - float(cf)) > 1e-6:
+                msgs.append("factor: gguf %s, card %s" % (gf, cf))
+            if msgs:
+                rec["conflict"] = True
+                rec["message"] = "GGUF and card disagree on rope scaling (%s)" % "; ".join(msgs)
+        return rec
+
     def _small_text(self, repo, fname, revision):
         cp = os.path.join(self.work, "hf_cache", "text_" + hashlib.sha1(("%s|%s|%s" % (repo, fname, revision)).encode()).hexdigest()[:20])
         if os.path.exists(cp):
@@ -342,7 +366,7 @@ class Analyzer:
         row = {"repo": repo, "revision": revision, "quant": q, "files": [x[0] for x in g["files"]],
                "sha256": [x[2] for x in g["files"]], "bytes": g["bytes"], "types": f["types"],
                "quality_proxy": self.variant_quality(f), "nextn": f.get("nextn") or 0, "arch": f["arch"],
-               "supported": f["arch"] in self.archs}
+               "supported": f["arch"] in self.archs, "rope_scaling": f.get("rope_scaling") or {}}
         return row, f, h
 
     # ------------------------------------------------------------------------ local models

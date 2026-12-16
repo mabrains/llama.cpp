@@ -283,6 +283,16 @@ Run-time switches of an ON build (environment variables, also settable per route
 Gated DFlash drafters (Spark2.5 DSpark: a per-head attention output gate and `fc_norm`) load through upstream's
 own dflash loader since upstream #34316; the earlier `LLAMA_EXT_DFLASH_GATED` switch is gone.
 
+### Rope-scaling facts
+
+`modelinfo.facts_from_header` keeps the raw `rope` dict and adds `rope_scaling`: the GGUF's `<arch>.rope.scaling.*` keys
+(`type`, `factor`, `original_context_length`, `yarn_ext_factor`, `yarn_attn_factor`, `yarn_beta_fast`, `yarn_beta_slow`,
+`yarn_log_multiplier`); keys the file lacks are absent, so `{}` means no scaling. In the `models` output
+`specs.rope_scaling` is the reconciliation record `{gguf, card, source, conflict[, message]}`: `gguf` is that dict (or null),
+`card` is the base card's `extension` (or null), `source` is `both`, `gguf` or `card` (`gguf` with a null card when neither
+states anything), and `conflict` is true (with a message) when both state a type or factor and they differ. A conflict is
+reported, never resolved.
+
 ## Hugging Face
 
 Official API and resolver URLs only, one request at a time with a minimum gap, cached responses, back-off on HTTP 429

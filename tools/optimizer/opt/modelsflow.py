@@ -333,6 +333,7 @@ def analyse(s, entries=None):
         if ok:
             rec["specs"] = ok[0]["specs"]
             rec["specs"]["extension"] = an.extension_from_card(b) if not d.get("derivative_of") else None
+            rec["specs"]["rope_scaling"] = an.reconcile_rope_scaling(ok[0].get("rope_scaling"), rec["specs"]["extension"])
             rec["specs"]["mmproj_available"] = bool(projectors)
         result["bases"][b] = rec
         log("%s: %d variants, %d drafters, %d projectors from %s" % (b, len(ok), len(drafters), len(projectors), ", ".join(srcs)))

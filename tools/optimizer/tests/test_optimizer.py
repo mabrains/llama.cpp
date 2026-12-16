@@ -11,7 +11,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from opt import buildopts, flow, gguf, kld, kvbias, models, quiet, redact, tunetable  # noqa: E402
+from opt import buildopts, flow, gguf, kld, kvbias, modelinfo, models, quiet, redact, tunetable  # noqa: E402
 
 
 def _s(b, s):
@@ -2018,6 +2018,45 @@ class KldTests(unittest.TestCase):
             self.assertFalse(res["ok"])
             self.assertIn("floor", res["failure"])
             self.assertFalse([f for f in os.listdir(os.path.join(d, "kld")) if f.startswith("base-")])
+
+
+class TRopeScaling(unittest.TestCase):
+    """GGUF rope-scaling facts and their reconciliation with a card (synthetic headers)."""
+
+    @staticmethod
+    def facts(extra):
+        kv = {"general.architecture": "x", "x.block_count": 2, "x.embedding_length": 64, "x.attention.head_count": 4,
+              "x.context_length": 4096, "x.rope.freq_base": 1e6}
+        kv.update({"x." + k: v for k, v in extra.items()})
+        return modelinfo.facts_from_header({"kv": kv, "tensors": [], "file_size": 0})
+
+    def test_only_gguf_keys(self):
+        f = self.facts({"rope.scaling.type": "yarn", "rope.scaling.factor": 4.0,
+                        "rope.scaling.original_context_length": 4096, "rope.scaling.yarn_beta_fast": 32.0})
+        self.assertEqual(f["rope_scaling"], {"type": "yarn", "factor": 4.0, "original_context_length": 4096,
+                                             "yarn_beta_fast": 32.0})
+        self.assertIn("rope.freq_base", f["rope"])
+        rec = models.Analyzer.reconcile_rope_scaling(f["rope_scaling"], None)
+        self.assertEqual((rec["source"], rec["conflict"], rec["card"]), ("gguf", False, None))
+        self.assertEqual(self.facts({})["rope_scaling"], {})
+
+    def test_only_card(self):
+        rec = models.Analyzer.reconcile_rope_scaling({}, {"type": "yarn", "factor": 4.0, "orig_ctx": 262144})
+        self.assertEqual((rec["source"], rec["conflict"], rec["gguf"]), ("card", False, None))
+        none = models.Analyzer.reconcile_rope_scaling({}, None)
+        self.assertEqual((none["source"], none["card"], none["conflict"]), ("gguf", None, False))
+
+    def test_conflict_is_flagged_not_resolved(self):
+        g = {"type": "yarn", "factor": 2.0}
+        rec = models.Analyzer.reconcile_rope_scaling(g, {"type": "yarn", "factor": 4.0})
+        self.assertTrue(rec["conflict"])
+        self.assertIn("factor", rec["message"])
+        self.assertEqual(rec["gguf"]["factor"], 2.0)
+        self.assertEqual(rec["card"]["factor"], 4.0)
+        ok = models.Analyzer.reconcile_rope_scaling(g, {"type": "yarn", "factor": 2.0})
+        self.assertEqual((ok["source"], ok["conflict"]), ("both", False))
+        ty = models.Analyzer.reconcile_rope_scaling({"type": "linear", "factor": 4.0}, {"type": "yarn", "factor": 4.0})
+        self.assertTrue(ty["conflict"])
 
 
 if __name__ == "__main__":

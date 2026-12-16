@@ -156,6 +156,20 @@ def is_moe(facts, tensors=None):
     return any(re.search(r"\.ffn_(up|gate|down|gate_up)_exps\.", t[0] if isinstance(t, (list, tuple)) else str(t)) for t in tensors or [])
 
 
+ROPE_SCALING_KEYS = ("type", "factor", "original_context_length", "yarn_ext_factor", "yarn_attn_factor",
+                     "yarn_beta_fast", "yarn_beta_slow", "yarn_log_multiplier")
+
+
+def rope_scaling_from_rope(rope):
+    """The `rope.scaling.*` keys of a GGUF as one dict; keys the file does not carry stay absent (empty dict: none)."""
+    out = {}
+    for k in ROPE_SCALING_KEYS:
+        v = rope.get("rope.scaling." + k)
+        if v is not None:
+            out[k] = v
+    return out
+
+
 def facts_from_header(h):
     """The model and quant facts the estimator needs, from one (merged) GGUF header."""
     kv = h["kv"]
@@ -191,7 +205,7 @@ def facts_from_header(h):
         n_head_kv=_mx(akv.get("attention.head_count_kv")), head_dim_k=klen, head_dim_v=vlen,
         n_vocab=vocab, n_expert=akv.get("expert_count"), n_expert_used=_mx(akv.get("expert_used_count")) or None,
         ff_dense=_mx(akv.get("feed_forward_length")), ff_exp=_mx(akv.get("expert_feed_forward_length")),
-        native_ctx=akv.get("context_length"), rope=rope,
+        native_ctx=akv.get("context_length"), rope=rope, rope_scaling=rope_scaling_from_rope(rope),
         kv_layers=spec, state_bytes=state_bytes(a, akv, spec), att_coef_full=att_full, att_coef_swa=att_swa,
         file_bytes=h.get("file_size"), n_tensors=len(h["tensors"]),
         general={k: kv[k] for k in ("general.name", "general.size_label", "general.file_type", "general.license",
