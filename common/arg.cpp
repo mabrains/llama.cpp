@@ -2717,6 +2717,30 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             else { throw std::invalid_argument("invalid value"); }
         }
     ).set_env("LLAMA_ARG_LOAD_MODE"));
+#ifdef LLAMA_EXT_ZERO_COPY
+    // tools/optimizer P2-T20: -lm zero-copy. The option above keeps parsing every other value; this wrapper adds
+    // zero-copy without touching its hand-aligned table, and its help gets one more line.
+    for (auto & opt : ctx_arg.options) {
+        if (std::find_if(opt.args.begin(), opt.args.end(), [](const char * a) { return !strcmp(a, "--load-mode"); }) ==
+            opt.args.end()) {
+            continue;
+        }
+        static void (*const upstream_load_mode)(common_params &, const std::string &) = opt.handler_string;
+        opt.handler_string = [](common_params & params, const std::string & value) {
+            if (value == "zero-copy") {
+                params.load_mode = LLAMA_LOAD_MODE_ZERO_COPY;
+            } else {
+                upstream_load_mode(params, value);
+            }
+        };
+        // before the "(env: ...)" line that set_env() appended
+        const size_t env_pos = opt.help.rfind("\n(env: ");
+        opt.help.insert(
+            env_pos == std::string::npos ? opt.help.size() : env_pos,
+            "- zero-copy: mmap, but the weights in host buffers are read with O_DIRECT into zero-copy regions\n"
+            "  (LLAMA_EXT_ZERO_COPY=0 loads as mmap instead; see LLAMA_EXT_ZC_SCOPE, _KIND, _REGION_MIB, _DIRECT)\n");
+    }
+#endif
     add_opt(common_arg(
         {"-lzm", "--lazy-mode"}, "MODE",
         "on-demand reading of certain tensors, for example per-layer embeddings (default: auto)\n"

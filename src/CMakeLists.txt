@@ -83,3 +83,13 @@ endif()
 if (LLAMA_EXT_MODEL_TUNE)
     target_compile_definitions(llama PUBLIC LLAMA_EXT_MODEL_TUNE)
 endif()
+
+# tools/optimizer P2-T18/P2-T20 (LLAMA_EXT_ZERO_COPY, default OFF = upstream): zero-copy regions and the -lm zero-copy
+# load mode (Linux only: memfd, udmabuf, O_DIRECT). PUBLIC, so llama.h's LLAMA_LOAD_MODE_ZERO_COPY is the same in
+# libllama and in the -lm parser of llama-common. The mode is opt-in at run time (-lm zero-copy); env
+# LLAMA_EXT_ZERO_COPY=0 makes it load as mmap.
+if (LLAMA_EXT_ZERO_COPY AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_sources(llama PRIVATE ext/llama-zc-alloc.cpp ext/llama-zc-load.cpp)
+    set_source_files_properties(ext/llama-zc-alloc.cpp ext/llama-zc-load.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+    target_compile_definitions(llama PUBLIC LLAMA_EXT_ZERO_COPY)
+endif()

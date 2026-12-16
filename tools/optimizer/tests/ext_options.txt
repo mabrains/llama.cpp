@@ -2,3 +2,4 @@
 # blank lines and lines starting with # are ignored
 # never define an option as 0: the OFF state is "not defined", which is upstream
 LLAMA_EXT_MODEL_TUNE
+LLAMA_EXT_ZERO_COPY

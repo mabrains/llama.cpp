@@ -43,6 +43,10 @@
 #include <string>
 #include <vector>
 
+#ifdef LLAMA_EXT_ZERO_COPY
+#    include "ext/llama-zc-load.h"
+#endif
+
 static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params & params) {
     switch (arch) {
         case LLM_ARCH_CLIP:
@@ -1497,6 +1501,11 @@ struct llama_model::impl {
     llama_mmaps mappings;
     std::vector<std::string> mapping_paths;
 
+#ifdef LLAMA_EXT_ZERO_COPY
+    // -lm zero-copy: the regions behind the host-pointer buffers (declared before ctxs_bufs, so they outlive them)
+    std::shared_ptr<llama_zc_load> zc;
+#endif
+
     // objects representing data potentially being locked in memory
     llama_mlocks mlock_bufs;
     llama_mlocks mlock_mmaps;
@@ -1916,6 +1925,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         ? llama_load_mode_name(ml.use_mmap ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE)
         : llama_load_mode_name(params.load_mode);
 
+#ifdef LLAMA_EXT_ZERO_COPY
+    if (params.load_mode == LLAMA_LOAD_MODE_ZERO_COPY && !ml.zc) {
+        load_mode_name = llama_load_mode_name(LLAMA_LOAD_MODE_MMAP);  // LLAMA_EXT_ZERO_COPY=0: plain mmap
+    }
+#endif
+
     LLAMA_LOG_INFO("%s: loading model tensors, this can take a while... (load_mode = %s)\n",
         __func__, load_mode_name);
 
@@ -2047,7 +2062,17 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
     load_prec_policy(ml);
 
+#ifdef LLAMA_EXT_ZERO_COPY
+    const bool zc_planned = (bool) ml.zc;
+#endif
     ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+#ifdef LLAMA_EXT_ZERO_COPY
+    if (zc_planned && !ml.zc) {
+        // the RAM guard dropped the regions after the load_mode line above was printed
+        LLAMA_LOG_INFO("%s: zero-copy regions dropped (RAM guard): load_mode = %s\n", __func__,
+                       llama_load_mode_name(LLAMA_LOAD_MODE_MMAP));
+    }
+#endif
     pimpl->mappings.reserve(ml.mappings.size());
 
     // create the backend buffers
@@ -2099,6 +2124,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 // this also allows using partial offloading when the model size exceeds the metal buffer
                 //     size, but not the RAM size
                 void * addr = ml.mappings.at(idx)->addr();
+#ifdef LLAMA_EXT_ZERO_COPY
+                if (ml.zc && !ctx_key.lazy) {
+                    // -lm zero-copy: buffers over the regions of this context, host-pointer buffers over the mapping
+                    // for its other tensors
+                    ml.zc->add_buffers(ml, ctx, idx, dev, max_size, bufs);
+                    continue;
+                }
+#endif
 
                 for (const auto & range : ml.get_mapping_ranges(idx, ctx)) {
                     ggml_backend_buffer_t buf = ggml_backend_dev_buffer_from_host_ptr(dev, (char *) addr + range.first, range.last - range.first, max_size);
@@ -2155,6 +2188,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         ctx_bufs.emplace_back(ctx, std::move(buf_ptrs));
     }
 
+#ifdef LLAMA_EXT_ZERO_COPY
+    pimpl->zc = ml.zc;  // the regions live as long as the model's buffers over them
+#endif
 
     if (llama_supports_gpu_offload()) {
         const int n_gpu = std::min(n_gpu_layers, n_layer_all);
