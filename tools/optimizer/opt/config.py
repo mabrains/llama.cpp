@@ -97,6 +97,16 @@ DEFAULTS = {
     "kvbias_server_args": [],      # extra llama-server arguments for the corpus generation (e.g. -ngl, -c)
     "kvbias_timeout_s": 7200,     # longest llama-kv-mean-center run
     "kvbias_ready_s": 900,        # longest wait for the corpus server
+    # --- short-context KLD (opt.kld, step kld) ---
+    "kld_tokens": 8192,           # corpus size: the model's own greedy answers, this many tokens
+    "kld_min_bytes": 8000,        # a smaller corpus is refused
+    "kld_ctx": 512,               # llama-perplexity context (chunk length); candidate and reference must share it
+    "kld_chunks": 8,              # chunks scored (null = the whole corpus)
+    "kld_ubatch": 512,            # fixed ubatch of the reference and the candidate
+    "kld_ref_args": ["-ctk", "f16", "-ctv", "f16"],   # the reference's KV (the most precise one that fits)
+    "kld_noise_variants": [256],  # ubatch of the noise-floor re-run (differs from kld_ubatch)
+    "kld_server_args": None,      # llama-server arguments for the corpus (default: the --common-args of the step)
+    "kld_timeout_s": 7200,        # longest llama-perplexity run
     "measure_ctx": "auto",        # context for the spill placement of measure-variants (auto = min_ctx)
 
     # --- configurations / presets ---

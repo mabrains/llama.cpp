@@ -1,0 +1,289 @@
+"""Short-context KL divergence of a run option against a reference (the `kld` step; the single KLD implementation).
+
+1. Corpus: the model's own greedy answers on the seed prompts (opt.kvbias.generate_corpus, thinking off), config
+   kld_tokens tokens, hashed (sha256). In-distribution, licence-free; never an evaluation dataset. `--corpus FILE`
+   uses a given text instead. Cached in <work>/kld/<model sha8>/<build id8>/.
+2. Reference: `llama-perplexity -m M -f corpus -c kld_ctx --kl-divergence-base BASE` with the precise KV (config
+   kld_ref_args, default f16/f16), no YaRN, `LLAMA_EXT_MODEL_TUNE=0` (all extensions off), fixed ubatch.
+3. Candidate: the same command with `--kl-divergence` plus the candidate's flags and environment.
+4. Noise floor: the reference flags again with another ubatch (config kld_noise_variants), compared with the same
+   base. MMQ's stream-k split changes the last bits, so this is the run-to-run noise. A candidate counts as lossless
+   when its mean KLD is within the noise: kld_mean <= noise mean + 2 * sqrt(err_c^2 + err_n^2).
+5. The base logits file is sized first (about 2 bytes per vocabulary entry per token) and refused when the disk
+   floor would be crossed; it is deleted after the runs, also on failure.
+6. Parser: llama-perplexity's summary (tools/fixtures/llama_perplexity_kld_sample.log in the eval repo): mean, 99.9%,
+   99%, median, max KLD, same-top-p, PPL pair, and the per-chunk table (running values).
+7. Store: one event per run, workload.kind = kld, role reference | noise | candidate, corpus sha256, flags.
+"""
+import hashlib
+import json
+import math
+import os
+import re
+import shlex
+import shutil
+
+from . import bench, kvbias, store
+from .common import file_sha256_cached, log, read_json, sha256_file, write_json
+
+NUM = r"(-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)"
+CHUNK_RE = re.compile(r"^\s*(\d+)\s+" + NUM + r"\s*±\s*" + NUM + r"\s+" + NUM + r"\s*±\s*" + NUM + r"\s+" + NUM + r"\s*±\s*" + NUM
+                      + r"\s+" + NUM + r"\s*±\s*" + NUM + r"\s*%\s+" + NUM + r"\s*±\s*" + NUM + r"\s*%\s*$", re.M)
+PCTL = {"99.9": "p999", "99.0": "p99", "95.0": "p95", "90.0": "p90"}
+BYTES_PER_VOCAB = 2          # llama-perplexity stores one uint16 per vocabulary entry per token
+BASE_SLACK = 1.25
+
+
+class ParseError(ValueError):
+    pass
+
+
+def _one(rx, text, what):
+    m = re.search(rx, text, re.M)
+    if not m:
+        raise ParseError("llama-perplexity output has no %s" % what)
+    return m
+
+
+def parse(text):
+    """llama-perplexity --kl-divergence output -> dict. Raises ParseError when the summary is missing."""
+    mean = re.search(r"^Mean\s+KLD:\s*" + NUM + r"(?:\s*±\s*" + NUM + ")?", text, re.M)
+    if not mean:
+        raise ParseError("llama-perplexity output has no 'Mean KLD' line")
+    out = {"kld_mean": float(mean.group(1)), "kld_mean_err": float(mean.group(2)) if mean.group(2) else None}
+    out["kld_max"] = float(_one(r"^Maximum\s+KLD:\s*" + NUM, text, "'Maximum KLD' line").group(1))
+    out["kld_min"] = float(_one(r"^Minimum\s+KLD:\s*" + NUM, text, "'Minimum KLD' line").group(1))
+    med = re.search(r"^Median\s+KLD:\s*" + NUM, text, re.M)
+    out["kld_median"] = float(med.group(1)) if med else None
+    for pc, key in PCTL.items():
+        m = re.search(r"^" + re.escape(pc) + r"%\s+KLD:\s*" + NUM, text, re.M)
+        out["kld_" + key] = float(m.group(1)) if m else None
+    if out["kld_p999"] is None:
+        raise ParseError("llama-perplexity output has no '99.9%   KLD' line")
+    tp = _one(r"^Same top p:\s*" + NUM + r"(?:\s*±\s*" + NUM + r")?\s*%", text, "'Same top p' line")
+    out["same_top_p"] = float(tp.group(1))
+    out["same_top_p_err"] = float(tp.group(2)) if tp.group(2) else None
+    for key, rx in (("ppl_q", r"^Mean PPL\(Q\)\s*:\s*" + NUM), ("ppl_base", r"^Mean PPL\(base\)\s*:\s*" + NUM)):
+        m = re.search(rx, text, re.M)
+        out[key] = float(m.group(1)) if m else None
+    chunks = []
+    for m in CHUNK_RE.finditer(text):
+        g = m.groups()
+        chunks.append({"chunk": int(g[0]), "ppl": float(g[1]), "kld": float(g[5]), "kld_err": float(g[6]),
+                       "same_top_p": float(g[9])})
+    out["chunks"] = chunks
+    for v in (out["kld_mean"], out["kld_max"], out["kld_p999"]):
+        if not math.isfinite(v):
+            raise ParseError("non-finite KLD in llama-perplexity output")
+    return out
+
+
+def lossless(cand, noise):
+    """True when the candidate's mean KLD is within the noise floor; None without a noise measurement."""
+    if not cand or not noise:
+        return None
+    ec, en = cand.get("kld_mean_err") or 0.0, noise.get("kld_mean_err") or 0.0
+    return cand["kld_mean"] <= noise["kld_mean"] + 2 * math.hypot(ec, en)
+
+
+def split_args(s):
+    return shlex.split(s) if isinstance(s, str) else [str(x) for x in (s or [])]
+
+
+def parse_env(items):
+    env = {}
+    for it in items or []:
+        if "=" not in it:
+            raise SystemExit("kld: --candidate-env wants NAME=VALUE, got %r" % it)
+        k, v = it.split("=", 1)
+        env[k] = v
+    return env
+
+
+def n_vocab(model):
+    from . import gguf, modelinfo
+    paths = gguf.shard_paths(model)
+    hs = [gguf.read_local(p) for p in paths]
+    h = gguf.merge_shards(hs) if len(hs) > 1 else hs[0]
+    return modelinfo.facts_from_header(h).get("n_vocab")
+
+
+def base_bytes_estimate(vocab, ctx, chunks):
+    """Upper estimate of the base logits file."""
+    return int((int(vocab) * BYTES_PER_VOCAB + 16) * int(ctx) * int(chunks) * BASE_SLACK)
+
+
+def disk_ok(path, need, cfg):
+    d = os.path.dirname(os.path.abspath(path))
+    os.makedirs(d, exist_ok=True)
+    free = shutil.disk_usage(d).free
+    keep = int(float(cfg.get("disk_floor_gib", 10)) * 2 ** 30)
+    return free - need >= keep, free, keep
+
+
+def count_chunks(tokens, ctx, chunks_cap):
+    n = max(0, int(tokens) // int(ctx))
+    return min(n, int(chunks_cap)) if chunks_cap and int(chunks_cap) > 0 else n
+
+
+def ppl_cmd(bin_dir, model, corpus, ctx, chunks, mode_args, flags):
+    cmd = [os.path.join(bin_dir, "llama-perplexity"), "-m", model, "-f", corpus, "-c", str(ctx)]
+    if chunks:
+        cmd += ["--chunks", str(chunks)]
+    return cmd + list(mode_args) + [str(a) for a in flags]
+
+
+def ubatch_of(flags, default):
+    f = [str(a) for a in flags]
+    for i, a in enumerate(f):
+        if a in ("-ub", "--ubatch-size") and i + 1 < len(f):
+            return f[i + 1]
+    return str(default)
+
+
+def with_ubatch(flags, ub):
+    """flags with the ubatch replaced (or added)."""
+    f, out, i = [str(a) for a in flags], [], 0
+    while i < len(f):
+        if f[i] in ("-ub", "--ubatch-size"):
+            i += 2
+            continue
+        out.append(f[i])
+        i += 1
+    return out + ["-ub", str(ub)]
+
+
+def ensure_corpus(work, cfg, bin_dir, model, server_args, threads=None, corpus_file=None):
+    """(path, sha256, info). A given file is used as is; else the model's own greedy answers, cached per model and build."""
+    if corpus_file:
+        return os.path.abspath(corpus_file), sha256_file(corpus_file), {"given": True}
+    msha = file_sha256_cached(model, work)
+    b8 = kvbias.build_tag(bin_dir) if os.path.exists(os.path.join(bin_dir, "llama-kv-mean-center")) else \
+        (store.build_id(bin_dir) or {}).get("commit", "unknown")[:8]
+    d = os.path.join(work, "kld", msha[:8], b8)
+    kcfg = dict(cfg, kvbias_tokens=cfg.get("kld_tokens", 8192), kvbias_min_bytes=cfg.get("kld_min_bytes", 8000))
+    want = {"recipe": kvbias.recipe(kcfg, kvbias.load_prompts(kcfg), server_args), "tokens": int(kcfg["kvbias_tokens"])}
+    meta, path = read_json(os.path.join(d, "corpus.json")), os.path.join(d, "corpus.txt")
+    if meta and os.path.exists(path) and all(meta.get(k) == v for k, v in want.items()) and sha256_file(path) == meta.get("sha256"):
+        return path, meta["sha256"], {"reused": True}
+    os.makedirs(d, exist_ok=True)
+    args = [str(a) for a in server_args] + (["-t", str(threads)] if threads else [])
+    corpus, info = kvbias.generate_corpus(bin_dir, model, args, kcfg, os.path.join(d, "logs", "corpus.log"))
+    if info.get("failure"):
+        raise RuntimeError("corpus: %s" % info["failure"])
+    with open(path, "w") as f:
+        f.write(corpus)
+    sha = sha256_file(path)
+    write_json(os.path.join(d, "corpus.json"), dict(want, sha256=sha, bytes=info.get("bytes"), tokens_generated=info.get("tokens")))
+    return path, sha, {k: info.get(k) for k in ("bytes", "tokens", "gzip_ratio", "used", "dropped")}
+
+
+def _run(cmd, env, log_path, timeout, parse_output=True):
+    r = bench.run_measured(cmd, env=env, timeout=timeout, log_path=log_path)
+    res = {"rc": r["rc"], "seconds": r["seconds"], "failure": r.get("failure"), "log_path": log_path}
+    if r["rc"] == 0 and parse_output:
+        try:
+            res["stats"] = parse((r.get("stdout") or "") + "\n" + (r.get("stderr") or ""))
+        except ParseError as e:
+            res["failure"] = str(e)
+    return res
+
+
+def _record(bin_dir, model, role, res, cmd, env, ctx, chunks, csha, tag):
+    if not store.enabled():
+        return
+    st = res.get("stats") or {}
+    results = {k: v for k, v in st.items() if k != "chunks"}
+    results["chunk_kld"] = [c["kld"] for c in st.get("chunks", [])]
+    results["seconds"] = res.get("seconds")
+    workload = {"kind": "kld", "tool": "llama-perplexity", "role": role, "corpus_sha256": csha, "n_ctx": ctx, "chunks": chunks,
+                "reference_id": res.get("reference_id")}
+    store.event(None, bin_dir, model, cmd[1:], env, workload, results, ok=res.get("failure") is None and res.get("rc") == 0,
+                failure=res.get("failure"), log_path=res.get("log_path"), tag=tag)
+
+
+def measure(work, cfg, bin_dir, model, candidate_args=(), candidate_env=None, common_args=(), corpus_file=None, threads=None,
+            log_dir=None, tag=None):
+    """Run reference, noise and candidate. Returns the result dict (also the file `optimize.py kld --out` writes)."""
+    perp = os.path.join(bin_dir, "llama-perplexity")
+    if not os.path.exists(perp):
+        raise SystemExit("kld: no llama-perplexity in %s" % bin_dir)
+    ctx, ub0 = int(cfg.get("kld_ctx", 512)), cfg.get("kld_ubatch", 512)
+    common = [str(a) for a in common_args]
+    if threads and "-t" not in common and "--threads" not in common:
+        common += ["-t", str(threads)]
+    ref_flags = with_ubatch(split_args(cfg.get("kld_ref_args", ["-ctk", "f16", "-ctv", "f16"])) + common, ub0)
+    cand_flags = ref_flags + [str(a) for a in candidate_args]
+    ref_env = {"LLAMA_EXT_MODEL_TUNE": "0"}
+    cand_env = dict(candidate_env or {})
+    out = {"model_file": os.path.basename(model), "flags": {"reference": ref_flags, "candidate": cand_flags},
+           "env": {"reference": ref_env, "candidate": cand_env}, "n_ctx": ctx, "ok": False}
+    logs = log_dir or os.path.join(work, "kld", "logs")
+    stem = "%s-%d" % (os.path.basename(model)[:40], os.getpid())
+    corpus, csha, cinfo = ensure_corpus(work, cfg, bin_dir, model, cfg.get("kld_server_args") or common, threads, corpus_file)
+    out["corpus_sha256"], out["corpus"] = csha, cinfo
+    chunks = cfg.get("kld_chunks") or None
+    vocab = n_vocab(model)
+    base = os.path.join(work, "kld", "base-%s.bin" % stem)
+    os.makedirs(os.path.dirname(base), exist_ok=True)
+    need = base_bytes_estimate(vocab or 262144, ctx, chunks or max(1, int(cfg.get("kld_tokens", 8192)) // ctx))
+    ok, free, keep = disk_ok(base, need, cfg)
+    out["base_estimate_bytes"] = need
+    if not ok:
+        out["failure"] = "base logits file (about %.2f GiB) would leave %.1f GiB free, floor %.1f GiB" % (
+            need / 2 ** 30, (free - need) / 2 ** 30, keep / 2 ** 30)
+        return out
+    timeout = cfg.get("kld_timeout_s", 7200)
+    try:
+        r = _run(ppl_cmd(bin_dir, model, corpus, ctx, chunks, ["--kl-divergence-base", base], ref_flags),
+                 ref_env, os.path.join(logs, stem + "-reference.log"), timeout, parse_output=False)
+        out["reference"] = {"rc": r["rc"], "seconds": r["seconds"], "failure": r["failure"], "log_path": r["log_path"],
+                            "base_bytes": os.path.getsize(base) if os.path.exists(base) else None, "ubatch": ubatch_of(ref_flags, ub0)}
+        ref_id = hashlib.sha256(json.dumps([csha, ref_flags, ctx, chunks], sort_keys=True).encode()).hexdigest()[:12]
+        out["reference"]["id"] = ref_id
+        r["reference_id"] = ref_id
+        _record(bin_dir, model, "reference", r, ppl_cmd(bin_dir, model, corpus, ctx, chunks, ["--kl-divergence-base", base], ref_flags),
+                ref_env, ctx, chunks, csha, tag)
+        if r["failure"] or not os.path.exists(base):
+            out["failure"] = "reference: %s" % (r["failure"] or "no base file")
+            return out
+        runs = [("candidate", cand_flags, cand_env)]
+        variants = [str(u) for u in (cfg.get("kld_noise_variants") or [256]) if str(u) != ubatch_of(ref_flags, ub0)]
+        if variants:
+            runs.append(("noise", with_ubatch(ref_flags, variants[0]), ref_env))
+        for role, flags, env in runs:
+            cmd = ppl_cmd(bin_dir, model, corpus, ctx, chunks, ["--kl-divergence-base", base, "--kl-divergence"], flags)
+            r = _run(cmd, env, os.path.join(logs, "%s-%s.log" % (stem, role)), timeout)
+            r["reference_id"] = ref_id
+            _record(bin_dir, model, role, r, cmd, env, ctx, chunks, csha, tag)
+            if r["failure"]:
+                out["failure"] = "%s: %s" % (role, r["failure"])
+                out[role] = {"failure": r["failure"], "log_path": r["log_path"]}
+                return out
+            st = r["stats"]
+            out[role] = {k: st[k] for k in st if k != "chunks"}
+            out[role].update(chunk_kld=[c["kld"] for c in st["chunks"]], log_path=r["log_path"], seconds=r["seconds"])
+            if role == "noise":
+                out[role]["ubatch"] = ubatch_of(flags, ub0)
+        out["lossless_within_noise"] = lossless(out.get("candidate"), out.get("noise"))
+        out["ok"] = True
+        return out
+    finally:
+        if os.path.exists(base):
+            os.remove(base)
+            log("kld: deleted %s" % base)
+
+
+def step_kld(s, model, bin_dir, candidate_args=(), candidate_env=None, common_args=(), corpus_file=None, out_path=None):
+    """optimize.py kld: returns the result dict; writes it to out_path."""
+    from . import probe
+    threads = None
+    prof = s.profile()
+    if prof:
+        threads = probe.threads_rule(prof)[0]
+    res = measure(s.work, s.cfg, bin_dir, model, candidate_args, candidate_env, common_args, corpus_file, threads)
+    if out_path:
+        write_json(out_path, res)
+    s.state.setdefault("kld", {})[os.path.basename(model)] = {k: res.get(k) for k in ("ok", "failure", "corpus_sha256", "lossless_within_noise")}
+    s.save()
+    return res

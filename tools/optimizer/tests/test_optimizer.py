@@ -11,7 +11,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from opt import buildopts, flow, gguf, kvbias, models, quiet, redact, tunetable  # noqa: E402
+from opt import buildopts, flow, gguf, kld, kvbias, models, quiet, redact, tunetable  # noqa: E402
 
 
 def _s(b, s):
@@ -1647,6 +1647,152 @@ class TKvBias(unittest.TestCase):
                 self.assertIn("corpus:", kvbias.ensure(work, cfg3, binp, model, threads=3, force=True)["failure"])
             finally:
                 kvbias.generate_corpus = orig
+
+
+KLD_SAMPLE = """kl_divergence: computing over 2 chunks, n_ctx=512, batch_size=2048, n_seq=4
+
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+   1       9.9225 ±    1.5812      -0.00250 ±    0.00291       0.00094 ±    0.00009     0.723 ±  0.089 %    98.824 ±  0.677 %
+   2       8.9832 ±    0.9863      -0.00228 ±    0.00206       0.00089 ±    0.00006     0.765 ±  0.063 %    98.039 ±  0.615 %
+
+====== Perplexity statistics ======
+Mean PPL(Q)                   :   8.983169 ±   0.986345
+Mean PPL(base)                :   9.003641 ±   0.990259
+
+====== KL divergence statistics ======
+Mean    KLD:   @MEAN@ ±   0.000055
+Maximum KLD:   0.012177
+99.9%   KLD:   0.011666
+99.0%   KLD:   0.005908
+95.0%   KLD:   0.002666
+90.0%   KLD:   0.001962
+Median  KLD:   0.000593
+Minimum KLD:  -0.000017
+
+====== Token probability statistics ======
+Same top p: 98.039 ± 0.615 %
+"""
+
+
+def kld_sample(mean):
+    return KLD_SAMPLE.replace("@MEAN@", mean)
+
+
+class KldTests(unittest.TestCase):
+    def test_parse_summary_and_chunks(self):
+        r = kld.parse(kld_sample("0.000890"))
+        self.assertAlmostEqual(r["kld_mean"], 0.00089)
+        self.assertAlmostEqual(r["kld_mean_err"], 0.000055)
+        self.assertAlmostEqual(r["kld_p999"], 0.011666)
+        self.assertAlmostEqual(r["kld_max"], 0.012177)
+        self.assertAlmostEqual(r["same_top_p"], 98.039)
+        self.assertAlmostEqual(r["ppl_base"], 9.003641)
+        self.assertEqual([c["chunk"] for c in r["chunks"]], [1, 2])
+        self.assertAlmostEqual(r["chunks"][0]["kld"], 0.00094)
+        self.assertAlmostEqual(r["chunks"][1]["same_top_p"], 98.039)
+
+    def test_parse_rejects_other_formats(self):
+        with self.assertRaises(kld.ParseError):
+            kld.parse("Final estimate: PPL = 8.1 +/- 0.2\n")
+        with self.assertRaises(kld.ParseError):
+            kld.parse(kld_sample("0.1").replace("Same top p:", "Same top q:"))
+
+    def test_lossless_uses_noise(self):
+        noise = {"kld_mean": 0.0010, "kld_mean_err": 0.0001}
+        self.assertTrue(kld.lossless({"kld_mean": 0.0011, "kld_mean_err": 0.0001}, noise))
+        self.assertFalse(kld.lossless({"kld_mean": 0.01, "kld_mean_err": 0.0001}, noise))
+        self.assertIsNone(kld.lossless({"kld_mean": 0.01}, None))
+
+    def test_flag_helpers(self):
+        self.assertEqual(kld.with_ubatch(["-ctk", "f16", "-ub", "512", "-t", "4"], 256), ["-ctk", "f16", "-t", "4", "-ub", "256"])
+        self.assertEqual(kld.ubatch_of(["-ub", "128"], 512), "128")
+        self.assertEqual(kld.ubatch_of([], 512), "512")
+        self.assertEqual(kld.parse_env(["A=1", "B=x=y"]), {"A": "1", "B": "x=y"})
+        with self.assertRaises(SystemExit):
+            kld.parse_env(["nope"])
+        self.assertEqual(kld.count_chunks(2100, 512, 0), 4)
+        self.assertEqual(kld.count_chunks(9000, 512, 8), 8)
+        self.assertGreater(kld.base_bytes_estimate(100000, 512, 8), 100000 * 2 * 512 * 8)
+
+    def test_measure_with_a_fake_perplexity(self):
+        from opt import store
+        with tempfile.TemporaryDirectory() as d:
+            binp = os.path.join(d, "bin")
+            os.makedirs(binp)
+            tool = os.path.join(binp, "llama-perplexity")
+            samples = {"cand": kld_sample("0.020000"), "noise": kld_sample("0.000100")}
+            with open(tool, "w") as f:
+                f.write("#!/usr/bin/env python3\nimport sys, os\na = sys.argv[1:]\n"
+                        "if '--kl-divergence' not in a:\n"
+                        "    open(a[a.index('--kl-divergence-base') + 1], 'wb').write(b'x' * 1000)\n"
+                        "    print('saved'); sys.exit(0)\n"
+                        "assert os.environ.get('LLAMA_EXT_MODEL_TUNE') == '0' or 'q8_0' in a, os.environ.get('LLAMA_EXT_MODEL_TUNE')\n"
+                        "print(%r if 'q8_0' in a else %r)\n" % (samples["cand"], samples["noise"]))
+            os.chmod(tool, 0o755)
+            model, corpus = os.path.join(d, "m.gguf"), os.path.join(d, "c.txt")
+            with open(model, "wb") as f:
+                f.write(b"GGUFfake")
+            with open(corpus, "w") as f:
+                f.write("some corpus text\n" * 50)
+            work = os.path.join(d, "work")
+            os.makedirs(work)
+            storef = os.path.join(d, "store.jsonl")
+
+            class S:
+                cfg = {"measurements_store": storef}
+                state = {}
+                work = ""
+
+                def profile(self):
+                    return None
+
+                def save(self):
+                    pass
+            s = S()
+            s.work = work
+            old = kld.n_vocab
+            kld.n_vocab = lambda m: 1000
+            store.ACTIVE["s"] = s
+            try:
+                res = kld.measure(work, {"measurements_store": storef, "kld_chunks": 2}, binp, model, ["-ctk", "q8_0"],
+                                  {"X": "1"}, ["-ngl", "0"], corpus, 4)
+            finally:
+                kld.n_vocab = old
+                store.ACTIVE["s"] = None
+            self.assertTrue(res["ok"], res)
+            self.assertAlmostEqual(res["candidate"]["kld_mean"], 0.02)
+            self.assertAlmostEqual(res["noise"]["kld_mean"], 0.0001)
+            self.assertEqual(res["noise"]["ubatch"], "256")
+            self.assertFalse(res["lossless_within_noise"])
+            self.assertEqual(res["reference"]["base_bytes"], 1000)
+            self.assertEqual(res["flags"]["candidate"][-2:], ["-ctk", "q8_0"])
+            self.assertEqual(len(res["corpus_sha256"]), 64)
+            self.assertEqual(os.listdir(os.path.join(work, "kld")).count("logs"), 1)
+            self.assertFalse([f for f in os.listdir(os.path.join(work, "kld")) if f.startswith("base-")])   # base deleted
+            recs = [json.loads(x) for x in open(storef)]
+            self.assertEqual([r["workload"]["role"] for r in recs], ["reference", "candidate", "noise"])
+            self.assertTrue(all(r["workload"]["kind"] == "kld" and r["workload"]["corpus_sha256"] == res["corpus_sha256"] for r in recs))
+
+    def test_measure_refuses_when_disk_floor_is_crossed(self):
+        with tempfile.TemporaryDirectory() as d:
+            binp = os.path.join(d, "bin")
+            os.makedirs(binp)
+            with open(os.path.join(binp, "llama-perplexity"), "w"):
+                pass
+            model, corpus = os.path.join(d, "m.gguf"), os.path.join(d, "c.txt")
+            with open(model, "wb") as f:
+                f.write(b"GGUFfake")
+            with open(corpus, "w") as f:
+                f.write("x\n")
+            old = kld.n_vocab
+            kld.n_vocab = lambda m: 1000
+            try:
+                res = kld.measure(d, {"disk_floor_gib": 10 ** 9}, binp, model, corpus_file=corpus)
+            finally:
+                kld.n_vocab = old
+            self.assertFalse(res["ok"])
+            self.assertIn("floor", res["failure"])
+            self.assertFalse(os.path.exists(os.path.join(d, "kld", "base-m.gguf-%d.bin" % os.getpid())))
 
 
 if __name__ == "__main__":
