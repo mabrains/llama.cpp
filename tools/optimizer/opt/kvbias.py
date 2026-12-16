@@ -180,7 +180,7 @@ def ensure(work, cfg, bin_dir, model, server_args=(), threads=None, log_dir=None
         return res
     os.replace(out, os.path.join(d, BIAS_NAME))
     write_json(os.path.join(d, META_NAME), dict(want, corpus_sha256=csha, corpus_bytes=info.get("bytes"),
-                                                 corpus_tokens=info.get("tokens"), log_path=log_path))
+                                                corpus_tokens=info.get("tokens"), log_path=log_path))
     res.update(ok=True, bias=os.path.join(d, BIAS_NAME))
     return res
 
