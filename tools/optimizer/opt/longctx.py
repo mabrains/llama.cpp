@@ -143,8 +143,9 @@ def option_limits(opt, budgets):
     lv = _bound(vram_avail, (opt.get("model_vram") or 0) + (opt.get("compute_vram") or 0) + (opt.get("fixed_vram") or 0),
                 opt.get("vram_per_token"))
     ram = budgets.get("ram_bytes")
-    lr = None if ram is None else _bound(ram, (opt.get("model_ram") or 0) + (opt.get("compute_ram") or 0) + (opt.get("fixed_ram") or 0),
-                                         opt.get("ram_per_token"))
+    # hard RAM = what cannot be paged out: the KV cache kept in RAM (-nkvo), compute and host buffers. The mmapped weights
+    # (`model_ram`) can be paged from the SSD: they are not a limit here; `plan` reports what does not fit as an overflow.
+    lr = None if ram is None else _bound(ram, (opt.get("compute_ram") or 0) + (opt.get("fixed_ram") or 0), opt.get("ram_per_token"))
     bounds = [(x, n) for x, n in ((lv, "VRAM"), (lr, "RAM budget")) if x is not None]
     if not bounds:
         return {"vram": lv, "ram": lr, "mem": None, "binding": None}
@@ -160,6 +161,8 @@ def _dominates(q, c):
     """q dominates c: same YaRN state and bias flag (the bias' quality effect is unknown until KLD), q has at least c's
     context and KV bits and no -nkvo that c lacks, and is strictly better in one of them. Speed is not compared (hold)."""
     if (q["yarn"], q["bias"]) != (c["yarn"], c["bias"]) or (q["nkvo"] and not c["nkvo"]):
+        return False
+    if q["ssd_overflow_bytes"] > c["ssd_overflow_bytes"]:     # paging weights from the SSD is a cost q must not add
         return False
     ge = q["ctx"] >= c["ctx"] and q["kv_bits"] >= c["kv_bits"]
     gt = q["ctx"] > c["ctx"] or q["kv_bits"] > c["kv_bits"] or (c["nkvo"] and not q["nkvo"])
@@ -180,7 +183,8 @@ def plan(options, facts, toggles, budgets, cfg=None, model="model"):
     with `_dominates` (flow.pareto_merge needs measured speed and cannot be imported here: flow imports this module).
     Returns {"configs", "dropped", "skipped", "infeasible_requests"}. Each config has `name` (`<model><sep>long-<N>k[-yarn]`,
     plus `-<option key>` when two would share a name), `ctx`, `yarn`, `flags` (YaRN flags + the option's args), `option`,
-    `limits`, `bound_by`, `coverage` (the option's build coverage), `kv_bytes` (KV cache bytes at `ctx`: slopes only,
+    `limits`, `bound_by`, `ssd_overflow_bytes` (mmapped weights that do not fit the RAM budget and are paged from the SSD;
+    such a config sorts after those without), `above_native`, `extrapolated` (beyond the measured `ctx_points`), `notes`, `coverage` (the option's build coverage), `kv_bytes` (KV cache bytes at `ctx`: slopes only,
     not the fixed parts) and `kld_cost` / `retrieval_verdict` (None until P1a-T10 / P1a-T09 fill them). `infeasible_requests`
     names each request no configuration holds, with the nearest feasible context (the largest one) and what bounds it."""
     cfg = cfg or {}
@@ -206,10 +210,17 @@ def plan(options, facts, toggles, budgets, cfg=None, model="model"):
             y = yarn_args(ctx, facts, policy)
             if st == "on" and not y["on"]:
                 continue
+            ram = budgets.get("ram_bytes")
+            hard = (o.get("compute_ram") or 0) + (o.get("fixed_ram") or 0) + (o.get("ram_per_token") or 0) * ctx
+            overflow = 0 if ram is None else int(max(0, (o.get("model_ram") or 0) + hard - ram))
+            pts = o.get("ctx_points") or []
+            notes = ([NKVO_NOTE] if o.get("nkvo") else []) + (["weights paged from SSD: slow"] if overflow else [])
             bound = lim["binding"] if lim["mem"] is not None and lim["mem"] < cap else ("the stated extension" if cap > native else "native context")
             configs.append({"name": None, "ctx": ctx, "yarn": y["on"], "yarn_scale": y["scale"], "bias": bool(o.get("bias")),
                             "nkvo": bool(o.get("nkvo")), "kv": "%s/%s" % (o["k"], o["v"]), "kv_bits": _bits(o), "option": key,
                             "toggle": st, "bound_by": bound, "coverage": o.get("coverage"),
+                            "above_native": ctx > native, "ssd_overflow_bytes": overflow, "notes": notes,
+                            "extrapolated": bool(pts) and ctx > max(pts), "ctx_points": list(pts),
                             "kv_bytes": int(((o.get("vram_per_token") or 0) + (o.get("ram_per_token") or 0)) * ctx),
                             "flags": list(y["flags"]) + list(o.get("args") or kvslope.option_args(o, "<bias file>")),
                             "limits": {"vram": lim["vram"], "ram": lim["ram"], "cap": cap},
@@ -221,7 +232,7 @@ def plan(options, facts, toggles, budgets, cfg=None, model="model"):
             dropped.append(dict(c, dropped="dominated", by=dom["option"]))
         else:
             kept.append(c)
-    kept.sort(key=lambda c: (c["yarn"], -c["ctx"], c["option"]))
+    kept.sort(key=lambda c: (c["ssd_overflow_bytes"] > 0, c["yarn"], -c["ctx"], c["option"]))
     for c in kept:
         base = "%s%slong-%dk%s" % (model, sep, c["ctx"] // 1024, "-yarn" if c["yarn"] else "")
         same = sum(1 for q in kept if q["yarn"] == c["yarn"] and q["ctx"] // 1024 == c["ctx"] // 1024)

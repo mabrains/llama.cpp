@@ -67,24 +67,21 @@ def two_device_suggestion(s, mj, prof):
                    % (main[0].get("name"), g.get("name"))}
 
 
-def _context_plan(s, local, targets):
+def _context_plan(s, local, targets, extension=None):
     """The long-context plan (flow.context_plan) of the local file `local`, when a run-tuning record of that file holds KV
     slopes; None otherwise (no local file, or no record). A model without slopes is not an error here."""
     if not local:
         return None
     from . import flow
-    want = os.path.realpath(local)
-    cands = [(t["name"], t["path"], t.get("facts"), t.get("extension")) for t in targets or []]
-    cands += [(n, (read_json(p) or {}).get("path"), None, None) for n, p in (s.state.get("runtune") or {}).items()]
-    for name, path, facts, ext in cands:
-        if not path or os.path.realpath(path) != want:
-            continue
-        rec = read_json(os.path.join(s.work, "runtune", name, "runtune.json"))
-        if not (rec or {}).get("kv_slopes"):
-            continue
-        facts = facts or modelinfo.facts_from_header(gguf.read_local(path))
-        return flow.context_plan(s, name, facts, rec, ext)
-    return None
+    facts, ext, name, rec = None, extension, None, None
+    for t in targets or []:
+        if os.path.realpath(t["path"]) == os.path.realpath(local):
+            facts, ext = t.get("facts"), ext or t.get("extension")
+    name, rec = flow.local_record(s, local)
+    if not (rec or {}).get("kv_slopes"):
+        return None
+    facts = facts or modelinfo.facts_from_header(gguf.read_local(local))
+    return flow.context_plan(s, name, facts, rec, ext, path=local)
 
 
 def run(s, priorities=None, targets=None):
@@ -125,7 +122,7 @@ def run(s, priorities=None, targets=None):
                                   "decode_tps_est": ((a.get("fit") or {}).get("speed") or {}).get("decode_tps_short")} for a in alt],
                 "rejected": [{"quant": x["quant"], "repo": x["repo"], "reason": "below the required context" if (x.get("fit") or {}).get("tier") == "vram" else (x.get("fit") or {}).get("tier")}
                              for x in rejected[:8]],
-                "context_plan": _context_plan(s, best.get("local"), targets),
+                "context_plan": _context_plan(s, best.get("local"), targets, (rec.get("specs") or {}).get("extension")),
                 "build": build_for_variant(s, best, bt), "presets_estimated": presets, "drafting": draft,
                 "download": "not downloaded (needs explicit approval)" if not best.get("local") else "already on disk: %s" % best["local"],
                 "measurement": "phantom of this file measured (see buildtune)" if best.get("quant") and not best.get("local") else "real file"}

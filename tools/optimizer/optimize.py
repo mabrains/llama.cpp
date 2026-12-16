@@ -328,6 +328,9 @@ def _run(cmd, s, args, targets):
     elif cmd == "router-test":
         flow.step_router_test(s, targets)
     elif cmd == "recommend":
+        if args.plan_out and not args.dry:
+            print("recommend: --plan-out needs --dry", file=sys.stderr)
+            sys.exit(2)
         flow.step_recommend(s, dry=args.dry, targets=targets, plan_out=args.plan_out)
     elif cmd == "hook-test":
         flow.step_hook_test(s, targets)

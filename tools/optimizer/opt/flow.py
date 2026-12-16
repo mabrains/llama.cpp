@@ -5,7 +5,7 @@ import re
 import statistics
 import time
 
-from . import bench, buildopts, capabilities, config, features, gguf, kvslope, longctx, modelinfo, phantom, probe, quiet, runtune, tunetable
+from . import bench, buildopts, capabilities, common, config, features, gguf, kvslope, longctx, modelinfo, phantom, probe, quiet, runtune, tunetable
 from .common import MIB, TREE_DIR, log, now_iso, read_json, write_json
 
 
@@ -287,58 +287,156 @@ def _short_reason(why):
     return why.split("\n", 1)[0][:200]
 
 
-def context_plan(s, name, facts, rec, extension=None, prof=None):
+def local_record(s, path):
+    """The run-tuning record (name, record) of the local file `path`: the session's `runtune` entries first, then every
+    `<work>/runtune/<name>/runtune.json`; matched by the file's real path. (None, None) when there is none."""
+    want = os.path.realpath(path)
+    cands = list((s.state.get("runtune") or {}).items())
+    rt = os.path.join(s.work, "runtune")
+    if os.path.isdir(rt):
+        cands += [(n, os.path.join(rt, n, "runtune.json")) for n in sorted(os.listdir(rt))]
+    for name, p in cands:
+        rec = read_json(p) or {}
+        if rec.get("path") and os.path.realpath(rec["path"]) == want:
+            return name, rec
+    return None, None
+
+
+def extension_for(s, name, path, explicit=None):
+    """The model's stated YaRN extension and where it comes from: (extension or None, source). Order: `explicit` (a target's or
+    a models-step card dict), config `requirements.<name>.extension`, the models step's card of a base that the GGUF's
+    `general.base_model.N.repo_url` (or a local variant) names, else None (the planner then reads the GGUF's rope keys)."""
+    if explicit:
+        return explicit, "card" if explicit.get("kind") in ("card", "config") else "given"
+    ext = ((s.cfg.get("requirements") or {}).get(name) or {}).get("extension")
+    if ext:
+        return ext, "config requirements"
+    mj = read_json(s.state.get("models", "")) or {}
+    bases = mj.get("bases") or {}
+    urls = []
+    try:
+        kv = gguf.read_local(path)["kv"] if path else {}
+        urls = [str(v).split("huggingface.co/", 1)[-1].strip("/") for k, v in kv.items()
+                if k.startswith("general.base_model.") and k.endswith(".repo_url")]
+    except (OSError, ValueError, EOFError, KeyError):
+        pass
+    for base, rec in bases.items():
+        ex = (rec.get("specs") or {}).get("extension")
+        local = any(v.get("local") and path and os.path.realpath(v["local"]) == os.path.realpath(path) for v in rec.get("variants", []))
+        if ex and (local or base in urls):
+            return ex, "card (models step, %s)" % base
+    return None, None
+
+
+def ram_budget_info(s):
+    """The RAM budget's provenance and staleness. Stale = the cgroup's memory.high / memory.max read now (a /sys read) differ from
+    the ones recorded when the budget was measured. No budget: `measured` False and the note 'RAM not checked'."""
+    rb = s.state.get("ram_budget") or {}
+    if not rb.get("budget_bytes"):
+        return {"measured": False, "bytes": None, "note": "RAM not checked: no RAM budget measured (run ram-budget on a quiet machine)"}
+    then = rb.get("cgroup") or {}
+    now = common.cgroup_memory() or {}
+    lv = next((x for x in now.get("levels", []) if x.get("cgroup") == then.get("cgroup")), None) or now.get("tightest") or {}
+    changed = [k for k in ("high_bytes", "max_bytes") if (then.get(k) if then else None) != lv.get(k)]
+    stale = bool(changed) if (then or lv) else False
+    return {"measured": True, "bytes": int(rb["budget_bytes"]), "at": rb.get("at"), "limited_by": rb.get("limited_by"),
+            "cgroup_at_measure": {k: then.get(k) for k in ("cgroup", "high_bytes", "max_bytes", "limit_bytes")} if then else None,
+            "cgroup_now": {k: lv.get(k) for k in ("cgroup", "high_bytes", "max_bytes", "limit_bytes")} if lv else None,
+            "stale": stale,
+            "note": ("STALE: the cgroup %s differ from when the budget was measured (%s); run ram-budget again" % (
+                "/".join(changed), rb.get("at"))) if stale else "cgroup limits unchanged since the measurement"}
+
+
+def _best(cs):
+    """The headline config: the largest context, then one compiled into the build, then without SSD overflow, then more KV bits."""
+    return max(cs, key=lambda c: (c["ctx"], c.get("coverage") == "compiled", not c.get("ssd_overflow_bytes"), c["kv_bits"]), default=None)
+
+
+def context_plan(s, name, facts, rec, extension=None, prof=None, path=None):
     """The long-context plan (opt.longctx.plan) of one model from the KV slopes of its run-tuning record (stage C, also the
     dry-only ones), against this machine's budgets: free VRAM, the unaccounted VRAM and the RAM budget when measured.
-    Returns {"model", "dry", "budgets", "configs", "dropped", "skipped" (each with a one-line reason), "infeasible_requests",
-    "max_ctx", "max_option"} or {"model", "error"} when the record has no slopes."""
+    Returns {"model", "dry", "budgets", "extension_source", "configs", "dropped", "skipped" (each with a one-line reason),
+    "infeasible_requests", "max_ctx", "max_option", "max_coverage", "max_ctx_compiled", ...} or {"model", "error"}."""
     slopes = (rec or {}).get("kv_slopes") or {}
     if not slopes.get("options"):
-        return {"model": name, "error": "no KV slopes in the run-tuning record (run tune-run --stages C --dry-only first)"}
+        return {"model": name, "error": "no KV slopes in the run-tuning record%s (run tune-run --stages C --dry-only first)" % (
+            "" if rec else " (no record at %s)" % os.path.join(s.work, "runtune", name, "runtune.json"))}
     prof = prof or s.profile() or {}
     gpu = next((g for g in prof.get("gpus", []) if g.get("vendor") == "NVIDIA"), {})
     free = (gpu.get("measured") or {}).get("vram_free_mib_with_context") or 0
     cap = (s.state.get("caps") or {}).get("vram_mib") or free
     vram = int(min(free, cap) * MIB)
     un, un_src = unaccounted_vram(s, facts.get("arch"))
-    ram = (s.state.get("ram_budget") or {}).get("budget_bytes")
+    ri = ram_budget_info(s)
     req = [config.min_ctx(s.cfg, name)]
     bud = {"vram_bytes": vram, "vram_margin_bytes": int(vram * (s.cfg.get("vram_margin_frac") or 0)),
-           "vram_unaccounted_bytes": int(un * MIB), "ram_bytes": ram, "requests": req}
-    fx = dict(facts, extension=extension or facts.get("extension"))
-    res = longctx.plan(slopes["options"], fx, {"yarn": ["off", s.cfg.get("yarn", "on")] if s.cfg.get("yarn", "on") not in ("off", False, 0, None) else "off"},
-                       bud, cfg=s.cfg, model=name)
+           "vram_unaccounted_bytes": int(un * MIB), "ram_bytes": ri["bytes"], "requests": req}
+    ext, ext_src = extension_for(s, name, path or rec.get("path"), extension or facts.get("extension"))
+    fx = dict(facts, extension=ext)
+    if not ext and longctx._extension(fx):
+        ext_src = "gguf rope keys"
+    yarn = ((s.cfg.get("requirements") or {}).get(name) or {}).get("yarn") or s.cfg.get("yarn", "on")
+    res = longctx.plan(slopes["options"], fx, {"yarn": ["off", "on"] if yarn not in ("off", False, 0, None) else "off"}, bud,
+                       cfg=s.cfg, model=name)
     skipped = [dict(x, reason=_short_reason(x["reason"])) for x in res["skipped"]]
-    best = max(res["configs"] + res["dropped"], key=lambda c: (c["ctx"], c["kv_bits"]), default=None)
-    return dict(res, model=name, dry=bool(rec.get("kv_slopes_dry")), skipped=skipped,
-                budgets=dict(bud, unaccounted_source=un_src, ram_budget_measured=ram is not None),
+    allc = res["configs"] + res["dropped"]
+    best = _best(allc)
+    comp = _best([c for c in allc if c.get("coverage") == "compiled"])
+    return dict(res, model=name, dry=bool(rec.get("kv_slopes_dry")), skipped=skipped, extension=ext, extension_source=ext_src or "none",
+                budgets=dict(bud, unaccounted_source=un_src, ram_budget=ri, ram_budget_measured=ri["measured"],
+                             vram_profile_at=prof.get("generated_at") or prof.get("at"),
+                             ram_checked=ri["measured"]),
                 max_ctx=best["ctx"] if best else 0, max_option=best["option"] if best else None,
-                max_kv_bytes=best["kv_bytes"] if best else 0)
+                max_coverage=best["coverage"] if best else None, max_kv_bytes=best["kv_bytes"] if best else 0,
+                max_ctx_compiled=comp["ctx"] if comp else 0, max_option_compiled=comp["option"] if comp else None,
+                max_kv_bytes_compiled=comp["kv_bytes"] if comp else 0)
 
 
 def step_context_plan(s, targets, out_path):
-    """recommend --dry: the context plan of every target that has KV slopes in `<work>/runtune/<name>/runtune.json`; no model
-    is loaded. Writes `out_path` with the top-level max_planned_ctx, kv_bytes_at_max_planned_ctx and ram_budget_bytes."""
+    """recommend --dry: the context plan of every target that has KV slopes in a run-tuning record of its file; no model is
+    loaded. Writes `out_path` with the top-level max_planned_ctx, kv_bytes_at_max_planned_ctx and ram_budget_bytes."""
+    if not targets:
+        raise SystemExit("recommend --dry: no targets (pass --target name=path, or run the models step first)")
     prof = s.profile() or {}
-    models, best = {}, None
+    models = {}
     for t in targets:
-        rec = read_json(os.path.join(s.work, "runtune", t["name"], "runtune.json"))
-        p = context_plan(s, t["name"], t["facts"], rec, t.get("extension"), prof)
+        _, rec = local_record(s, t["path"])
+        if rec is None:
+            rec = read_json(os.path.join(s.work, "runtune", t["name"], "runtune.json"))
+        p = context_plan(s, t["name"], t["facts"], rec, t.get("extension"), prof, t["path"])
         models[t["name"]] = p
-        if p.get("max_ctx") and (best is None or p["max_ctx"] > best[1]["max_ctx"]):
-            best = (t["name"], p)
         if p.get("error"):
             log("context plan %s: %s" % (t["name"], p["error"]))
         else:
-            log("context plan %s: %d configurations, largest %d tokens (%s), %d options out" % (
-                t["name"], len(p["configs"]), p["max_ctx"], p["max_option"], len(p["skipped"])))
-    out = {"at": now_iso(), "kind": "estimated (dry-run KV slopes and this machine's budgets; nothing loaded or timed)",
+            log("context plan %s: %d configurations, largest %d tokens (%s, %s), %d options out; extension from %s" % (
+                t["name"], len(p["configs"]), p["max_ctx"], p["max_option"], p["max_coverage"],
+                len({x["option"] for x in p["skipped"]}), p["extension_source"]))
+    ok = {n: p for n, p in models.items() if p.get("max_ctx")}
+    best = max(ok.items(), key=lambda kv: (kv[1]["max_ctx"], kv[1]["max_coverage"] == "compiled"), default=None)
+    comp = max(ok.items(), key=lambda kv: kv[1]["max_ctx_compiled"], default=None)
+    ri = ram_budget_info(s)
+    warns = [ri["note"]] if (not ri["measured"] or ri.get("stale")) else []
+    dry = [n for n, p in models.items() if p.get("dry")]
+    out = {"at": now_iso(),
+           "kind": "estimated (KV slopes of %s and this machine's budgets; nothing loaded or timed)" % (
+               "dry runs" if len(dry) == len([1 for p in models.values() if not p.get("error")]) else "dry and measured runs"),
            "max_planned_ctx": int(best[1]["max_ctx"]) if best else 0,
            "kv_bytes_at_max_planned_ctx": int(best[1]["max_kv_bytes"]) if best else 0,
            "max_planned_model": best[0] if best else None, "max_planned_option": best[1]["max_option"] if best else None,
-           "ram_budget_bytes": int((s.state.get("ram_budget") or {}).get("budget_bytes") or 0), "models": models}
+           "max_planned_coverage": best[1]["max_coverage"] if best else None,
+           "max_planned_ctx_compiled": int(comp[1]["max_ctx_compiled"]) if comp else 0,
+           "max_planned_model_compiled": comp[0] if comp else None,
+           "max_planned_option_compiled": comp[1]["max_option_compiled"] if comp else None,
+           "kv_bytes_at_max_planned_ctx_compiled": int(comp[1]["max_kv_bytes_compiled"]) if comp else 0,
+           "ram_budget_bytes": int(ri["bytes"] or 0), "ram_budget_at": ri.get("at"), "ram_budget_limited_by": ri.get("limited_by"),
+           "ram_budget_stale": bool(ri.get("stale")), "ram_budget_cgroup_at_measure": ri.get("cgroup_at_measure"),
+           "ram_budget_cgroup_now": ri.get("cgroup_now"), "warnings": warns, "models": models}
+    for w in warns:
+        log("context plan WARNING: " + w)
     write_json(out_path, out)
-    log("context plan: largest %d tokens (%s), written to %s" % (out["max_planned_ctx"], out["max_planned_model"], out_path))
+    log("context plan: largest %d tokens (%s, %s); largest on this build without a rebuild %d (%s); written to %s" % (
+        out["max_planned_ctx"], out["max_planned_model"], out["max_planned_coverage"], out["max_planned_ctx_compiled"],
+        out["max_planned_model_compiled"], out_path))
     return out
 
 

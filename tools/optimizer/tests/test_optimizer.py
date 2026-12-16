@@ -13,7 +13,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from opt import buildopts, capabilities, features, flow, gguf, kld, kvbias, kvslope, longctx, memory, modelinfo, models, quiet, redact, retrieval, tunetable  # noqa: E402
+from opt import buildopts, capabilities, features, flow, modelsflow, recommend, gguf, kld, kvbias, kvslope, longctx, memory, modelinfo, models, quiet, redact, retrieval, tunetable  # noqa: E402
 
 
 def _s(b, s):
@@ -2787,6 +2787,11 @@ class TContextPlanIntegration(unittest.TestCase):
     FACTS = {"native_ctx": 262144, "arch": "x", "rope_scaling": {"type": "yarn", "factor": 4.0, "original_context_length": 262144}}
     PROF = {"gpus": [{"vendor": "NVIDIA", "measured": {"vram_free_mib_with_context": 8192}}]}
 
+    def setUp(self):
+        p = mock.patch.object(flow.common, "cgroup_memory", return_value=None)
+        p.start()
+        self.addCleanup(p.stop)
+
     def _s(self, w, ram=None):
         st = {"ram_budget": {"budget_bytes": ram}} if ram else {}
         return types.SimpleNamespace(work=w, cfg={"vram_margin_frac": 0.02, "min_ctx": 16384, "yarn": "on", "yarn_scale_policy": "ratio",
@@ -2853,6 +2858,121 @@ class TContextPlanIntegration(unittest.TestCase):
             p = flow.context_plan(s, "m", self.FACTS, self._rec())
         self.assertEqual((p["max_ctx"], p["configs"]), (0, []))
         self.assertTrue(p["infeasible_requests"])
+
+    def test_extension_makes_yarn_configs_above_native(self):
+        ext = {"type": "yarn", "factor": 4.0, "orig_ctx": 262144, "kind": "card"}
+        facts = {"native_ctx": 262144, "arch": "x"}
+        with tempfile.TemporaryDirectory() as w:
+            s = self._s(w, ram=64 * self.GIB)
+            p = flow.context_plan(s, "m", facts, self._rec(), ext)
+            self.assertEqual(p["extension_source"], "card")
+            y = [c for c in p["configs"] if c["yarn"]]
+            self.assertTrue(y)
+            self.assertTrue(all(c["above_native"] and c["yarn_scale"] <= 4.0 and "--rope-scaling" in c["flags"] for c in y))
+            self.assertTrue(all(not c["above_native"] for c in p["configs"] if not c["yarn"]))
+            self.assertLessEqual(max(c["ctx"] for c in p["configs"] if not c["yarn"]), 262144)
+            q = flow.context_plan(s, "m", facts, self._rec(), None)
+            self.assertEqual((q["extension_source"], q["max_ctx"]), ("none", 262144))
+            # config requirements name the extension; a model that is native-wide never gets YaRN
+            s.cfg["requirements"] = {"m": {"extension": ext}}
+            self.assertEqual(flow.context_plan(s, "m", facts, self._rec())["extension_source"], "config requirements")
+            self.assertFalse([c for c in flow.context_plan(s, "m", dict(facts, native_ctx=1048576), self._rec(), ext)["configs"] if c["yarn"]])
+
+    def test_extension_from_models_step_by_local_variant(self):
+        with tempfile.TemporaryDirectory() as w:
+            s = self._s(w)
+            mp = os.path.join(w, "models.json")
+            json.dump({"bases": {"A/B": {"specs": {"extension": {"factor": 4.0, "orig_ctx": 100, "kind": "card"}},
+                                         "variants": [{"local": "/x/m.gguf"}]}}}, open(mp, "w"))
+            s.state["models"] = mp
+            self.assertEqual(flow.extension_for(s, "m", "/x/m.gguf")[1], "card (models step, A/B)")
+            self.assertEqual(flow.extension_for(s, "m", "/x/other.gguf"), (None, None))
+
+    def test_compiled_option_ranks_first_and_max_ctx_compiled(self):
+        o = TLongctxPlan.opt
+        rec = {"kv_slopes": {"options": [o("bf16", "bf16", 3000, coverage="needs build coverage"), o("f16", "f16", 3000),
+                                         o("q4_0", "q4_0", 600, coverage="needs build coverage")]}}
+        with tempfile.TemporaryDirectory() as w:
+            p = flow.context_plan(self._s(w), "m", {"native_ctx": 262144, "arch": "x"}, rec)
+        self.assertEqual((p["max_option"], p["max_coverage"]), ("f16-f16", "compiled"))     # native cap: ties go to the compiled option
+        self.assertEqual(p["max_option_compiled"], "f16-f16")
+        self.assertLessEqual(p["max_ctx_compiled"], p["max_ctx"])
+        tie = flow._best([{"ctx": 5, "coverage": "needs build coverage", "kv_bits": 16.0, "option": "a"},
+                          {"ctx": 5, "coverage": "compiled", "kv_bits": 16.0, "option": "b"}])
+        self.assertEqual(tie["option"], "b")
+
+    def test_ram_budget_provenance_and_staleness(self):
+        with tempfile.TemporaryDirectory() as w:
+            s = self._s(w)
+            self.assertFalse(flow.ram_budget_info(s)["measured"])
+            self.assertIn("RAM not checked", flow.ram_budget_info(s)["note"])
+            p = flow.context_plan(s, "m", self.FACTS, self._rec())
+            self.assertFalse(p["budgets"]["ram_checked"])
+            s.state["ram_budget"] = {"budget_bytes": 5, "at": "T", "limited_by": "cgroup /u",
+                                     "cgroup": {"cgroup": "/u", "high_bytes": 10, "max_bytes": 12, "limit_bytes": 10}}
+            now = {"levels": [{"cgroup": "/u", "high_bytes": 10, "max_bytes": 12, "limit_bytes": 10, "room_bytes": 1}]}
+            with mock.patch.object(flow.common, "cgroup_memory", return_value=now):
+                self.assertFalse(flow.ram_budget_info(s)["stale"])
+            now["levels"][0]["high_bytes"] = 99
+            with mock.patch.object(flow.common, "cgroup_memory", return_value=now):
+                i = flow.ram_budget_info(s)
+            self.assertTrue(i["stale"])
+            self.assertEqual((i["at"], i["limited_by"]), ("T", "cgroup /u"))
+            self.assertIn("STALE", i["note"])
+
+    def test_dry_dump_carries_staleness_and_provenance(self):
+        with tempfile.TemporaryDirectory() as w:
+            os.makedirs(os.path.join(w, "runtune", "a"))
+            json.dump(dict(self._rec(), path="/a.gguf"), open(os.path.join(w, "runtune", "a", "runtune.json"), "w"))
+            s = self._s(w)
+            s.state["ram_budget"] = {"budget_bytes": 3 * self.GIB, "at": "T", "cgroup": {"cgroup": "/u", "high_bytes": 1, "max_bytes": 2}}
+            now = {"levels": [{"cgroup": "/u", "high_bytes": 9, "max_bytes": 2, "limit_bytes": 2, "room_bytes": 1}]}
+            with mock.patch.object(flow.common, "cgroup_memory", return_value=now):
+                out = flow.step_recommend(s, dry=True, targets=[{"name": "a", "path": "/a.gguf", "facts": self.FACTS}],
+                                          plan_out=os.path.join(w, "plan.json"))
+        self.assertTrue(out["ram_budget_stale"])
+        self.assertEqual(out["ram_budget_at"], "T")
+        self.assertTrue(out["warnings"])
+        self.assertIn("max_planned_ctx_compiled", out)
+        with self.assertRaises(SystemExit):
+            flow.step_context_plan(self._s("/nonexistent"), [], "/nonexistent/p.json")
+
+    def test_pageable_weights_overflow_instead_of_rejecting(self):
+        o = TLongctxPlan.opt
+        big = {"model_ram": 20 * self.GIB}
+        rec = {"kv_slopes": {"options": [o("q8_0", "q8_0", 3000, **big), o("q8_0", "q8_0", 0, ram_pt=3000, nkvo=True, **big),
+                                         o("q4_0", "q4_0", 1500, model_ram=0)]}}
+        with tempfile.TemporaryDirectory() as w:
+            p = flow.context_plan(self._s(w, ram=3 * self.GIB), "m", {"native_ctx": 262144, "arch": "x"}, rec)
+        by = {c["option"]: c for c in p["configs"] + p["dropped"]}
+        self.assertEqual(by["q8_0-q8_0"]["ssd_overflow_bytes"], 17 * self.GIB)
+        self.assertIn("weights paged from SSD: slow", by["q8_0-q8_0"]["notes"])
+        self.assertGreater(by["q8_0-q8_0+nkvo"]["ssd_overflow_bytes"], 17 * self.GIB)       # KV in RAM adds to it
+        self.assertGreater(by["q8_0-q8_0+nkvo"]["ctx"], 0)
+        self.assertEqual(by["q4_0-q4_0"]["ssd_overflow_bytes"], 0)
+        names = [c["option"] for c in p["configs"]]
+        self.assertLess(names.index("q4_0-q4_0"), names.index("q8_0-q8_0"))                    # no overflow first
+        self.assertFalse([x for x in p["skipped"] if "RAM" in x["reason"]])
+
+    def test_fit_table_and_recommendation_paths(self):
+        with tempfile.TemporaryDirectory() as w:
+            os.makedirs(os.path.join(w, "runtune", "other"))
+            json.dump(dict(self._rec(), path="/models/f.gguf"), open(os.path.join(w, "runtune", "other", "runtune.json"), "w"))
+            s = self._s(w, ram=8 * self.GIB)
+            self.assertEqual(flow.local_record(s, "/models/f.gguf")[0], "other")
+            self.assertEqual(flow.local_record(s, "/models/none.gguf"), (None, None))
+            rec = {"specs": {"extension": {"factor": 4.0, "orig_ctx": 262144, "kind": "card"}},
+                   "variants": [{"local": "/models/f.gguf", "fit": {"tier": "vram"}}, {"local": None, "fit": {}}, {"error": "x"}]}
+            with mock.patch.object(modelsflow.gguf, "read_local", return_value={}), \
+                    mock.patch.object(modelsflow.modelinfo, "facts_from_header", return_value=self.FACTS):
+                modelsflow.attach_context_plans(s, rec)
+                self.assertEqual(rec["variants"][0]["fit"]["context_plan"]["extension_source"], "card")
+                self.assertNotIn("context_plan", rec["variants"][1]["fit"])
+                self.assertIsNone(recommend._context_plan(s, None, []))
+                self.assertIsNone(recommend._context_plan(s, "/models/nope.gguf", []))
+                r = recommend._context_plan(s, "/models/f.gguf", [], rec["specs"]["extension"])
+            self.assertEqual(r["model"], "other")
+            self.assertGreater(r["max_ctx"], 262144)
 
 
 class THFOffline(unittest.TestCase):

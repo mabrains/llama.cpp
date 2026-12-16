@@ -336,6 +336,7 @@ def analyse(s, entries=None):
             rec["specs"]["extension"] = an.extension_from_card(b) if not d.get("derivative_of") else None
             rec["specs"]["rope_scaling"] = an.reconcile_rope_scaling(ok[0].get("rope_scaling"), rec["specs"]["extension"])
             rec["specs"]["mmproj_available"] = bool(projectors)
+            attach_context_plans(s, rec)
         result["bases"][b] = rec
         log("%s: %d variants, %d drafters, %d projectors from %s" % (b, len(ok), len(drafters), len(projectors), ", ".join(srcs)))
     # local files not matched to any analysed variant
@@ -540,7 +541,6 @@ def fit_row(s, an, repo, rev, g, h, f, mach, cal, dry_run=True):
                     "model_mib_gpu": sl["model_mib"], "mib_per_token": round(sl["mib_per_token"], 5),
                     "compute_mib": compute_by_ub.get(best_ub, sl["compute_mib"]), "compute_mib_by_ub": {str(u): compute_by_ub[u] for u in sorted(compute_by_ub, reverse=True)},
                     "unaccounted_mib_used": unacc, "unaccounted_source": unacc_src}
-    ctx_plan = None
     # a run tuning of this very file (its phantom, or the real file) has verified context limits: those win
     for name_, path_ in (s.state.get("runtune") or {}).items():
         rt = read_json(path_) or {}
@@ -560,9 +560,6 @@ def fit_row(s, an, repo, rev, g, h, f, mach, cal, dry_run=True):
                     r["computed_ub"] = r.get("ub")
                     r["vram_only_ctx"] = r["verified_ctx"]
                     r["ub"] = r.get("verified_ub", r.get("ub"))
-            if same_local and rt.get("kv_slopes"):
-                from . import flow
-                ctx_plan = flow.context_plan(s, name_, f, rt)
     min_ctx = config.min_ctx(s.cfg, (s.state.get("_base_of") or {}).get(repo))
     fits_vram = any(r and r["vram_only_ctx"] >= min_ctx for r in rows.values())
     tier = "vram" if fits_vram else "vram+ram"
@@ -691,8 +688,27 @@ def fit_row(s, an, repo, rev, g, h, f, mach, cal, dry_run=True):
         today = sp_rows.get("mmap_random_today", {}).get("decode_tps_with_gpu_ram_part")
         if today:
             speed["decode_tps_short"] = today
-    return {"tier": tier, "ctx_by_kv": rows, "context_plan": ctx_plan, "speed": speed, "sparse_file": sp, "moe_offload": moe,
+    return {"tier": tier, "ctx_by_kv": rows, "speed": speed, "sparse_file": sp, "moe_offload": moe,
             "memory_source": "llama-fit-params dry run on sparse header-only files"}
+
+
+def attach_context_plans(s, rec):
+    """Put the long-context plan (flow.context_plan) into the fit of every variant of base `rec` whose local file has a run-tuning
+    record with KV slopes. Called once the base's card extension is known (analyse) and after a refit; nothing else is needed,
+    so `models` carries the plan without `--refit`."""
+    from . import flow
+    ext = (rec.get("specs") or {}).get("extension")
+    for v in rec.get("variants", []):
+        if "error" in v or not v.get("local") or not v.get("fit"):
+            continue
+        name, rt = flow.local_record(s, v["local"])
+        if not (rt or {}).get("kv_slopes"):
+            continue
+        try:
+            facts = modelinfo.facts_from_header(gguf.read_local(v["local"]))
+        except (OSError, ValueError, EOFError, KeyError):
+            continue
+        v["fit"]["context_plan"] = flow.context_plan(s, name, facts, rt, ext, path=v["local"])
 
 
 def _fit_margin_mib(rows, mach):
@@ -775,6 +791,7 @@ def refit(s):
             f = modelinfo.facts_from_header(h)
             g["files"] = [(v["files"][0], h["file_size"], None)] if len(v["files"]) == 1 else g["files"]
             v["fit"] = fit_row(s, an, v["repo"], v["revision"], g, h, f, mach, cal, dry_run=True)
+        attach_context_plans(s, rec)
     mj["calibrations"] = cal
     mj["refit_at"] = now_iso()
     write_json(s.state["models"], mj)
