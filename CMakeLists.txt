@@ -156,6 +156,9 @@ set(LLAMA_EXT_MODEL_TUNE_TABLE "${CMAKE_CURRENT_SOURCE_DIR}/common/ext/model-tun
 
 # tools/optimizer P2-T18: zero-copy allocator (anonymous and udmabuf regions), default OFF = upstream
 option(LLAMA_EXT_ZERO_COPY "src/ext: zero-copy allocator for co-processing (udmabuf), run-time switch env LLAMA_EXT_ZERO_COPY" OFF)
+if (LLAMA_EXT_ZERO_COPY AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    message(WARNING "LLAMA_EXT_ZERO_COPY needs Linux (udmabuf, O_DIRECT): the allocator and its test compile to nothing")
+endif()
 
 
 # Required for relocatable CMake package

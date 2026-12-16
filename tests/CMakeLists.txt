@@ -393,7 +393,7 @@ if (LLAMA_EXT_ZERO_COPY)
     # tools/optimizer P2-T18: zero-copy allocator (self-contained: compiles the allocator source itself)
     llama_build_and_test(test-ext-zc-alloc.cpp ../src/ext/llama-zc-alloc.cpp  LABEL behavior  LINK Threads::Threads
                          ARGS ${CMAKE_CURRENT_BINARY_DIR})
-    target_compile_definitions(test-ext-zc-alloc PRIVATE LLAMA_EXT_ZERO_COPY)
+    target_compile_definitions(test-ext-zc-alloc PRIVATE LLAMA_EXT_ZERO_COPY ZC_TEST_DIR="${CMAKE_CURRENT_BINARY_DIR}")
 endif()
 llama_build_and_test(test-quantize-target.cpp  LABEL "main behavior backend"  LINK llama)
 llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
