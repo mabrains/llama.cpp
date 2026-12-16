@@ -483,14 +483,16 @@ def verify_contexts(ctx, rec, points, guarded=None):
 # the answers. PERFORMANCE HOLD: `measured_prefill_tps` and `duration_s` are run records stored with the result and used
 # only to keep the run inside its time budget. The planner must not use them for tuning, and `long-check` never picks or
 # ranks configurations by speed: every configuration of the plan is checked, in the plan's order.
-def refuse_server_args(args):
-    """Raise ValueError when `args` holds a llama-server option that gives a model tools or reaches out (never passed)."""
-    from . import loadcheck
+def refuse_server_args(args, env=None):
+    """Raise ValueError when `args` or `env` hold a llama-server option or LLAMA_ARG_* variable that gives a model tools or
+    reaches out (shared list: bench.REFUSE_WORDS). Inherited variables are scrubbed by bench.run_env."""
     for a in args:
-        a = str(a)
-        why = loadcheck.refused_run_arg(a) if a.startswith("-") else None
+        why = bench.refused_flag(a)
         if why:
             raise ValueError(why)
+    why = bench.refused_env(env)
+    if why:
+        raise ValueError(why)
 
 
 def _cell(it, **kw):
@@ -498,14 +500,14 @@ def _cell(it, **kw):
                  "needle_fraction": it["needle_fraction"]}, **kw)
 
 
-def stage_l(srv, cfg, ctx, min_ctx, budget_s=None, pool=None, extra=None):
+def stage_l(srv, cfg, ctx, min_ctx, budget_s=None, pool=None, extra=None, t_start=None):
     """The retrieval grid on a ready server (`srv.post`, `srv.url`, `srv.alive`): per (length, task, depth) one greedy request,
     thinking off by the request recipe, score of `message.content` only. Lengths: min_ctx doubling up to `ctx` (retrieval.lengths).
     Budget: an item starts only while elapsed + (its tokens / the last measured prefill rate) x (1 + retrieval_budget_margin)
     fits `budget_s` (None = no limit); the rest are `skipped`, not failed. Returns the grid dict (see the module comment above
     for how its speed fields may be used)."""
     from . import kvbias, retrieval
-    t0 = time.time()
+    t0 = t_start if t_start is not None else time.time()   # the server's load time counts against the budget
     margin = float(cfg.get("retrieval_budget_margin", 0.5))
     timeout = int(cfg.get("retrieval_request_timeout_s", 3600))
     tok = retrieval.Counter(retrieval.ServerTokenizer(srv.url("")))
@@ -531,7 +533,7 @@ def stage_l(srv, cfg, ctx, min_ctx, budget_s=None, pool=None, extra=None):
                 try:
                     it = retrieval.build_item(tok, task, d, n, cfg, pool)
                 except (ValueError, retrieval.TokenizerError) as e:
-                    cells.append(_cell(stub, **{"pass": False, "error": "item: %s" % e}))
+                    cells.append(_cell(stub, **{"pass": None, "error": "item: %s" % e}))   # not run: neither pass nor fail
                     continue
                 try:
                     r = _chat(srv, [{"role": "user", "content": it["prompt"]}], max_tokens, extra, "greedy", seed, timeout)
@@ -546,7 +548,7 @@ def stage_l(srv, cfg, ctx, min_ctx, budget_s=None, pool=None, extra=None):
                 t = r.get("timings") or {}
                 sc = retrieval.score(it, content)
                 answered += 1
-                thinking += 1 if (not content.strip() and reasoning.strip()) else 0
+                thinking += 1 if reasoning.strip() else 0
                 if t.get("prompt_per_second"):
                     rate = float(t["prompt_per_second"])
                 cells.append(_cell(it, **{"pass": sc["passed"], "fraction": sc["fraction"], "found": sc["found"],
@@ -554,26 +556,27 @@ def stage_l(srv, cfg, ctx, min_ctx, budget_s=None, pool=None, extra=None):
                                           "finish": (r.get("choices") or [{}])[0].get("finish_reason"), "prompt_n": t.get("prompt_n"),
                                           "prompt_tps": t.get("prompt_per_second"), "wall_s": round(r.get("_wall_s") or 0, 1)}))
     ran = [c for c in cells if c["pass"] is not None]
+    errored = [c for c in cells if c["pass"] is None and c.get("error")]
     done = [c for c in ran if c.get("prompt_tps") and c.get("prompt_n")]
     longest = max(done, key=lambda c: c["prompt_n"], default=None)
-    rows = [{"task": c["task"], "target_tokens": c["length"], "passed": bool(c["pass"])} for c in ran]
-    return {"cells": cells, "n_items": len(cells), "n_run": len(ran), "duration_s": round(time.time() - t0, 1),
+    rows = [{"task": c["task"], "target_tokens": c["length"], "passed": bool(c["pass"])} for c in ran + errored]   # an error is not a pass
+    return {"cells": cells, "n_items": len(cells), "n_run": len(ran), "n_errors": len(errored), "duration_s": round(time.time() - t0, 1),
             "measured_prefill_tps": longest["prompt_tps"] if longest else None, "budget_s": budget_s, "budget_margin": margin,
             "budget_exhausted": exhausted, "lengths": lens, "ctx": ctx, "min_ctx": min_ctx,
             "verdict": retrieval.verdict(rows, cfg) if rows and not exhausted and not failure else None,
             "recipe": {"extra": extra, "sampling": "greedy", "max_tokens": max_tokens, "seed": seed},
-            "thinking_off_ok": not (answered and thinking == answered), "failure": failure}
+            "thinking_off_ok": thinking == 0, "failure": failure}
 
 
 def run_long_check(bin_dir, model, args, env, cfg, ctx, min_ctx, port, logp, name, out_path, budget_s=None, pool=None):
     """One server for one configuration (the preset's arguments plus YaRN flags), stage L on it, the grid JSON at `out_path`
     and one store event with the raw (truncated) answers. Never passes tools, agent, MCP or connect options."""
     from . import store
-    refuse_server_args(args)
+    refuse_server_args(args, env)
     t0 = time.time()
     with bench.Server(bin_dir, ["-m", model] + [str(a) for a in args], env=env, port=port, log_path=logp) as srv:
         if srv.ready(timeout=int(cfg.get("retrieval_ready_s", 900))):
-            grid = stage_l(srv, cfg, ctx, min_ctx, budget_s=budget_s, pool=pool)
+            grid = stage_l(srv, cfg, ctx, min_ctx, budget_s=budget_s, pool=pool, t_start=t0)
         else:
             grid = {"cells": [], "n_items": 0, "duration_s": round(time.time() - t0, 1), "measured_prefill_tps": None,
                     "budget_s": budget_s, "budget_margin": float(cfg.get("retrieval_budget_margin", 0.5)), "verdict": None,
@@ -624,7 +627,7 @@ def long_check_args(s, t, rec, c, bin_dir, threads):
     return [str(a) for a in args], env, None
 
 
-def step_long_check(s, targets, bin_dir=None, names=None, budget_s=None, out_dir=None, run_args=(), port=18089):
+def step_long_check(s, targets, bin_dir=None, names=None, budget_s=None, out_dir=None, run_args=(), port=None):
     """optimize.py long-check: for each target, the long-context plan (flow.context_plan) and stage L on each configuration
     in the plan's order (`names` limits it to those configurations). `budget_s` (else config retrieval_budget_s) covers the
     whole step. Returns {target: {config name: grid summary or {"skipped": reason}}}. A real run needs the GPU lock."""
@@ -632,15 +635,23 @@ def step_long_check(s, targets, bin_dir=None, names=None, budget_s=None, out_dir
     from .common import read_json
     bin_dir = bin_dir or s.cfg.get("check_bin_dir") or modelsflow._bin(s)
     refuse_server_args(run_args)
+    names = set(names or ())
     budget_s = budget_s if budget_s is not None else s.cfg.get("retrieval_budget_s")
     prof = s.profile() or {}
     th = probe.threads_rule(prof)[0] if prof else os.cpu_count()
-    t0 = time.time()
-    out = {}
+    port = int(port if port is not None else s.cfg.get("server_port", 18089))
+    plans = []
     for t in targets:
         rec = read_json((s.state.get("runtune") or {}).get(t["name"], "")) or \
             read_json(os.path.join(s.work, "runtune", t["name"], "runtune.json")) or {}
-        plan = flow.context_plan(s, t["name"], t["facts"], rec, path=t["path"])
+        plans.append((t, rec, flow.context_plan(s, t["name"], t["facts"], rec, path=t["path"])))
+    unknown = names - {c["name"] for _, _, p in plans for c in p.get("configs") or []}
+    if unknown:
+        raise ValueError("unknown configuration name(s) %s (the plan has: %s)" % (
+            ", ".join(sorted(unknown)), ", ".join(c["name"] for _, _, p in plans for c in p.get("configs") or []) or "none"))
+    t0 = time.time()
+    out = {}
+    for t, rec, plan in plans:
         res = out.setdefault(t["name"], {})
         if plan.get("error"):
             res["plan"] = {"error": plan["error"]}

@@ -22,7 +22,7 @@ import json
 import os
 import re
 
-from . import capabilities, config, features, probe, quiet, runtune
+from . import bench, capabilities, config, features, probe, quiet, runtune
 from .common import MIB, TOOL_DIR, log, now_iso, read_json, write_json
 
 
@@ -183,16 +183,9 @@ def draft_len(d, build_default):
     return int(build_default), "the build's default"
 
 
-# llama-server options that give a model tools or reach out of the machine: never passed by this project
-REFUSED_RUN_ARGS = ("--tools", "--ui-mcp-proxy", "--agent", "--connect")
-
-
 def refused_run_arg(arg):
-    """The reason a --run-arg value must not be passed to llama-server, or None."""
-    name = str(arg).split("=", 1)[0].strip().lower()
-    if name in REFUSED_RUN_ARGS or "mcp" in name:
-        return "%s is refused: tools, agent, MCP and connect options are never passed to llama-server" % name
-    return None
+    """The reason a --run-arg value must not be passed to llama-server, or None (the shared list is bench.REFUSE_WORDS)."""
+    return bench.refused_flag(arg)
 
 
 def check_model(s, t, bin_dir, caps, prof, lp, out_dir, run_env=None, run_args=None):
@@ -349,6 +342,9 @@ def step_check_load(s, targets, env=None, tag=None, run_args=None):
         why = refused_run_arg(a)
         if why:
             raise ValueError(why)
+    why = bench.refused_env(env)
+    if why:
+        raise ValueError(why)
     from . import store
     from .flow import chosen_bin
     from .flow import require_bin

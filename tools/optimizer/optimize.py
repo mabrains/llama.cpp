@@ -128,7 +128,7 @@ def main():
     lc.add_argument("--out-dir", help="where the grid JSON files go (default: <work>/longcheck/<model>)")
     lc.add_argument("--run-arg", action="append", default=[], help="one extra llama-server argument (repeatable; use --run-arg=-x for a value that "
                     "starts with '-'); --tools, --ui-mcp-proxy, --agent, MCP options and --connect are refused (exit 2)")
-    lc.add_argument("--port", type=int, default=18089)
+    lc.add_argument("--port", type=int, help="server port (config server_port)")
     sub.add_parser("all", help="the whole flow")
     tr.add_argument("--dry-only", action="store_true", help="only the placement fit and the KV slopes of stage C (llama-fit-params projections): "
                     "no llama-server or llama-bench run; needs --stages C; merges placement, kv_slopes and kv_slopes_dry into an existing record")

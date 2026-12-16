@@ -153,8 +153,45 @@ def table_off_env(bin_dir):
     return _table_env_cache[bin_dir]
 
 
+# llama-server options (and their LLAMA_ARG_* environment forms) that give a model tools or reach out of the machine are never
+# passed. One list for check-load and long-check: any flag or variable NAME that contains one of these words is refused.
+# Allow-list: a real option that collides goes into REFUSE_ALLOWED with a comment (none needed today).
+REFUSE_WORDS = ("tools", "mcp", "agent", "connect")
+REFUSE_ALLOWED = frozenset()
+
+
+def refused_flag(arg):
+    """The reason a command-line token must not reach llama-server, or None. Only tokens that start with '-' are judged
+    (values are not options); the part before '=' is matched, case-insensitive, by word anywhere in it."""
+    a = str(arg)
+    if not a.startswith("-"):
+        return None
+    name = a.split("=", 1)[0].strip().lower()
+    if name in REFUSE_ALLOWED:
+        return None
+    hit = next((w for w in REFUSE_WORDS if w in name), None)
+    return "%s is refused: tools, agent, MCP and connect options are never passed to llama-server" % name if hit else None
+
+
+def refused_env_name(name):
+    n = str(name).upper()
+    return n.startswith("LLAMA_ARG_") and any(w.upper() in n for w in REFUSE_WORDS)
+
+
+def refused_env(env):
+    """The reason an env mapping (the process env given to a server, or a preset's env. keys) must be refused, or None."""
+    bad = sorted(k for k in (env or {}) if refused_env_name(k))
+    return "%s is refused: tools, agent, MCP and connect settings are never passed to llama-server" % bad[0] if bad else None
+
+
 def run_env(env=None, bin_dir=None):
     env2 = dict(os.environ)
+    inherited = sorted(k for k in env2 if refused_env_name(k) and k not in (env or {}))
+    for k in inherited:
+        del env2[k]
+    if inherited:
+        log("scrubbed inherited %s from the child environment (tools, agent, MCP and connect settings are never passed)"
+            % ", ".join(inherited))
     env2.update(env or {})
     if TABLE_ENV not in (env or {}) and ALL_EXT_ENV not in (env or {}):
         env2.update(table_off_env(bin_dir))

@@ -3263,6 +3263,67 @@ class TLongCheck(unittest.TestCase):
         finally:
             fake.close()
 
+    def test_s1_prefixed_and_embedded_flag_names_are_refused(self):
+        from opt import loadcheck
+        for bad in ("--tools-runtime", "--allow-unauthenticated-tools=1", "--connect-code", "--Agent-mode", "-mcp", "--x-MCP-y=1"):
+            self.assertTrue(loadcheck.refused_run_arg(bad), bad)
+            with self.assertRaises(ValueError, msg=bad):
+                runtune.refuse_server_args([bad])
+        for ok in ("--no-warmup", "-ngl", "--cache-ram=0", "/models/agent/tools.gguf"):
+            self.assertIsNone(loadcheck.refused_run_arg(ok), ok)
+
+    def test_s2_env_routes_are_refused_and_scrubbed(self):
+        from opt import bench
+        for k in ("LLAMA_ARG_TOOLS", "LLAMA_ARG_MCP_CONFIG", "llama_arg_agent", "LLAMA_ARG_CONNECT_X"):
+            with self.assertRaises(ValueError, msg=k):
+                runtune.refuse_server_args(["-c", 1], {k: "1"})
+        runtune.refuse_server_args(["-c", 1], {"LLAMA_ARG_CTX_SIZE": "4096", "TOOLS": "1"})
+        with mock.patch.dict(os.environ, {"LLAMA_ARG_TOOLS": "all", "LLAMA_ARG_N_GPU_LAYERS": "9"}):
+            env = bench.run_env({}, None)
+        self.assertNotIn("LLAMA_ARG_TOOLS", env)
+        self.assertEqual(env["LLAMA_ARG_N_GPU_LAYERS"], "9")
+        with mock.patch.object(runtune.bench, "Server", side_effect=AssertionError("server started")):
+            with self.assertRaises(ValueError):
+                runtune.run_long_check("/bin", "/m.gguf", ["-c", 1], {"LLAMA_ARG_MCP": "x"}, self.CFG, 1200, 600, 1, None, "n", "/x.json")
+
+    def test_s3_any_reasoning_means_thinking_not_off(self):
+        fake = FakeLlamaServer("ok")
+        real = fake.answer
+        n = [0]
+
+        def mixed(body):
+            n[0] += 1
+            r = real(body)
+            if n[0] == 3:
+                r["choices"][0]["message"]["reasoning_content"] = "hmm"
+            return r
+        fake.answer = mixed
+        try:
+            g = runtune.stage_l(fake, dict(self.CFG), 1200, 600)
+        finally:
+            fake.close()
+        self.assertFalse(g["thinking_off_ok"])
+
+    def test_s4_item_error_is_neither_pass_nor_fail_and_fails_the_verdict(self):
+        fake = FakeLlamaServer()
+        try:
+            g = runtune.stage_l(fake, dict(self.CFG, retrieval_depths=[0.5], retrieval_tasks=["single"]), 1200, 140)
+        finally:
+            fake.close()
+        bad = [c for c in g["cells"] if c.get("error")]
+        self.assertTrue(bad)
+        self.assertTrue(all(c["pass"] is None for c in bad))
+        self.assertEqual(g["n_errors"], len(bad))
+        self.assertFalse(g["verdict"][bad[0]["length"]]["ok"])
+
+    def test_unknown_config_name_is_an_error(self):
+        s = types.SimpleNamespace(cfg={"min_ctx": 600}, state={}, work="/nonexistent", profile=lambda: {})
+        t = {"name": "m", "path": "/m.gguf", "facts": {}}
+        with mock.patch.object(flow, "context_plan", return_value={"configs": [{"name": "m@long-1k"}]}):
+            with self.assertRaises(ValueError) as cm:
+                runtune.step_long_check(s, [t], bin_dir="/bin", names={"nope"})
+        self.assertIn("nope", str(cm.exception))
+
     def test_ubatch_comes_from_verified_points_not_from_speed(self):
         rec = {"stages": {"C": [{"point": {"ub": 512, "kv": "q8_0", "tg": 99}, "verified": {"ctx": 8192}},
                                 {"point": {"ub": 128, "kv": "q8_0", "tg": 1}, "verified": {"ctx": 8192}},
