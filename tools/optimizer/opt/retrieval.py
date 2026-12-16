@@ -79,10 +79,13 @@ class UnixHTTPConnection(http.client.HTTPConnection):
 
 
 class ServerTokenizer:
-    """The server's /tokenize for the loaded model (exact counts). endpoint: http://host:port or unix:/path/to.sock."""
-    def __init__(self, endpoint, timeout=120):
+    """The server's /tokenize for the loaded model (exact counts). endpoint: http://host:port or unix:/path/to.sock.
+    template_extra: the request fields that shape the chat template (e.g. chat_template_kwargs), sent with /apply-template so
+    the measured overhead is that of the requests the check sends."""
+    def __init__(self, endpoint, timeout=120, template_extra=None):
         self.endpoint = endpoint
         self.timeout = timeout
+        self.template_extra = dict(template_extra or {})
         if endpoint.startswith("unix:"):
             self.unix_path, self.host, self.base = endpoint[5:], None, ""
         else:
@@ -117,7 +120,7 @@ class ServerTokenizer:
     def template_overhead(self):
         """Tokens the chat template adds around one short user message (None when /apply-template is unavailable)."""
         try:
-            out = self.post("/apply-template", {"messages": [{"role": "user", "content": "x"}]})
+            out = self.post("/apply-template", dict(self.template_extra, messages=[{"role": "user", "content": "x"}]))
             return max(0, self.count(out["prompt"]) - self.count("x"))
         except (TokenizerError, KeyError, TypeError):
             return None

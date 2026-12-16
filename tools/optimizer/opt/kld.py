@@ -4,7 +4,13 @@
    kld_tokens tokens, hashed (sha256). In-distribution, licence-free; never an evaluation dataset. `--corpus FILE`
    uses a given text instead. Cached in <work>/kld/<model sha8>/<build id8>/.
 2. Reference: `llama-perplexity -m M -f corpus -c kld_ctx --kl-divergence-base BASE` with the precise KV (config
-   kld_ref_args, default f16/f16), no YaRN, `LLAMA_EXT_MODEL_TUNE=0` (all extensions off), fixed ubatch.
+   kld_ref_args, default f16/f16), no YaRN, fixed ubatch and `LLAMA_EXT_MODEL_TUNE=0`, which switches off only the model
+   tune-table lookup (the other extensions have their own switches, e.g. LLAMA_EXT_ZERO_COPY, and are off unless set).
+   Every run gets a scrubbed environment: no inherited LLAMA_ARG_*, LLAMA_EXT_* or GGML_* variable, only what the step
+   sets itself (the effective ones and the scrubbed names are in each run's log and in out["env_effective"]). The
+   common args (--common-args) may not set what the reference pins (COMMON_REFUSED: KV types and every flag of
+   kld_ref_args, rope/YaRN, the KV bias, the extension load mode zero-copy, the step's own -m/-f/-c/--chunks/-ub and KLD
+   flags): such a flag is refused, not silently overridden.
 3. Candidate: the same command with `--kl-divergence` plus the candidate's flags and environment.
 4. Noise floor: the reference flags again with another ubatch (config kld_noise_variants), compared with the same
    base. MMQ's stream-k split changes the last bits, so this is the run-to-run noise. A candidate counts as lossless
@@ -95,6 +101,39 @@ def parse(text):
     return out
 
 
+# inherited variables no KLD run takes from the caller's environment (bench.run_env scrub prefixes)
+ENV_SCRUB = ("LLAMA_ARG_", "LLAMA_EXT_", "GGML_")
+# flags --common-args may not carry: what the reference pins (precise KV, no YaRN, no KV bias, the upstream load path) and
+# the step's own arguments. Aliases from common/arg.cpp. Any flag named in kld_ref_args is refused too.
+COMMON_REFUSED = frozenset((
+    "-ctk", "--cache-type-k", "-ctv", "--cache-type-v", "--kv-mean-center",
+    "--rope-scaling", "--rope-scale", "--rope-freq-base", "--rope-freq-scale",
+    "--yarn-orig-ctx", "--yarn-ext-factor", "--yarn-attn-factor", "--yarn-beta-slow", "--yarn-beta-fast",
+    "-m", "--model", "-f", "--file", "-c", "--ctx-size", "--chunks", "-ub", "--ubatch-size",
+    "--kl-divergence", "--kl-divergence-base"))
+LOAD_MODE_FLAGS = ("-lm", "--load-mode")
+LOAD_MODE_EXT = ("zero-copy",)      # load modes of this tree's extensions (an upstream mode does not change the logits)
+
+
+def refuse_common_args(common, ref_args=()):
+    """Raise SystemExit when the common args would change the reference: a flag of COMMON_REFUSED or of `ref_args`
+    (also in --flag=value form), or an extension load mode."""
+    a = [str(x) for x in common]
+    pinned = COMMON_REFUSED | {str(x).split("=", 1)[0] for x in ref_args if str(x).startswith("-")}
+    for i, x in enumerate(a):
+        name, _, val = x.partition("=")
+        if not name.startswith("-"):
+            continue
+        if name in pinned:
+            raise SystemExit("kld: --common-args may not carry %s: it would change the reference (precise KV, no YaRN, the "
+                             "step's own context, corpus and ubatch); pass candidate options with --candidate-args" % name)
+        if name in LOAD_MODE_FLAGS:
+            mode = val if val else (a[i + 1] if i + 1 < len(a) else "")
+            if mode in LOAD_MODE_EXT:
+                raise SystemExit("kld: --common-args may not carry %s %s: the reference runs the upstream load path; pass it "
+                                 "with --candidate-args" % (name, mode))
+
+
 BIT_IDENTICAL_MAX = 1e-6     # llama-perplexity prints 6 decimals: a noise run whose max KLD is below this matched the base
 
 
@@ -179,14 +218,21 @@ def with_ubatch(flags, ub):
     return out + ["-ub", str(ub)]
 
 
+def build_key(bin_dir):
+    """8 hex digits naming the build in the corpus cache, one per build whatever tools it has: the commit, else the hash of
+    llama-perplexity (the tool every KLD run needs)."""
+    commit = str((store.build_id(bin_dir) or {}).get("commit") or "").lower()[:8]
+    if re.fullmatch(r"[0-9a-f]{8}", commit):
+        return commit
+    return sha256_file(os.path.join(bin_dir, "llama-perplexity"))[:8]
+
+
 def ensure_corpus(work, cfg, bin_dir, model, server_args, threads=None, corpus_file=None):
     """(path, sha256, info). A given file is used as is; else the model's own greedy answers, cached per model and build."""
     if corpus_file:
         return os.path.abspath(corpus_file), sha256_file(corpus_file), {"given": True}
     msha = file_sha256_cached(model, work)
-    b8 = kvbias.build_tag(bin_dir) if os.path.exists(os.path.join(bin_dir, "llama-kv-mean-center")) else \
-        (store.build_id(bin_dir) or {}).get("commit", "unknown")[:8]
-    d = os.path.join(work, "kld", msha[:8], b8)
+    d = os.path.join(work, "kld", msha[:8], build_key(bin_dir))
     kcfg = dict(cfg, kvbias_tokens=cfg.get("kld_tokens", 8192), kvbias_min_bytes=cfg.get("kld_min_bytes", 8000))
     want = {"recipe": kvbias.recipe(kcfg, kvbias.load_prompts(kcfg), server_args), "tokens": int(kcfg["kvbias_tokens"])}
     meta, path = read_json(os.path.join(d, "corpus.json")), os.path.join(d, "corpus.txt")
@@ -205,8 +251,9 @@ def ensure_corpus(work, cfg, bin_dir, model, server_args, threads=None, corpus_f
 
 
 def _run(cmd, env, log_path, timeout, parse_output=True):
-    r = bench.run_measured(cmd, env=env, timeout=timeout, log_path=log_path)
-    res = {"rc": r["rc"], "seconds": r["seconds"], "failure": r.get("failure"), "log_path": log_path}
+    r = bench.run_measured(cmd, env=env, timeout=timeout, log_path=log_path, scrub=ENV_SCRUB)
+    res = {"rc": r["rc"], "seconds": r["seconds"], "failure": r.get("failure"), "log_path": log_path,
+           "env_effective": r.get("env_effective"), "env_scrubbed": r.get("env_scrubbed")}
     if r["rc"] == 0 and not parse_output:
         res["ppl"], res["ppl_err"] = parse_ppl((r.get("stdout") or "") + "\n" + (r.get("stderr") or ""))
     if r["rc"] == 0 and parse_output:
@@ -254,6 +301,7 @@ def measure(work, cfg, bin_dir, model, candidate_args=(), candidate_env=None, co
         raise SystemExit("kld: no llama-perplexity in %s" % bin_dir)
     ctx, ub0 = int(cfg.get("kld_ctx", 512)), cfg.get("kld_ubatch", 512)
     common = [str(a) for a in common_args]
+    refuse_common_args(common, split_args(cfg.get("kld_ref_args", ["-ctk", "f16", "-ctv", "f16"])))
     if threads and "-t" not in common and "--threads" not in common:
         common += ["-t", str(threads)]
     ref_flags = with_ubatch(split_args(cfg.get("kld_ref_args", ["-ctk", "f16", "-ctv", "f16"])) + common, ub0)
@@ -261,7 +309,8 @@ def measure(work, cfg, bin_dir, model, candidate_args=(), candidate_env=None, co
     ref_env = {"LLAMA_EXT_MODEL_TUNE": "0"}
     cand_env = dict(ref_env, **(candidate_env or {}))     # same tune pin as the reference unless the caller sets it
     out = {"model_file": os.path.basename(model), "flags": {"reference": ref_flags, "candidate": cand_flags},
-           "env": {"reference": ref_env, "candidate": cand_env}, "n_ctx": ctx, "ok": False}
+           "env": {"reference": ref_env, "candidate": cand_env}, "env_scrub": list(ENV_SCRUB), "env_effective": {},
+           "env_scrubbed": bench.scrubbed_names(ref_env, ENV_SCRUB), "n_ctx": ctx, "ok": False}
     logs = log_dir or os.path.join(work, "kld", "logs")
     stem = "%s-%d" % (os.path.basename(model)[:40], os.getpid())
     corpus, csha, cinfo = ensure_corpus(work, cfg, bin_dir, model, cfg.get("kld_server_args") or common, threads, corpus_file)
@@ -304,6 +353,7 @@ def measure(work, cfg, bin_dir, model, candidate_args=(), candidate_env=None, co
             part = base + ".part" if keep_dir else base
             rcmd = ppl_cmd(bin_dir, model, corpus, ctx, chunks, ["--kl-divergence-base", part], ref_flags)
             r = _run(rcmd, ref_env, os.path.join(logs, stem + "-reference.log"), timeout, parse_output=False)
+            out["env_effective"]["reference"] = r.get("env_effective")
             out["reference"] = {"rc": r["rc"], "seconds": r["seconds"], "failure": r["failure"], "log_path": r["log_path"],
                                 "base_bytes": os.path.getsize(part) if os.path.exists(part) else None,
                                 "ubatch": ubatch_of(ref_flags, ub0), "id": ref_id, "ppl": r.get("ppl"), "ppl_err": r.get("ppl_err")}
@@ -329,6 +379,7 @@ def measure(work, cfg, bin_dir, model, candidate_args=(), candidate_env=None, co
         for role, flags, env in runs:
             cmd = ppl_cmd(bin_dir, model, corpus, ctx, chunks, ["--kl-divergence-base", base, "--kl-divergence"], flags)
             r = _run(cmd, env, os.path.join(logs, "%s-%s.log" % (stem, role)), timeout)
+            out["env_effective"][role] = r.get("env_effective")
             r["reference_id"] = ref_id
             extra = {"noise_bit_identical": bit_identical(r["stats"])} if role == "noise" and r.get("stats") else None
             _record(bin_dir, model, role, r, cmd, env, ctx, chunks, csha, tag, dict(extra or {}, label="%s:%s" % (label, role)))

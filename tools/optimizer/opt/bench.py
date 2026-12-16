@@ -131,7 +131,8 @@ def classify_failure(rc, err):
 # measurement must run exactly the settings it records, so every run the tool starts disables the table unless the
 # caller sets one of the variables (the hook and router tests enable it). LLAMA_EXT_TUNE_TABLE=0 disables only the
 # table and keeps the tree's other run-time extensions on; a build without it (found by looking for the name in the
-# built library) only has LLAMA_EXT_MODEL_TUNE=0, which disables everything.
+# built library) only has LLAMA_EXT_MODEL_TUNE=0. In the current tree both switch off only the table lookup
+# (common/ext/model-tune.cpp); every other extension reads its own variable.
 TABLE_ENV = "LLAMA_EXT_TUNE_TABLE"
 ALL_EXT_ENV = "LLAMA_EXT_MODEL_TUNE"
 _table_env_cache = {}
@@ -184,7 +185,17 @@ def refused_env(env):
     return "%s is refused: tools, agent, MCP and connect settings are never passed to llama-server" % bad[0] if bad else None
 
 
-def run_env(env=None, bin_dir=None):
+def scrubbed_names(env=None, scrub=()):
+    """The inherited variables run_env drops for `scrub` (name prefixes): every one in the process environment that starts
+    with a prefix and that `env` does not set itself."""
+    pre = tuple(scrub or ())
+    return sorted(k for k in os.environ if pre and k.startswith(pre) and k not in (env or {}))
+
+
+def run_env(env=None, bin_dir=None, scrub=()):
+    """The child environment: the process environment without inherited tools/agent/MCP/connect settings and, with `scrub`
+    (name prefixes, e.g. LLAMA_ARG_, LLAMA_EXT_, GGML_), without any inherited variable that starts with one of them; then
+    `env` on top, and the tune table off unless `env` sets one of its switches."""
     env2 = dict(os.environ)
     inherited = sorted(k for k in env2 if refused_env_name(k) and k not in (env or {}))
     for k in inherited:
@@ -192,16 +203,24 @@ def run_env(env=None, bin_dir=None):
     if inherited:
         log("scrubbed inherited %s from the child environment (tools, agent, MCP and connect settings are never passed)"
             % ", ".join(inherited))
+    dropped = [k for k in scrubbed_names(env, scrub) if k in env2]
+    for k in dropped:
+        del env2[k]
+    if dropped:
+        log("scrubbed inherited %s from the child environment (only what the step sets itself is passed)" % ", ".join(dropped))
     env2.update(env or {})
     if TABLE_ENV not in (env or {}) and ALL_EXT_ENV not in (env or {}):
         env2.update(table_off_env(bin_dir))
     return env2
 
 
-def run_measured(cmd, env=None, timeout=1800, gpu_index=0, log_path=None):
+def run_measured(cmd, env=None, timeout=1800, gpu_index=0, log_path=None, scrub=()):
     """Run one benchmark process alone; return dict(rc, stdout, stderr, seconds, vram_peak_mib, vram_baseline_mib,
-    rss_peak_mib, failure)."""
-    env2 = run_env(env, os.path.dirname(cmd[0]))
+    rss_peak_mib, failure). `scrub`: name prefixes of inherited variables to drop (run_env); then the result also has
+    `env_scrubbed` (the dropped names) and `env_effective` (every variable with those prefixes the child got), and the log
+    file records both."""
+    scrubbed = scrubbed_names(env, scrub)
+    env2 = run_env(env, os.path.dirname(cmd[0]), scrub)
     t0 = time.time()
     rss = None
     with VramSampler(gpu_index) as vs:
@@ -226,10 +245,16 @@ def run_measured(cmd, env=None, timeout=1800, gpu_index=0, log_path=None):
     if res["vram_peak_mib"] is not None and res["vram_baseline_mib"] is not None:
         res["vram_peak_delta_mib"] = res["vram_peak_mib"] - res["vram_baseline_mib"]
     res["failure"] = None if rc == 0 else classify_failure(rc, err)
+    if scrub:
+        res["env_scrubbed"] = scrubbed
+        res["env_effective"] = {k: v for k, v in sorted(env2.items()) if k.startswith(tuple(scrub))}
     if log_path:
         os.makedirs(os.path.dirname(log_path), exist_ok=True)
         with open(log_path, "w") as f:
             f.write("$ " + " ".join(("%s=%s " % kv for kv in (env or {}).items())) + " ".join(cmd) + "\n")
+            if scrub:
+                f.write("# effective env (%s*): %s; scrubbed inherited: %s\n" % (
+                    "*, ".join(scrub), json.dumps(res["env_effective"], sort_keys=True), ", ".join(scrubbed) or "none"))
             f.write("# rc=%s seconds=%s vram_peak=%s baseline=%s failure=%s\n" % (rc, res["seconds"], res["vram_peak_mib"],
                                                                                   res["vram_baseline_mib"], res["failure"]))
             f.write("--- stdout\n" + (out or "") + "\n--- stderr\n" + (err or "")[-20000:] + "\n")

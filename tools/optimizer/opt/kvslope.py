@@ -2,11 +2,15 @@
 projections at the `slope_ctx_points` contexts give the option's memory slopes, which `longctx.plan` consumes.
 
 Record per option (bytes; the projection prints whole MiB, so a slope has MiB / ctx-span resolution):
-  {key, k, v, bias, nkvo, coverage, args, vram_per_token, ram_per_token, fixed_vram, fixed_ram}
+  {key, k, v, bias, nkvo, coverage, args, vram_per_token, ram_per_token, fixed_vram, fixed_ram,
+   compute_vram_per_token, compute_vram_fixed, compute_ram_per_token, compute_ram_fixed, model_vram, model_ram, compute_vram, compute_ram}
 or {key, ..., skipped: <reason>}. `vram_per_token` / `fixed_vram` come from the GPU device's context column, `ram_per_token` /
 `fixed_ram` from the Host column (the KV cache of -nkvo lives there; fixed = the part that does not grow with the context:
-sliding-window and recurrent state). The model and compute columns are kept as `model_vram`, `compute_vram`, `model_ram`,
-`compute_ram` at the first context, so the planner can add them up.
+sliding-window and recurrent state). The compute columns grow with the context too (the KQ mask is a [n_kv, n_ubatch] graph
+input in the host compute buffer, and the GPU split gets a copy): they are fitted the same way per device
+(`compute_*_per_token`, `compute_*_fixed`; a slope that comes out negative is 0, the fixed part then the larger value).
+`model_vram` / `model_ram` are the model columns at the first context; `compute_vram` / `compute_ram` keep the larger of the two
+projected compute values for reference (records made before the compute slopes were fitted carry only those).
 """
 import os
 
@@ -51,11 +55,18 @@ def slopes_from(pa, pb, ctx_a, ctx_b):
     span = float(ctx_b - ctx_a)
     v_slope = (gb["context_mib"] - ga["context_mib"]) / span
     r_slope = ((hb.get("context_mib") or 0) - (ha.get("context_mib") or 0)) / span
+    cv_a, cv_b = ga["compute_mib"], gb["compute_mib"]
+    cr_a, cr_b = ha.get("compute_mib") or 0, hb.get("compute_mib") or 0
+    cv_slope, cr_slope = max(0.0, (cv_b - cv_a) / span), max(0.0, (cr_b - cr_a) / span)
     return {"device": da, "ctx_points": [ctx_a, ctx_b],
             "vram_per_token": v_slope * MIB, "ram_per_token": r_slope * MIB,
             "fixed_vram": (ga["context_mib"] - v_slope * ctx_a) * MIB, "fixed_ram": ((ha.get("context_mib") or 0) - r_slope * ctx_a) * MIB,
-            "model_vram": ga["model_mib"] * MIB, "compute_vram": max(ga["compute_mib"], gb["compute_mib"]) * MIB,
-            "model_ram": (ha.get("model_mib") or 0) * MIB, "compute_ram": max(ha.get("compute_mib") or 0, hb.get("compute_mib") or 0) * MIB}
+            "compute_vram_per_token": cv_slope * MIB,
+            "compute_vram_fixed": ((cv_a - cv_slope * ctx_a) if cv_slope else max(cv_a, cv_b)) * MIB,
+            "compute_ram_per_token": cr_slope * MIB,
+            "compute_ram_fixed": ((cr_a - cr_slope * ctx_a) if cr_slope else max(cr_a, cr_b)) * MIB,
+            "model_vram": ga["model_mib"] * MIB, "compute_vram": max(cv_a, cv_b) * MIB,
+            "model_ram": (ha.get("model_mib") or 0) * MIB, "compute_ram": max(cr_a, cr_b) * MIB}
 
 
 def run(bin_dir, model, base_args, options, work, ctx_points, project=None):

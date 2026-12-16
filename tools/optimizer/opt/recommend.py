@@ -4,7 +4,7 @@ the build tuning; each field says whether it is measured, estimated or inferred.
 import os
 
 from . import buildopts, capabilities, config, gguf, modelinfo, probe
-from .common import GIB, TREE_DIR, now_iso, read_json, write_json
+from .common import GIB, TREE_DIR, log, now_iso, read_json, write_json
 from .modelsflow import rank_variants
 
 
@@ -88,7 +88,7 @@ def run(s, priorities=None, targets=None):
     mj = read_json(s.state.get("models", "")) or {}
     bt = read_json(s.state.get("buildtune", "")) or {}
     priorities = priorities or s.cfg.get("priorities") or [s.cfg.get("priority") or "quality"]
-    out = {"at": now_iso(), "bases": {}}
+    out = {"at": now_iso(), "bases": {}, "warnings": []}
     for base, rec in (mj.get("bases") or {}).items():
         per = {}
         for pr in priorities:
@@ -112,6 +112,12 @@ def run(s, priorities=None, targets=None):
             for d in rec.get("drafters", []):
                 draft.append({"repo": d["repo"], "quant": d["quant"], "arch": d["arch"], "spec_type": d.get("spec_type"),
                               "status": "supported by this build, unmeasured until download" if d.get("spec_type") else "not supported by this build"})
+            plan = _context_plan(s, best.get("local"), targets, (rec.get("specs") or {}).get("extension"))
+            for w in (plan or {}).get("warnings") or []:
+                w = "%s [%s] context plan: %s" % (base, pr, w)
+                if w not in out["warnings"]:
+                    out["warnings"].append(w)
+                    log("recommend WARNING: " + w)
             per[pr] = {
                 "variant": {k: best.get(k) for k in ("repo", "revision", "quant", "files", "bytes", "quality_proxy", "source", "license", "local")},
                 "fit": best.get("fit"), "why": "priority %s: tier %s, quality proxy %s bpw (%s), speed %s" % (
@@ -122,7 +128,7 @@ def run(s, priorities=None, targets=None):
                                   "decode_tps_est": ((a.get("fit") or {}).get("speed") or {}).get("decode_tps_short")} for a in alt],
                 "rejected": [{"quant": x["quant"], "repo": x["repo"], "reason": "below the required context" if (x.get("fit") or {}).get("tier") == "vram" else (x.get("fit") or {}).get("tier")}
                              for x in rejected[:8]],
-                "context_plan": _context_plan(s, best.get("local"), targets, (rec.get("specs") or {}).get("extension")),
+                "context_plan": plan, "ram_budget_stale": bool((plan or {}).get("ram_budget_stale")),
                 "build": build_for_variant(s, best, bt), "presets_estimated": presets, "drafting": draft,
                 "download": "not downloaded (needs explicit approval)" if not best.get("local") else "already on disk: %s" % best["local"],
                 "measurement": "phantom of this file measured (see buildtune)" if best.get("quant") and not best.get("local") else "real file"}

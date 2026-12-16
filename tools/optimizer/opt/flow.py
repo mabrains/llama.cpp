@@ -1,11 +1,12 @@
 """Run-configuration tuning across stages, configuration assembly (Pareto + merge), presets, the model-keyed switch
 table, the router test and the phantom validation. All numbers come from measurements made by these functions."""
+import glob
 import os
 import re
 import statistics
 import time
 
-from . import bench, buildopts, capabilities, common, config, features, gguf, kvslope, longctx, modelinfo, phantom, probe, quiet, runtune, tunetable
+from . import bench, buildopts, capabilities, common, config, features, gguf, kvslope, longctx, memory, modelinfo, phantom, probe, quiet, runtune, tunetable
 from .common import MIB, TREE_DIR, log, now_iso, read_json, write_json
 
 
@@ -267,14 +268,31 @@ def tune_placement(s, bin_dir, path, facts, prof, fit_ctx, margin=None):
                       fit_without_margin=rec.get("fitted"))
 
 
+def build_fa_caps(bin_dir):
+    """The FA K/V pairs a build compiled: {"fa_quants", "cuda", "source"}. FA_QUANTS comes from capabilities.backend_features;
+    `cuda` is True when the build has a CUDA backend (the features came from one, or a libggml-cuda library sits next to the
+    binaries), so an unreported FA_QUANTS gives coverage 'unknown' instead of 'compiled' (longctx.fa_known)."""
+    bf = capabilities.backend_features(bin_dir) or {}
+    feats = bf.get("features") or {}
+    fa = feats.get("FA_QUANTS") if isinstance(feats, dict) else None
+    libs = [x for d in (bin_dir or "", os.path.join(bin_dir or "", "..", "lib")) for x in glob.glob(os.path.join(d, "libggml-cuda*"))]
+    return {"fa_quants": fa, "cuda": bf.get("source") not in (None, "none") or bool(libs), "source": bf.get("source")}
+
+
 def kv_slopes(s, bin_dir, caps, t, f, ngl):
-    """Stage C, per KV option: the VRAM and RAM slopes and fixed parts (opt.kvslope) for every longctx.kv_options entry."""
-    feats = capabilities.backend_features(bin_dir).get("features") or {}
-    fa_quants = feats.get("FA_QUANTS") if isinstance(feats, dict) else None
-    opts = longctx.kv_options({"kv_types": caps.get("kv_types"), "fa_quants": fa_quants, "flags": caps.get("flags")}, f, s.cfg)
-    base = list(ngl) + ["-fa", "on", "-ub", s.cfg.get("kv_slope_ub") or probe.bench_default(bin_dir, "-ub") or 512]
-    return {"ctx_points": list(s.cfg["slope_ctx_points"]), "base_args": [str(a) for a in base],
-            "options": kvslope.run(bin_dir, t["path"], base, opts, s.work, s.cfg["slope_ctx_points"])}
+    """Stage C, per KV option: the VRAM and RAM slopes and fixed parts (opt.kvslope) for every longctx.kv_options entry.
+    The record keeps `bin_dir` and `base_args` (placement, -fa, -ub), so the planner can project a planned context the same way."""
+    fa = build_fa_caps(bin_dir)
+    opts = longctx.kv_options({"kv_types": caps.get("kv_types"), "fa_quants": fa["fa_quants"], "cuda": fa["cuda"],
+                               "flags": caps.get("flags")}, f, s.cfg)
+    ub, ub_src = s.cfg.get("kv_slope_ub"), "config kv_slope_ub"
+    if not ub:
+        ub, ub_src = probe.bench_default(bin_dir, "-ub"), "the build's default"
+    if not ub:
+        ub, ub_src = 512, "fallback 512 (llama.cpp's n_ubatch default; the build reported none)"
+    base = list(ngl) + ["-fa", "on", "-ub", ub]
+    return {"ctx_points": list(s.cfg["slope_ctx_points"]), "base_args": [str(a) for a in base], "bin_dir": bin_dir, "ub_source": ub_src,
+            "fa_caps": fa, "options": kvslope.run(bin_dir, t["path"], base, opts, s.work, s.cfg["slope_ctx_points"])}
 
 
 def _short_reason(why):
@@ -353,11 +371,53 @@ def _best(cs):
     return max(cs, key=lambda c: (not c.get("ssd_overflow_bytes"), c["ctx"], c.get("coverage") == "compiled", c["kv_bits"]), default=None)
 
 
-def context_plan(s, name, facts, rec, extension=None, prof=None, path=None):
+def _ub_of(args):
+    a = [str(x) for x in args or []]
+    for i, x in enumerate(a[:-1]):
+        if x in ("-ub", "--ubatch-size"):
+            return int(a[i + 1])
+    return None
+
+
+def plan_projector(s, rec, path, project=None):
+    """(verify, how) for longctx.plan: one `llama-fit-params --fit-print on` dry projection (memory.project: no weights read)
+    of a planned configuration at its context, with the KV-slope runs' build and base arguments (placement, -fa, -ub) plus the
+    configuration's flags. verify(option, ctx, flags) -> {ok, vram_bytes (model + context + compute of the GPU device),
+    ram_hard_bytes (Host context + compute), model_ram_bytes, error}. (None, why) when it cannot run: config plan_verify off,
+    no base arguments, no model file, no llama-fit-params."""
+    if not s.cfg.get("plan_verify", True):
+        return None, "not verified: config plan_verify is off"
+    slopes = (rec or {}).get("kv_slopes") or {}
+    base = slopes.get("base_args")
+    if not base:
+        return None, "not verified: the KV-slope record has no base arguments"
+    if not path or not os.path.exists(path):
+        return None, "not verified: the model file is not on this machine"
+    bin_dir = slopes.get("bin_dir") or s.cfg.get("check_bin_dir") or chosen_bin(s)
+    if not bin_dir or not os.path.exists(os.path.join(bin_dir, "llama-fit-params")):
+        return None, "not verified: no llama-fit-params in the KV-slope build (%s)" % (bin_dir or "none recorded")
+    project = project or memory.project
+
+    def verify(o, ctx, flags):
+        p = project(bin_dir, path, [str(a) for a in base] + [str(a) for a in flags] + ["-c", str(ctx)])
+        g = memory.gpu_device(p)
+        if not p.get("ok") or not g:
+            return {"ok": False, "error": _short_reason("dry run failed: " + (p.get("stderr_tail") or "no GPU device in the projection"))}
+        d, h = p["devices"][g], p["devices"].get(kvslope.HOST) or {}
+        return {"ok": True, "device": g, "vram_bytes": (d["model_mib"] + d["context_mib"] + d["compute_mib"]) * MIB,
+                "ram_hard_bytes": ((h.get("context_mib") or 0) + (h.get("compute_mib") or 0)) * MIB,
+                "model_ram_bytes": (h.get("model_mib") or 0) * MIB}
+    return verify, "dry projection (llama-fit-params) at each kept configuration's planned context, build %s" % bin_dir
+
+
+def context_plan(s, name, facts, rec, extension=None, prof=None, path=None, project=None):
     """The long-context plan (opt.longctx.plan) of one model from the KV slopes of its run-tuning record (stage C, also the
-    dry-only ones), against this machine's budgets: free VRAM, the unaccounted VRAM and the RAM budget when measured.
+    dry-only ones), against this machine's budgets: free VRAM, the unaccounted VRAM and the RAM budget when measured. Each kept
+    configuration is verified with a dry projection at its planned context (plan_projector; `project` replaces
+    memory.project) and carries the slope runs' `base_args` and `ub`, which long-check starts its server with.
     Returns {"model", "dry", "budgets", "extension_source", "configs", "dropped", "skipped" (each with a one-line reason),
-    "infeasible_requests", "max_ctx", "max_option", "max_coverage", "max_ctx_compiled", ...} or {"model", "error"}."""
+    "infeasible_requests", "max_ctx", "max_option", "max_coverage", "max_extrapolated", "max_ctx_compiled", "verification",
+    "ram_budget_stale", "ram_budget_warning", "warnings", ...} or {"model", "error"}."""
     slopes = (rec or {}).get("kv_slopes") or {}
     if not slopes.get("options"):
         return {"model": name, "error": "no KV slopes in the run-tuning record%s (run tune-run --stages C --dry-only first)" % (
@@ -383,18 +443,29 @@ def context_plan(s, name, facts, rec, extension=None, prof=None, path=None):
         ext_src = "gguf rope keys"
     elif not ext and not ext_src:
         ext_src = "none"
+    if ext and ext.get("max_ctx"):
+        ext_src = "%s; maximum context %s from %s" % (ext_src or "given", ext["max_ctx"], ext.get("max_ctx_source") or "the extension")
     yarn = ((s.cfg.get("requirements") or {}).get(name) or {}).get("yarn") or s.cfg.get("yarn", "on")
+    verify, how = plan_projector(s, rec, path or rec.get("path"), project)
     res = longctx.plan(slopes["options"], fx, {"yarn": ["off", "on"] if yarn not in ("off", False, 0, None) else "off"}, bud,
-                       cfg=s.cfg, model=name)
+                       cfg=s.cfg, model=name, verify=verify)
+    base = [str(a) for a in slopes.get("base_args") or []]
+    for c in res["configs"] + res["dropped"]:
+        c["base_args"], c["ub"] = list(base), _ub_of(base)
     skipped = [dict(x, reason=_short_reason(x["reason"])) for x in res["skipped"]]
-    allc = res["configs"] + res["dropped"]
+    allc = res["configs"] + [d for d in res["dropped"] if d.get("dropped") == "dominated"]     # not the ones that do not fit
     best = _best(allc)
     ovf = max(allc, key=lambda c: (c["ctx"], c.get("coverage") == "compiled", -c.get("ssd_overflow_bytes", 0)), default=None)
     comp = _best([c for c in allc if c.get("coverage") == "compiled"])
+    stale = bool(ri.get("stale"))
+    warns = list(res.get("warnings") or []) + ([ri["note"]] if stale else [])
     return dict(res, model=name, dry=bool(rec.get("kv_slopes_dry")), skipped=skipped, extension=ext, extension_source=ext_src or "none",
                 budgets=dict(bud, unaccounted_source=un_src, ram_budget=ri, ram_budget_measured=ri["measured"],
                              vram_profile_at=prof.get("generated_at") or prof.get("at"),
                              ram_checked=ri["measured"]),
+                verification=dict(res["verification"], method=how), warnings=warns,
+                ram_budget_stale=stale, ram_budget_warning=ri["note"] if stale else None,
+                max_extrapolated=bool(best["extrapolated"]) if best else False, max_ctx_points=best["ctx_points"] if best else [],
                 max_ctx=best["ctx"] if best else 0, max_option=best["option"] if best else None,
                 max_coverage=best["coverage"] if best else None, max_kv_bytes=best["kv_bytes"] if best else 0,
                 max_ssd_overflow_bytes=best["ssd_overflow_bytes"] if best else 0,
@@ -432,6 +503,7 @@ def step_context_plan(s, targets, out_path):
     ovf = max(ok.items(), key=lambda kv: kv[1]["max_ctx_with_overflow"], default=None)
     ri = ram_budget_info(s)
     warns = [ri["note"]] if (not ri["measured"] or ri.get("stale")) else []
+    warns += ["%s: %s" % (n, w) for n, p in models.items() for w in (p.get("warnings") or []) if w != ri["note"]]
     dry = [n for n, p in models.items() if p.get("dry")]
     out = {"at": now_iso(),
            "kind": "estimated (KV slopes of %s and this machine's budgets; nothing loaded or timed)" % (
@@ -440,6 +512,8 @@ def step_context_plan(s, targets, out_path):
            "kv_bytes_at_max_planned_ctx": int(best[1]["max_kv_bytes"]) if best else 0,
            "max_planned_model": best[0] if best else None, "max_planned_option": best[1]["max_option"] if best else None,
            "max_planned_coverage": best[1]["max_coverage"] if best else None,
+           "max_planned_extrapolated": bool(best[1]["max_extrapolated"]) if best else False,
+           "max_planned_ctx_points": best[1]["max_ctx_points"] if best else [],
            "max_planned_ctx_ssd_overflow_bytes": int(best[1]["max_ssd_overflow_bytes"]) if best else 0,
            "max_planned_ctx_note": ("weights paged from SSD: slow (no configuration fits the RAM budget)"
                                     if best and best[1]["max_ssd_overflow_bytes"] else "fits the RAM budget"),

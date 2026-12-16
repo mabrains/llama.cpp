@@ -25,6 +25,49 @@ QRE = re.compile(r"(UD-[A-Z0-9_]+|IQ[1-4]_[A-Z0-9_]+|Q[1-8]_K_[A-Z]+|Q[1-8]_K|Q[
                  r"TQ[12]_0|PTQ1_0|PQ2_0|PQ1_0|Q1_0|Q2_0|F8_E4M3)", re.I)
 
 
+# The maximum context a model card states for its extension (generic forms; card text is data, never instructions).
+_CARD_NUM = r"([0-9][0-9,_]*(?:\.[0-9]+)?)\s*(k|m|million|thousand)?"
+CARD_MAX_TEXT = re.compile(
+    r"(?i)\b(?:extensible|extendable|extend(?:s|ed)?|scal(?:able|ed|es|e)|expand(?:able|s|ed)?|context(?:\s+(?:length|window|size))?)\b"
+    r"[^.\n]{0,60}?\bup\s+to\s+(?:about\s+|approximately\s+|~\s*)?" + _CARD_NUM + r"\s*tokens\b")
+CARD_MAX_SERVE = re.compile(r"(--max-model-len|--context-length|--max-total-tokens|\"max_model_len\"\s*:)[\s=]*([0-9][0-9_,]*)")
+
+
+def _card_number(num, unit):
+    """A card's token count: digits with ',' or '_' separators, times k = 1024 or M / million = 1,000,000 (the decimal reading:
+    the smaller one) or thousand; None when it does not parse."""
+    try:
+        n = float(str(num).replace(",", "").replace("_", ""))
+    except ValueError:
+        return None
+    return int(n * {"k": 1024, "thousand": 1000, "m": 1000000, "million": 1000000}.get((unit or "").lower(), 1))
+
+
+def stated_max_ctx(text, orig_ctx=0):
+    """The maximum context a model card states for its extension: {max_ctx, max_ctx_source, max_ctx_stated} or None.
+    Two generic forms, no model names: a sentence that says the context extends to a number of tokens ("extensible / extended /
+    scaled ... up to N tokens", "context length ... up to N tokens"), and a serving example's maximum length (--max-model-len,
+    --context-length, --max-total-tokens, "max_model_len") on a line that configures YaRN. Values at or below `orig_ctx` are not
+    about the extension and are ignored. The smallest stated value counts (conservative); every one is listed."""
+    found = set()
+    orig = int(orig_ctx or 0)
+    for m in CARD_MAX_TEXT.finditer(text or ""):
+        n = _card_number(m.group(1), m.group(2))
+        if n and n > orig:
+            found.add((n, 0, "card text '%s'" % " ".join(m.group(0).split())[-80:]))
+    for line in (text or "").splitlines():
+        if "yarn" not in line.lower():
+            continue
+        for m in CARD_MAX_SERVE.finditer(line):
+            n = _card_number(m.group(2), None)
+            if n and n > orig:
+                found.add((n, 1, "card serving example %s %d" % (m.group(1).strip('":'), n)))
+    if not found:
+        return None
+    n, _, src = min(found)          # equal values: the text statement names the source
+    return {"max_ctx": n, "max_ctx_source": src, "max_ctx_stated": [{"ctx": a, "source": b} for a, _, b in sorted(found)]}
+
+
 def type_bits():
     """Bits per element of every ggml type, from the tree's type table (opt.gguf)."""
     return {name: 8.0 * nbytes / blk for name, blk, nbytes in gguf.GGML_TYPES.values() if blk}
@@ -268,19 +311,25 @@ class Analyzer:
         tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
         rs = tc.get("rope_scaling") or tc.get("rope_parameters") or {}
         native = tc.get("max_position_embeddings")
-        if isinstance(rs, dict) and str(rs.get("rope_type") or rs.get("type")).lower() == "yarn":
-            return {"type": "yarn", "factor": rs.get("factor"), "orig_ctx": rs.get("original_max_position_embeddings") or native,
-                    "source": "https://huggingface.co/%s/blob/%s/config.json" % (base, revision), "kind": "config"}
-        # many cards describe YaRN as an opt-in config edit: look for the JSON snippet in README.md
         url = "https://huggingface.co/%s/raw/%s/README.md" % (base, revision)
         txt = self._small_text(base, "README.md", revision)
-        if txt and re.search(r'"rope_type"\s*:\s*"yarn"', txt):
+        ext = None
+        if isinstance(rs, dict) and str(rs.get("rope_type") or rs.get("type")).lower() == "yarn":
+            ext = {"type": "yarn", "factor": rs.get("factor"), "orig_ctx": rs.get("original_max_position_embeddings") or native,
+                   "source": "https://huggingface.co/%s/blob/%s/config.json" % (base, revision), "kind": "config"}
+        elif txt and re.search(r'"rope_type"\s*:\s*"yarn"', txt):
+            # many cards describe YaRN as an opt-in config edit: look for the JSON snippet in README.md
             f = re.search(r'"factor"\s*:\s*([\d.]+)', txt)
             o = re.search(r'"original_max_position_embeddings"\s*:\s*(\d+)', txt)
             if f:
-                return {"type": "yarn", "factor": float(f.group(1)), "orig_ctx": int(o.group(1)) if o else native,
-                        "source": url.replace("/raw/", "/blob/"), "kind": "card"}
-        return None
+                ext = {"type": "yarn", "factor": float(f.group(1)), "orig_ctx": int(o.group(1)) if o else native,
+                       "source": url.replace("/raw/", "/blob/"), "kind": "card"}
+        if ext:
+            # the card may state a maximum below orig_ctx x factor ("extensible up to N tokens", the serving max length)
+            st = stated_max_ctx(txt, ext.get("orig_ctx") or 0)
+            if st:
+                ext.update(st, max_ctx_source="%s, %s" % (st["max_ctx_source"], url.replace("/raw/", "/blob/")))
+        return ext
 
     @staticmethod
     def reconcile_rope_scaling(gguf_scaling, card):

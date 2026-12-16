@@ -510,9 +510,10 @@ def stage_l(srv, cfg, ctx, min_ctx, budget_s=None, pool=None, extra=None, t_star
     t0 = t_start if t_start is not None else time.time()   # the server's load time counts against the budget
     margin = float(cfg.get("retrieval_budget_margin", 0.5))
     timeout = int(cfg.get("retrieval_request_timeout_s", 3600))
-    tok = retrieval.Counter(retrieval.ServerTokenizer(srv.url("")))
-    lens = retrieval.lengths(min_ctx, ctx, cfg=cfg, tok=tok.tok)
     extra = dict(extra if extra is not None else kvbias.request_extra(cfg), cache_prompt=False)   # every prefill is a full one
+    # the template overhead is measured with the request's own template fields (a thinking-off template can add a block)
+    tok = retrieval.Counter(retrieval.ServerTokenizer(srv.url(""), template_extra={k: v for k, v in extra.items() if k != "cache_prompt"}))
+    lens = retrieval.lengths(min_ctx, ctx, cfg=cfg, tok=tok.tok)
     seed, max_tokens = int(cfg.get("retrieval_seed", 1)), int(cfg.get("retrieval_max_tokens", 64))
     cells, rate, failure, exhausted = [], None, None, False
     answered = thinking = 0
@@ -564,13 +565,17 @@ def stage_l(srv, cfg, ctx, min_ctx, budget_s=None, pool=None, extra=None, t_star
             "measured_prefill_tps": longest["prompt_tps"] if longest else None, "budget_s": budget_s, "budget_margin": margin,
             "budget_exhausted": exhausted, "lengths": lens, "ctx": ctx, "min_ctx": min_ctx,
             "verdict": retrieval.verdict(rows, cfg) if rows and not exhausted and not failure else None,
+            "verdict_note": ("%d item(s) could not be built: their cells say pass null (not run), and the verdict counts them as "
+                             "failed at their length (conservative)" % len(errored)) if errored else None,
             "recipe": {"extra": extra, "sampling": "greedy", "max_tokens": max_tokens, "seed": seed},
             "thinking_off_ok": thinking == 0, "failure": failure}
 
 
-def run_long_check(bin_dir, model, args, env, cfg, ctx, min_ctx, port, logp, name, out_path, budget_s=None, pool=None):
+def run_long_check(bin_dir, model, args, env, cfg, ctx, min_ctx, port, logp, name, out_path, budget_s=None, pool=None, plan_info=None):
     """One server for one configuration (the preset's arguments plus YaRN flags), stage L on it, the grid JSON at `out_path`
-    and one store event with the raw (truncated) answers. Never passes tools, agent, MCP or connect options."""
+    and one store event with the raw (truncated) answers. Never passes tools, agent, MCP or connect options. `plan_info`: what
+    the grid and the store event also carry about the plan (ram_budget_stale, ram_budget_warning, arg_sources, coverage)."""
+    plan_info = dict(plan_info or {})
     from . import store
     refuse_server_args(args, env)
     t0 = time.time()
@@ -583,11 +588,12 @@ def run_long_check(bin_dir, model, args, env, cfg, ctx, min_ctx, port, logp, nam
                     "failure": srv.failure, "log_tail": srv.log_tail(2000), "ctx": ctx, "min_ctx": min_ctx}
         grid["vram_peak_mib"] = srv.vs.peak() if srv.vs else None
     grid.update({"config": name, "args": [str(a) for a in args], "env": env, "model": os.path.basename(model), "log_path": logp})
+    grid.update(plan_info)
     write_json(out_path, grid)
     ok = grid.get("failure") is None and bool(grid["cells"])
     store.event(None, bin_dir, model, ["-m", model] + [str(a) for a in args], env,
-                {"tool": "llama-server", "test": "long-check", "config": name, "ctx": ctx, "kind": "long_check",
-                 "seed": cfg.get("retrieval_seed"), "sampling": "greedy"},
+                dict({"tool": "llama-server", "test": "long-check", "config": name, "ctx": ctx, "kind": "long_check",
+                      "seed": cfg.get("retrieval_seed"), "sampling": "greedy"}, **plan_info),
                 {"grid": out_path, "cells": grid["cells"], "verdict": grid.get("verdict"), "duration_s": grid["duration_s"],
                  "measured_prefill_tps": grid["measured_prefill_tps"], "n_items": grid["n_items"],
                  "budget_margin": grid["budget_margin"], "thinking_off_ok": grid.get("thinking_off_ok")},
@@ -595,43 +601,95 @@ def run_long_check(bin_dir, model, args, env, cfg, ctx, min_ctx, port, logp, nam
     return grid
 
 
-def long_check_ub(rec, ctx, kv):
-    """The ubatch of a long-check server: a stage-C point of the model's record that verified `ctx` with the KV type (the
-    most room first, then the smaller ubatch), else any point of that KV type, else the smallest stage-A ubatch, else 256.
-    Not a speed pick: the check must not rank by speed."""
+def long_check_ub(rec, ctx, kv, bin_dir=None):
+    """(ubatch, env, source) of a long-check server for a configuration without a planned ubatch (an older plan): a stage-C
+    point of the model's record that verified `ctx` with the KV type (the most room first, then the smaller ubatch), else any
+    point of that KV type, else the smallest stage-A ubatch, else the build's default (probe.bench_default); (None, {}, why)
+    when none is known. Not a speed pick: the check must not rank by speed."""
     held = [(p, v) for p, v in ((cc["point"], (cc.get("verified") or {}).get("ctx") or 0) for cc in (rec.get("stages") or {}).get("C", [])
                                 if cc.get("verified")) if p.get("kv") == kv]
     ok = [(p, v) for p, v in held if v >= ctx] or held
     if ok:
         p = sorted(ok, key=lambda x: (-x[1], int(x[0]["ub"])))[0][0]
-        return int(p["ub"]), dict(p.get("env") or {})
+        return int(p["ub"]), dict(p.get("env") or {}), "stage C point (kv %s)" % kv
     ubs = [int(p["ub"]) for p in (rec.get("stages") or {}).get("A", []) if not p.get("failure") and p.get("ub")]
-    return (min(ubs) if ubs else 256), {}
+    if ubs:
+        return min(ubs), {}, "smallest stage-A ubatch"
+    d = probe.bench_default(bin_dir, "-ub") if bin_dir else None
+    return (int(d), {}, "fallback: the build's default -ub") if d else (None, {}, "no ubatch known (no plan ubatch, no stage C/A point, no build default)")
+
+
+def long_check_env(rec, ub, kv):
+    """(env, source) for a planned ubatch: the env of a stage-C point with that ubatch (the same KV type first), else of a stage-A
+    point with it, else none. The plan's dry projections ran without env; a point's env (e.g. a kernel switch that the tuning
+    needed at that ubatch) keeps the server as tuned."""
+    st = rec.get("stages") or {}
+    pts = [cc.get("point") or {} for cc in st.get("C", [])]
+    for cand, src in (([p for p in pts if p.get("kv") == kv], "stage C point (kv %s)" % kv), (pts, "stage C point"),
+                      (st.get("A", []), "stage A point")):
+        p = next((p for p in cand if str(p.get("ub")) == str(ub) and not p.get("failure")), None)
+        if p is not None:
+            return dict(p.get("env") or {}), src
+    return {}, "none (no tuned point at ub %s)" % ub
+
+
+def _strip(args, flags):
+    """args without the given flags and their values."""
+    a, out, i = [str(x) for x in args], [], 0
+    while i < len(a):
+        if a[i] in flags:
+            i += 2
+            continue
+        out.append(a[i])
+        i += 1
+    return out
 
 
 def long_check_args(s, t, rec, c, bin_dir, threads):
-    """(llama-server arguments, env, skip reason) of one planned configuration."""
+    """(llama-server arguments, env, skip reason, sources) of one planned configuration. The plan's `base_args` (placement,
+    -fa, -ub of the KV-slope dry runs, also what verified the configuration) are used as they are; a configuration of an older
+    plan falls back to the record's placement and long_check_ub. `sources` records where each choice came from (fallbacks)."""
     from . import kvslope
     from .flow import server_placement
     flags = [str(x) for x in c["flags"]]
     if "<bias file>" in flags:
         bias = kvslope.find_bias(s.work, bin_dir, t["path"])
         if not bias:
-            return None, None, "needs a KV bias that kv-bias has not made for this build"
+            return None, None, "needs a KV bias that kv-bias has not made for this build", {}
         flags = [bias if x == "<bias file>" else x for x in flags]
     kv = c["kv"].split("/")[0]
-    ub, env = long_check_ub(rec, c["ctx"], kv)
-    ngl = (rec.get("placement") or {}).get("args") or ["-ngl", "999"]
-    args = server_placement(ngl) + ["-fa", "on", "-t", threads, "-ub", ub, "-b", max(ub, 2048)] + flags + [
+    src = {}
+    if c.get("base_args") and c.get("ub"):
+        ub = int(c["ub"])
+        base = _strip(c["base_args"], ("-b", "--batch-size", "-t", "--threads", "-c", "--ctx-size"))
+        env, src["env"] = long_check_env(rec, ub, kv)
+        src["ub"], src["placement"] = "plan (the KV-slope dry runs' -ub)", "plan base_args"
+    else:
+        ub, env, src["ub"] = long_check_ub(rec, c["ctx"], kv, bin_dir)
+        if ub is None:
+            return None, None, src["ub"], src
+        ngl = (rec.get("placement") or {}).get("args")
+        src["placement"] = "run-tuning record"
+        if not ngl:
+            d = probe.bench_default(bin_dir, "-ngl")
+            if d is None:
+                return None, None, "no placement: no plan base_args, no record placement, no build default -ngl", src
+            ngl, src["placement"] = ["-ngl", d], "fallback: the build's default -ngl"
+        base = list(ngl) + ["-fa", "on", "-ub", ub]
+    bd = s.cfg.get("long_check_batch") or probe.bench_default(bin_dir, "-b")
+    src["batch"] = "config long_check_batch" if s.cfg.get("long_check_batch") else ("the build's default -b" if bd else "= ubatch (no default known)")
+    args = server_placement(base) + ["-t", threads, "-b", max(ub, int(bd or ub))] + flags + [
         "-c", c["ctx"], "-np", 1, "--no-webui", "--fit", "off"]
-    return [str(a) for a in args], env, None
+    return [str(a) for a in args], env, None, src
 
 
 def step_long_check(s, targets, bin_dir=None, names=None, budget_s=None, out_dir=None, run_args=(), port=None):
     """optimize.py long-check: for each target, the long-context plan (flow.context_plan) and stage L on each configuration
-    in the plan's order (`names` limits it to those configurations). `budget_s` (else config retrieval_budget_s) covers the
-    whole step. Returns {target: {config name: grid summary or {"skipped": reason}}}. A real run needs the GPU lock."""
-    from . import flow, modelsflow
+    in the plan's order (`names` limits it to those configurations). A configuration whose FA pair this build (`bin_dir`) does
+    not compile (coverage not 'compiled') is skipped ({"skipped": "needs build coverage"}) unless `names` names it. A stale RAM
+    budget is logged and copied into each grid and store event. `budget_s` (else config retrieval_budget_s) covers the whole
+    step. Returns {target: {config name: grid summary or {"skipped": reason}}}. A real run needs the GPU lock."""
+    from . import flow, longctx, modelsflow
     from .common import read_json
     bin_dir = bin_dir or s.cfg.get("check_bin_dir") or modelsflow._bin(s)
     refuse_server_args(run_args)
@@ -651,16 +709,26 @@ def step_long_check(s, targets, bin_dir=None, names=None, budget_s=None, out_dir
             ", ".join(sorted(unknown)), ", ".join(c["name"] for _, _, p in plans for c in p.get("configs") or []) or "none"))
     t0 = time.time()
     out = {}
+    fa = flow.build_fa_caps(bin_dir) if any(p.get("configs") for _, _, p in plans) else {}
     for t, rec, plan in plans:
         res = out.setdefault(t["name"], {})
         if plan.get("error"):
             res["plan"] = {"error": plan["error"]}
             continue
+        info = {"ram_budget_stale": bool(plan.get("ram_budget_stale")), "ram_budget_warning": plan.get("ram_budget_warning")}
+        if info["ram_budget_stale"]:
+            log("long-check %s WARNING: %s" % (t["name"], info["ram_budget_warning"]))
+            res["ram_budget_stale"], res["ram_budget_warning"] = True, info["ram_budget_warning"]
         mc = config.min_ctx(s.cfg, t["name"])
         for c in plan["configs"]:
             if names and c["name"] not in names:
                 continue
-            args, env, why = long_check_args(s, t, rec, c, bin_dir, rec.get("threads") or th)
+            ck, cv = c["kv"].split("/")
+            cov = longctx.pair_coverage(ck, cv, fa)
+            if cov != "compiled" and c["name"] not in names:      # a configuration named on the command line runs anyway
+                res[c["name"]] = {"skipped": "needs build coverage", "coverage": cov}
+                continue
+            args, env, why, src = long_check_args(s, t, rec, c, bin_dir, rec.get("threads") or th)
             if why:
                 res[c["name"]] = {"skipped": why}
                 continue
@@ -669,6 +737,8 @@ def step_long_check(s, targets, bin_dir=None, names=None, budget_s=None, out_dir
             od = out_dir or os.path.join(s.work, "longcheck", t["name"])
             g = run_long_check(bin_dir, t["path"], list(args) + [str(a) for a in run_args], env, s.cfg, c["ctx"], mc, port,
                                os.path.join(s.work, "logs", "longcheck", "%s_%s.log" % (t["name"], safe)), c["name"],
-                               os.path.join(od, safe + ".json"), budget_s=left)
-            res[c["name"]] = {k: g.get(k) for k in ("verdict", "n_items", "duration_s", "measured_prefill_tps", "failure", "thinking_off_ok")}
+                               os.path.join(od, safe + ".json"), budget_s=left,
+                               plan_info=dict(info, arg_sources=src, coverage=cov, plan_verified=c.get("verified")))
+            res[c["name"]] = {k: g.get(k) for k in ("verdict", "n_items", "duration_s", "measured_prefill_tps", "failure", "thinking_off_ok",
+                                                    "ram_budget_stale", "arg_sources")}
     return out

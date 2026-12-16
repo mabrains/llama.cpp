@@ -335,7 +335,12 @@ KV bits, drafting on/off) and say so. Quality measurements arrive with the quali
 (+ `.json` with the reference perplexity) and reused by a later run with the same key (`base_reused: true`).
 With `--reference-only` (config `kld_reference_only`) the step stops after the reference run; the result carries
 `reference.ppl` / `reference.ppl_err` (llama-perplexity's `Final estimate: PPL` line). The candidate runs with the same
-`LLAMA_EXT_MODEL_TUNE=0` pin as the reference unless `--candidate-env LLAMA_EXT_MODEL_TUNE=...` sets it.
+`LLAMA_EXT_MODEL_TUNE=0` pin as the reference unless `--candidate-env LLAMA_EXT_MODEL_TUNE=...` sets it. That pin turns off
+only the tune-table lookup; the other extensions have their own switches. Every KLD run gets a scrubbed environment: no
+inherited `LLAMA_ARG_*`, `LLAMA_EXT_*` or `GGML_*` variable, only what the step sets (the effective ones and the scrubbed
+names are in each run's log, `env_effective` and `env_scrubbed`). `--common-args` may not carry what the reference pins
+(KV types, rope/YaRN flags, `--kv-mean-center`, `-lm zero-copy`, any flag of `kld_ref_args`, and the step's own `-m -f -c
+--chunks -ub`): such a flag is refused (exit), pass candidate options with `--candidate-args`.
 
 ### Retrieval check with generated text (`opt/retrieval.py`)
 
@@ -377,7 +382,7 @@ Run-time switches of an ON build (environment variables, also settable per route
 
 | Variable | Effect |
 |---|---|
-| `LLAMA_EXT_MODEL_TUNE=0` | every extension of this tree off: no table lookup, upstream loaders and graphs |
+| `LLAMA_EXT_MODEL_TUNE=0` | the table lookup off (an older build: every extension off); the other extensions have their own switches (e.g. `LLAMA_EXT_ZERO_COPY`) |
 | `LLAMA_EXT_TUNE_TABLE=0` | only the table lookup off (the optimizer sets it for its own measurements, so a run uses exactly the settings it records) |
 
 Build-time switches of this tree:
@@ -406,12 +411,14 @@ reported, never resolved.
 
 ### YaRN arguments (`opt/longctx.py`)
 
-`longctx.yarn_args(ctx, facts, policy)` gives the rope flags for a requested context. At or below native there are no
-flags. Above native, with the `yarn` toggle on and an extension stated (the card's `extension`, else the GGUF's
+`longctx.yarn_args(ctx, facts, policy)` gives the rope flags for a requested context. At or below native the planner adds
+no YaRN flags; when the GGUF itself states YaRN (`rope.scaling.type yarn`, factor > 1) llama.cpp applies it there without
+flags, so the on state is labelled `yarn: True` (`source: file`) and the off state passes `--rope-scaling none`. Above native, with the `yarn` toggle on and an extension stated (the card's `extension`, else the GGUF's
 `rope.scaling` keys), the flags are `--rope-scaling yarn --rope-scale S --yarn-orig-ctx O`: `ratio` (default) takes the
 smallest multiple of `yarn_scale_step` at or above `ctx / orig_ctx` (YaRN scales from the original training context;
 native when `orig_ctx` is unknown), capped at the factor; `card` takes the factor. The
-largest context is `O x factor`; beyond it, or with the toggle off, the context is infeasible and `max_ctx` is the
+largest context is `O x factor`, capped at the maximum the card states when it states one (`max_ctx`, from "extensible
+up to N tokens" or a serving example's max length on a YaRN line, `models.stated_max_ctx`; `cap_by` names the source); beyond it, or with the toggle off, the context is infeasible and `max_ctx` is the
 native one (or the extension's largest context when the toggle is off). Config keys: `yarn`, `yarn_scale_policy`,
 `yarn_scale_step`. The `yarn` feature in `opt/features.py` takes its requirements from this function.
 
@@ -421,8 +428,9 @@ native one (or the extension's largest context when the toggle is off). Config k
 `build_caps` carries `kv_types` (what `--cache-type-k` accepts), `fa_quants` (the CUDA backend's FA_QUANTS feature) and
 optionally `flags`. It gives a uniform pair for each accepted type (`pq2_0m` only when the build accepts it), mixed pairs
 only when `k-v` is in FA_QUANTS, KV4+bias (`q4_0` with `--kv-mean-center FNAME` / `LLAMA_ARG_KV_MEAN_CENTER`) and a `-nkvo`
-twin of each non-bias option (config key `kv_nkvo`; its note says the placement depends on flash attention). Coverage is
-`compiled` when the build has the FA pair (or does not say) and `needs build coverage` otherwise.
+twin of each non-bias option (config key `kv_nkvo`; its note says whether attention reads host K/V copies is unverified).
+Coverage is `compiled` when the build has the FA pair (or compiles every pair, or has no CUDA backend), `needs build coverage`
+when its FA_QUANTS lacks the pair, and `unknown` when a CUDA build does not report FA_QUANTS (`flow.build_fa_caps`).
 
 `tune-run --dry-only --stages C` runs only the dry part of stage C (the placement fit and `kv_slopes`, llama-fit-params projections): no
 llama-server or llama-bench run. It merges `placement`, `kv_slopes` and `kv_slopes_dry: true` into an existing record and leaves its
@@ -433,18 +441,28 @@ Stage C of `tune-run` also runs `opt/kvslope.py`: two `llama-fit-params --fit-pr
 `slope_ctx_points` (the option's `-ctk/-ctv`, `--kv-mean-center <cached bias>` for KV4+bias, `-nkvo`), on the stage-A placement.
 The result is `kv_slopes` in `runtune.json`: `{ctx_points, base_args, options: [...]}`, one record per option with `key`
 (`k-v[+bias][+nkvo]`), `k`, `v`, `bias`, `nkvo`, `coverage`, `args`, and in bytes `vram_per_token`, `ram_per_token`, `fixed_vram`,
-`fixed_ram` (the part that does not grow with the context), `model_vram`, `compute_vram`, `model_ram`, `compute_ram`. VRAM is the
+`fixed_ram` (the part that does not grow with the context), `model_vram`, `compute_vram`, `model_ram`, `compute_ram`, and the
+compute buffers' own growth `compute_vram_per_token` / `compute_vram_fixed` / `compute_ram_per_token` / `compute_ram_fixed`
+(the KQ mask is a [n_kv, n_ubatch] graph input, so compute grows with the context too). VRAM is the
 GPU device's context column, RAM the Host column (where `-nkvo` puts the KV cache). The bias option is `skipped` with a reason when
 the kv-bias step has no cached file for the model and build (`kvslope.find_bias` never generates one); a failed dry run is also a
-`skipped` record. Config key `kv_slope_ub` sets the dry runs' `-ub` (default: the build's).
+`skipped` record. Config key `kv_slope_ub` sets the dry runs' `-ub` (default: the build's; `ub_source` records which, including
+the 512 fallback when the build reports none).
 
 ### Context plan (`opt/longctx.py`)
 
 `longctx.plan(options, facts, toggles, budgets, cfg, model)` turns the stage-C `kv_slopes` options into configurations. Per YaRN
 toggle state (`yarn`: on, off or both) and KV option the limit is `min(VRAM limit, RAM-budget limit, native or orig_ctx x factor)`,
-rounded down to `ctx_round` tokens. The VRAM limit is `(free VRAM - margin - unaccounted VRAM - model - compute - fixed) /
-vram_per_token`; the RAM limit does the same with the Host column against the RAM budget (the `-nkvo` case). YaRN is never on at
-or below native, so the on state only emits configurations above it. Each configuration carries `name`
+rounded down to `ctx_round` tokens. The VRAM limit is `(free VRAM - margin - unaccounted VRAM - model - compute fixed - fixed) /
+(vram_per_token + compute_vram_per_token)`; the RAM limit does the same with the Host column against the RAM budget (the `-nkvo`
+case). A slope record without compute slopes (made before they were fitted) gives a plan warning. The on state emits
+configurations at or below native only when the file states YaRN (above). Every configuration the reduction keeps is then
+checked with one dry projection at its planned context (`flow.plan_projector`: the KV-slope runs' build and `base_args` plus the
+configuration's flags; config `plan_verify`, `plan_verify_tries`): one that does not fit is re-bounded (`rebound_from`,
+`bound_by: dry projection (...)`) or dropped with the reason, and `verified`/`verify_log` record it. Each configuration carries the
+slope runs' `base_args` and `ub`, which `long-check` starts its server with (`arg_sources` in the grid names each choice); a
+configuration whose FA pair the build does not compile is skipped by `long-check` unless `--config-name` names it. A stale RAM
+budget (`ram_budget_stale`, `ram_budget_warning`) is logged by `recommend` and `long-check` and copied into their output. Each configuration carries `name`
 (`<model><preset_separator>long-<N>k`, `-yarn` appended when on), the flags (YaRN flags + the option's `-ctk/-ctv`, bias, `-nkvo`),
 `bound_by`, and the empty slots `kld_cost` and `retrieval_verdict` that P1a-T10 and P1a-T09 fill. Dominated configurations are
 dropped (same YaRN state and bias flag, at least the context and KV bits, no extra `-nkvo`); speed is not compared while the

@@ -131,11 +131,14 @@ DEFAULTS = {
     "retrieval_request_timeout_s": 3600,  # long-check: longest wait for one answer
     "retrieval_ready_s": 900,     # long-check: longest wait for the server to load
     "yarn": "on",                 # YaRN for contexts above native: off keeps it out (a requested context then is infeasible)
-    "yarn_scale_policy": "ratio", # ratio: the smallest scale >= ctx/native (step below), capped at the factor; card: the factor
+    "yarn_scale_policy": "ratio", # ratio: the smallest scale >= ctx/orig_ctx (step below), capped at the factor; card: the factor
     "yarn_scale_step": 0.5,       # the ratio policy rounds the scale up to a multiple of this
     "ctx_round": 1024,            # longctx.plan rounds each limit down to a multiple of this many tokens (names read <N>k)
     "kv_slope_ub": None,          # -ub of the per-KV-option dry runs (stage C); None = the build's default
     "kv_nkvo": True,              # kv_options also lists a -nkvo (KV cache on the host) twin of each KV option
+    "plan_verify": True,          # context plans: one dry projection (llama-fit-params) per kept configuration at its context
+    "plan_verify_tries": 3,       # dry projections per configuration: one that does not fit is re-bounded and projected again
+    "long_check_batch": None,     # long-check: -b of the server (None = the build's default; never below the ubatch)
     "measure_ctx": "auto",        # context for the spill placement of measure-variants (auto = min_ctx)
 
     # --- configurations / presets ---

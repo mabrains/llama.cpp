@@ -3315,6 +3315,7 @@ class TLongCheck(unittest.TestCase):
         self.assertTrue(all(c["pass"] is None for c in bad))
         self.assertEqual(g["n_errors"], len(bad))
         self.assertFalse(g["verdict"][bad[0]["length"]]["ok"])
+        self.assertIn("counts them as failed", g["verdict_note"])        # N7: the grid says so
 
     def test_unknown_config_name_is_an_error(self):
         s = types.SimpleNamespace(cfg={"min_ctx": 600}, state={}, work="/nonexistent", profile=lambda: {})
@@ -3328,9 +3329,407 @@ class TLongCheck(unittest.TestCase):
         rec = {"stages": {"C": [{"point": {"ub": 512, "kv": "q8_0", "tg": 99}, "verified": {"ctx": 8192}},
                                 {"point": {"ub": 128, "kv": "q8_0", "tg": 1}, "verified": {"ctx": 8192}},
                                 {"point": {"ub": 256, "kv": "q4_0", "tg": 50}, "verified": {"ctx": 65536}}], "A": []}}
-        self.assertEqual(runtune.long_check_ub(rec, 4096, "q8_0"), (128, {}))
-        self.assertEqual(runtune.long_check_ub(rec, 4096, "q4_0"), (256, {}))
-        self.assertEqual(runtune.long_check_ub({}, 4096, "f16"), (256, {}))
+        self.assertEqual(runtune.long_check_ub(rec, 4096, "q8_0")[:2], (128, {}))
+        self.assertEqual(runtune.long_check_ub(rec, 4096, "q4_0")[:2], (256, {}))
+        # N2: no literal fallback; the build's default, recorded as a fallback, else nothing
+        with mock.patch.object(runtune.probe, "bench_default", return_value="512"):
+            self.assertEqual(runtune.long_check_ub({}, 4096, "f16", "/bin"), (512, {}, "fallback: the build's default -ub"))
+        with mock.patch.object(runtune.probe, "bench_default", return_value=None):
+            self.assertIsNone(runtune.long_check_ub({}, 4096, "f16", "/bin")[0])
+
+
+class TP1aT11Fixes(unittest.TestCase):
+    """The P1a-T11 review findings (B1, S1-S5, nits): compute growth, verified plans, long-check arguments, build coverage,
+    stale RAM budgets, the KLD environment, file YaRN, card-stated maximum contexts. Invented numbers; nothing is loaded."""
+    GIB = 1 << 30
+    MIB = 1 << 20
+    BUD = {"vram_bytes": 8 * GIB, "vram_margin_bytes": GIB // 5, "vram_unaccounted_bytes": GIB // 2, "ram_bytes": None}
+    EXT = {"native_ctx": 262144, "extension": {"type": "yarn", "factor": 4.0, "orig_ctx": 262144}}
+
+    @staticmethod
+    def proj(gpu, host=None):
+        """A memory.project result: gpu/host = (model, context, compute) MiB."""
+        d = {"CUDA0": dict(zip(("model_mib", "context_mib", "compute_mib"), gpu))}
+        if host:
+            d["Host"] = dict(zip(("model_mib", "context_mib", "compute_mib"), host))
+        return {"ok": True, "devices": d, "stderr_tail": ""}
+
+    # ---- B1: compute growth ---------------------------------------------------------------------------------------------
+    def test_b1_compute_slopes_are_fitted_like_the_kv_columns(self):
+        s = kvslope.slopes_from(self.proj((5000, 0, 300), (0, 200, 20)), self.proj((5000, 0, 1700), (0, 1600, 76)), 4096, 32768)
+        self.assertAlmostEqual(s["compute_vram_per_token"], 1400.0 / 28672 * self.MIB, places=3)
+        self.assertAlmostEqual(s["compute_vram_fixed"], (300 - 1400.0 / 28672 * 4096) * self.MIB, places=1)
+        self.assertAlmostEqual(s["compute_ram_per_token"], 56.0 / 28672 * self.MIB, places=3)
+        self.assertEqual(s["compute_vram"], 1700 * self.MIB)          # the old column (largest) is kept
+        flat = kvslope.slopes_from(self.proj((5000, 100, 300)), self.proj((5000, 800, 280)), 4096, 32768)
+        self.assertEqual((flat["compute_vram_per_token"], flat["compute_vram_fixed"]), (0, 300 * self.MIB))   # never negative
+
+    def test_b1_nkvo_option_is_vram_bounded_when_compute_grows(self):
+        o = TLongctxPlan.opt("q8_0", "q8_0", 0, ram_pt=2000, nkvo=True, model_vram=5 * self.GIB)
+        self.assertIsNone(longctx.option_limits(o, self.BUD)["mem"])          # old record: no compute slope, unbounded
+        o2 = dict(o, compute_vram_per_token=6000.0, compute_vram_fixed=300 * self.MIB)
+        lim = longctx.option_limits(o2, self.BUD)
+        self.assertEqual(lim["binding"], "VRAM")
+        want = (longctx.vram_avail(self.BUD) - 5 * self.GIB - 300 * self.MIB) // 6000
+        self.assertLess(want, 262144 * 4)
+        self.assertEqual(lim["vram"], want)
+        r = longctx.plan([o2], self.EXT, {"yarn": "on"}, self.BUD, model="m")
+        self.assertEqual(r["configs"][0]["ctx"], want // 1024 * 1024)
+        self.assertEqual(r["configs"][0]["bound_by"], "VRAM")
+        self.assertTrue(r["configs"][0]["compute_growth"])
+        self.assertFalse(r["warnings"])
+        self.assertIn("compute growth", longctx.plan([o], self.EXT, {"yarn": "on"}, self.BUD, model="m")["warnings"][0])
+
+    def test_b1_kept_configs_are_verified_rebound_or_dropped(self):
+        GIB = self.GIB
+        good = TLongctxPlan.opt("q4_0", "q4_0", 1500, ctx_points=[4096, 32768])
+        fail = TLongctxPlan.opt("f16", "f16", 300, ctx_points=[4096, 32768], bias=True)       # its own Pareto group
+        calls = []
+
+        def verify(o, ctx, flags):
+            calls.append((o["key"], ctx))
+            if o["bias"]:
+                return {"ok": False, "error": "dry run failed: boom"}
+            # the real projection grows twice as fast as the slopes say beyond 32K (an unmodelled buffer)
+            need = 5 * GIB + (1 << 29) + 1500 * ctx + 1500 * max(0, ctx - 32768)
+            return {"ok": True, "vram_bytes": need, "ram_hard_bytes": 0, "model_ram_bytes": 0}
+        r = longctx.plan([good, fail], self.EXT, {"yarn": "on"}, self.BUD, model="m", verify=verify)
+        c = next(c for c in r["configs"] if c["option"] == "q4_0-q4_0")
+        self.assertTrue(c["verified"])
+        self.assertGreater(c["rebound_from"], c["ctx"])
+        self.assertTrue(c["bound_by"].startswith("dry projection (VRAM)"))
+        self.assertGreaterEqual(len(c["verify_log"]), 2)
+        self.assertFalse(c["verify_log"][0]["fits"])
+        self.assertTrue(c["verify_log"][-1]["fits"])
+        self.assertLessEqual(c["verify_log"][-1]["vram_bytes"], longctx.vram_avail(self.BUD))
+        d = next(d for d in r["dropped"] if d["option"] == "f16-f16+bias")
+        self.assertIn("dry projection failed", d["dropped"])
+        self.assertFalse([x for x in r["configs"] if x["option"] == "f16-f16+bias"])
+        self.assertEqual(r["verification"]["unfit"], 1)
+        self.assertGreaterEqual(r["verification"]["rebound"], 1)
+        self.assertEqual(r["verification"]["projections"], len(calls))
+        # never fits: dropped with the reason after the configured tries
+        r2 = longctx.plan([good], self.EXT, {"yarn": "on"}, self.BUD, cfg={"plan_verify_tries": 2}, model="m",
+                          verify=lambda o, ctx, f: {"ok": True, "vram_bytes": 99 * GIB, "ram_hard_bytes": 0})
+        self.assertFalse([x for x in r2["configs"] if x["yarn"]])
+        self.assertTrue(any("does not fit" in x.get("dropped", "") or "covers it" in x.get("dropped", "") for x in r2["dropped"]))
+
+    def test_b1_context_plan_projects_with_the_slope_runs_arguments(self):
+        o = TLongctxPlan.opt
+        rec = {"kv_slopes": {"options": [o("q8_0", "q8_0", 3000)], "base_args": ["-ngl", "99", "-fa", "on", "-ub", "256"]}}
+        seen = []
+
+        def project(bin_dir, path, args):
+            seen.append(list(args))
+            return self.proj((5120, 100, 400), (0, 0, 10))
+        with tempfile.TemporaryDirectory() as w:
+            model = os.path.join(w, "m.gguf")
+            with open(model, "wb") as f:
+                f.write(b"GGUF")
+            binp = os.path.join(w, "bin")
+            os.makedirs(binp)
+            open(os.path.join(binp, "llama-fit-params"), "w").close()
+            rec["kv_slopes"]["bin_dir"] = binp
+            s = TContextPlanIntegration._s(types.SimpleNamespace(PROF=TContextPlanIntegration.PROF), w)
+            with mock.patch.object(flow.common, "cgroup_memory", return_value=None):
+                p = flow.context_plan(s, "m", {"native_ctx": 262144, "arch": "x"}, rec, path=model, project=project)
+                q = flow.context_plan(s, "m", {"native_ctx": 262144, "arch": "x"}, dict(rec, kv_slopes=dict(rec["kv_slopes"], bin_dir=w)),
+                                      path=model, project=project)
+        c = p["configs"][0]
+        self.assertTrue(c["verified"])
+        self.assertEqual((c["ub"], c["base_args"]), (256, ["-ngl", "99", "-fa", "on", "-ub", "256"]))
+        self.assertEqual(seen[0][:6], ["-ngl", "99", "-fa", "on", "-ub", "256"])
+        self.assertEqual(seen[0][-2:], ["-c", str(c["ctx"])])
+        self.assertIn("dry projection", p["verification"]["method"])
+        self.assertIn("max_extrapolated", p)                                   # N10
+        self.assertIsNone(q["configs"][0]["verified"])                          # no llama-fit-params: not verified, says why
+        self.assertIn("no llama-fit-params", q["verification"]["method"])
+
+    def test_b1_long_check_uses_the_plan_ubatch(self):
+        rec = {"stages": {"C": [{"point": {"ub": 512, "kv": "q8_0", "env": {"GGML_X": "1"}}, "verified": {"ctx": 900000}},
+                                {"point": {"ub": 256, "kv": "q8_0", "env": {"GGML_Y": "1"}}, "verified": {"ctx": 8192}}]},
+               "placement": {"args": ["-ngl", "12"]}}
+        c = {"name": "m@long-64k", "ctx": 65536, "kv": "q8_0/q8_0", "flags": ["-ctk", "q8_0", "-ctv", "q8_0"],
+             "base_args": ["-ngl", "99", "-fa", "on", "-ub", "256", "-c", "4096"], "ub": 256}
+        s = types.SimpleNamespace(cfg={}, work="/nonexistent")
+        with mock.patch.object(runtune.probe, "bench_default", return_value="2048"):
+            args, env, why, src = runtune.long_check_args(s, {"path": "/m.gguf"}, rec, c, "/bin", 8)
+            self.assertIsNone(why)
+            self.assertEqual(args[args.index("-ub") + 1], "256")
+            self.assertEqual(args[args.index("-ngl") + 1], "99")
+            self.assertEqual(args[args.index("-b") + 1], "2048")
+            self.assertEqual(args.count("-c"), 1)
+            self.assertEqual(args[args.index("-c") + 1], "65536")
+            self.assertEqual(env, {"GGML_Y": "1"})                       # the tuned point at the planned ubatch
+            self.assertIn("plan", src["ub"])
+            old = dict(c)
+            del old["base_args"], old["ub"]
+            args2, _, _, src2 = runtune.long_check_args(s, {"path": "/m.gguf"}, rec, old, "/bin", 8)
+        self.assertEqual(args2[args2.index("-ub") + 1], "512")                  # an older plan: the record's point
+        self.assertEqual(src2["placement"], "run-tuning record")
+
+    # ---- S1, S2: long-check skips uncompiled pairs and carries a stale RAM budget ---------------------------------------
+    def _lc(self, names=None, stale=False):
+        s = types.SimpleNamespace(cfg={"min_ctx": 600}, state={}, work="/nonexistent", profile=lambda: {})
+        t = {"name": "m", "path": "/m.gguf", "facts": {}}
+        plan = {"configs": [{"name": "m@a", "kv": "q8_0/q8_0", "ctx": 4096, "verified": True},
+                            {"name": "m@b", "kv": "q4_0/f16", "ctx": 4096, "verified": True}],
+                "ram_budget_stale": stale, "ram_budget_warning": "STALE: the cgroup high_bytes differ" if stale else None}
+        ran = []
+
+        def fake_run(*a, **k):
+            ran.append((a[9], k.get("plan_info")))
+            return {"verdict": {}, "n_items": 1, "ram_budget_stale": (k.get("plan_info") or {}).get("ram_budget_stale")}
+        with mock.patch.object(flow, "context_plan", return_value=plan), \
+                mock.patch.object(flow, "build_fa_caps", return_value={"fa_quants": "f16-f16;q8_0-q8_0", "cuda": True}), \
+                mock.patch.object(runtune, "long_check_args", return_value=(["-c", "4096"], {}, None, {"ub": "plan"})), \
+                mock.patch.object(runtune, "run_long_check", side_effect=fake_run):
+            out = runtune.step_long_check(s, [t], bin_dir="/bin", names=names)
+        return out["m"], ran
+
+    def test_s1_uncompiled_pair_is_skipped_unless_named(self):
+        res, ran = self._lc()
+        self.assertEqual(res["m@b"]["skipped"], "needs build coverage")
+        self.assertEqual([n for n, _ in ran], ["m@a"])
+        res, ran = self._lc(names={"m@b"})
+        self.assertEqual([n for n, _ in ran], ["m@b"])
+        self.assertNotIn("skipped", res["m@b"])
+        self.assertEqual(ran[0][1]["coverage"], "needs build coverage")
+
+    def test_s2_stale_ram_budget_reaches_long_check_and_recommend(self):
+        res, ran = self._lc(stale=True)
+        self.assertTrue(res["ram_budget_stale"])
+        self.assertIn("STALE", res["ram_budget_warning"])
+        self.assertTrue(ran[0][1]["ram_budget_stale"] and "STALE" in ran[0][1]["ram_budget_warning"])
+        # run_long_check copies it into the grid and the store event
+        fake = FakeLlamaServer()
+
+        class Srv:
+            def __init__(self, *a, **k):
+                pass
+
+            def __enter__(self):
+                return types.SimpleNamespace(url=fake.url, post=fake.post, alive=fake.alive, wait_exit=fake.wait_exit,
+                                             ready=lambda timeout=0: True, vs=None, port=fake.port)
+
+            def __exit__(self, *a):
+                pass
+        from opt import store
+        try:
+            with tempfile.TemporaryDirectory() as d, mock.patch.object(runtune.bench, "Server", Srv), \
+                    mock.patch.object(store, "event") as ev:
+                g = runtune.run_long_check("/bin", "/m.gguf", ["-c", 1200], {}, dict(TLongCheck.CFG), 1200, 600, 1, None, "m@a",
+                                           os.path.join(d, "g.json"), plan_info={"ram_budget_stale": True, "ram_budget_warning": "STALE x"})
+        finally:
+            fake.close()
+        self.assertTrue(g["ram_budget_stale"])
+        self.assertTrue(ev.call_args[0][5]["ram_budget_stale"])
+        # recommend (non-dry) logs the plan's warnings and records the flag
+        with tempfile.TemporaryDirectory() as w:
+            mp = os.path.join(w, "models.json")
+            with open(mp, "w") as f:
+                json.dump({"bases": {"A/B": {"variants": [{"quant": "Q4", "local": "/m.gguf"}]}}}, f)
+            s = types.SimpleNamespace(cfg={"min_ctx": 600}, state={"models": mp}, work=w, profile=lambda: {}, save=lambda: None,
+                                      ui=types.SimpleNamespace(say=lambda *a: None))
+            plan = {"warnings": ["STALE: the cgroup high_bytes differ"], "ram_budget_stale": True}
+            with mock.patch.object(recommend, "rank_variants", return_value=([{"quant": "Q4", "local": "/m.gguf"}], [])), \
+                    mock.patch.object(recommend, "_context_plan", return_value=plan), \
+                    mock.patch.object(recommend, "build_for_variant", return_value=None), \
+                    mock.patch.object(recommend, "two_device_suggestion", return_value=None), \
+                    mock.patch.object(recommend, "log") as lg:
+                out = recommend.run(s, priorities=["quality"])
+        self.assertTrue(out["bases"]["A/B"]["by_priority"]["quality"]["ram_budget_stale"])
+        self.assertIn("STALE", out["warnings"][0])
+        self.assertIn("STALE", lg.call_args[0][0])
+
+    def test_s2_context_plan_has_top_level_staleness(self):
+        t = TContextPlanIntegration
+        with tempfile.TemporaryDirectory() as w:
+            s = t._s(types.SimpleNamespace(PROF=t.PROF), w)
+            s.state["ram_budget"] = {"budget_bytes": 3 * self.GIB, "at": "T", "cgroup": {"cgroup": "/u", "high_bytes": 1, "max_bytes": 2}}
+            now = {"levels": [{"cgroup": "/u", "high_bytes": 9, "max_bytes": 2, "limit_bytes": 2, "room_bytes": 1}]}
+            with mock.patch.object(flow.common, "cgroup_memory", return_value=now):
+                p = flow.context_plan(s, "m", t.FACTS, t._rec())
+            self.assertTrue(p["ram_budget_stale"])
+            self.assertIn("STALE", p["ram_budget_warning"])
+            self.assertIn(p["ram_budget_warning"], p["warnings"])
+            with mock.patch.object(flow.common, "cgroup_memory", return_value=None):
+                self.assertFalse(flow.context_plan(t._s(types.SimpleNamespace(PROF=t.PROF), w), "m", t.FACTS, t._rec())["ram_budget_stale"])
+
+    # ---- S3: the KLD reference environment and common args ----------------------------------------------------------------
+    def test_s3_kld_runs_get_a_scrubbed_environment(self):
+        with tempfile.TemporaryDirectory() as d:
+            seen = os.path.join(d, "env.txt")
+            binp = os.path.join(d, "bin")
+            os.makedirs(binp)
+            tool = os.path.join(binp, "llama-perplexity")
+            with open(tool, "w") as f:
+                f.write("#!/usr/bin/env python3\nimport sys, os\na = sys.argv[1:]\n"
+                        "open(%r, 'a').write(' '.join(sorted(k for k in os.environ if k.startswith(('LLAMA_', 'GGML_')))) + '\\n')\n"
+                        "if '--kl-divergence' not in a:\n"
+                        "    open(a[a.index('--kl-divergence-base') + 1], 'wb').write(b'x' * 1000)\n"
+                        "    print('saved'); sys.exit(0)\n"
+                        "print(%r)\n" % (seen, kld_sample("0.020000")))
+            os.chmod(tool, 0o755)
+            model, corpus = os.path.join(d, "m.gguf"), os.path.join(d, "c.txt")
+            with open(model, "wb") as f:
+                f.write(b"GGUFfake")
+            with open(corpus, "w") as f:
+                f.write("some corpus text\n" * 50)
+            work = os.path.join(d, "work")
+            os.makedirs(work)
+            old = kld.n_vocab
+            kld.n_vocab = lambda m: 1000
+            try:
+                with mock.patch.dict(os.environ, {"LLAMA_ARG_N_GPU_LAYERS": "9", "GGML_CUDA_X": "1", "LLAMA_EXT_ZERO_COPY": "1"}):
+                    r = kld.measure(work, {"kld_chunks": 2}, binp, model, ["-ctk", "q8_0"], {"GGML_CAND": "1"}, ["-ngl", "0"], corpus, 4)
+            finally:
+                kld.n_vocab = old
+            with open(seen) as f:
+                txt = f.read()
+            lines = txt.split("\n")
+            self.assertTrue(r["ok"], r)
+            self.assertEqual(lines[0], "LLAMA_EXT_MODEL_TUNE")                    # reference: only what the step sets
+            self.assertIn("GGML_CAND", lines[1])                                    # candidate: its own env, nothing inherited
+            self.assertNotIn("LLAMA_ARG_N_GPU_LAYERS", txt)
+            self.assertEqual(r["env_scrubbed"], ["GGML_CUDA_X", "LLAMA_ARG_N_GPU_LAYERS", "LLAMA_EXT_ZERO_COPY"])
+            self.assertEqual(r["env_effective"]["reference"], {"LLAMA_EXT_MODEL_TUNE": "0"})
+            logs = [os.path.join(dp, f) for dp, _, fs in os.walk(work) for f in fs if f.endswith("-reference.log")]
+            self.assertEqual(len(logs), 1)
+            with open(logs[0]) as f:
+                self.assertIn("# effective env", f.read())
+
+    def test_s3_common_args_may_not_change_the_reference(self):
+        ok = ["-np", "1", "-t", "8", "--fit", "on", "-ngl", "99", "-lm", "mmap", "--cpu-moe"]
+        kld.refuse_common_args(ok)
+        for bad in (["-ctk", "q8_0"], ["--cache-type-v=q4_0"], ["--rope-scaling", "yarn"], ["--yarn-orig-ctx", "4096"],
+                    ["--kv-mean-center", "/b.gguf"], ["-lm", "zero-copy"], ["--load-mode=zero-copy"], ["-c", "4096"],
+                    ["-ub", "64"], ["--chunks", "9"]):
+            with self.assertRaises(SystemExit, msg=str(bad)):
+                kld.refuse_common_args(ok + bad)
+        with self.assertRaises(SystemExit):                                     # a flag named in kld_ref_args
+            kld.refuse_common_args(["-fa", "off"], ["-ctk", "f16", "-fa", "on"])
+        with self.assertRaises(SystemExit):
+            kld.measure("/nonexistent", {}, "/nonexistent", "/m.gguf", common_args=["-ctv", "q8_0"])
+
+    def test_n11_corpus_cache_key_is_one_per_build(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "llama-perplexity"), "wb") as f:
+                f.write(b"tool")
+            with mock.patch.object(kld.store, "build_id", return_value={"commit": "ABCDEF0123456"}):
+                self.assertEqual(kld.build_key(d), "abcdef01")
+            with mock.patch.object(kld.store, "build_id", return_value={"commit": "unknown"}):
+                self.assertEqual(kld.build_key(d), kld.sha256_file(os.path.join(d, "llama-perplexity"))[:8])
+            open(os.path.join(d, "llama-kv-mean-center"), "w").close()      # another tool does not change the key
+            with mock.patch.object(kld.store, "build_id", return_value=None):
+                self.assertEqual(kld.build_key(d), kld.sha256_file(os.path.join(d, "llama-perplexity"))[:8])
+
+    # ---- S4: YaRN stated by the file ------------------------------------------------------------------------------------
+    FILE_YARN = {"native_ctx": 262144, "rope_scaling": {"type": "yarn", "factor": 4.0, "original_context_length": 65536}}
+
+    def test_s4_file_yarn_on_and_off_states(self):
+        on = longctx.yarn_args(100000, self.FILE_YARN, {"yarn": "on"})
+        self.assertEqual((on["on"], on["source"], on["flags"], on["scale"]), (True, "file", [], 4.0))
+        off = longctx.yarn_args(100000, self.FILE_YARN, {"yarn": "off"})
+        self.assertEqual((off["on"], off["flags"]), (False, ["--rope-scaling", "none"]))
+        plain = longctx.yarn_args(100000, {"native_ctx": 262144}, {"yarn": "off"})
+        self.assertEqual((plain["on"], plain["flags"]), (False, []))
+        r = longctx.plan([TLongctxPlan.opt("q4_0", "q4_0", 1500)], self.FILE_YARN, {"yarn": ["off", "on"]}, self.BUD, model="m")
+        y = [c for c in r["configs"] if c["yarn"]]
+        n = [c for c in r["configs"] if not c["yarn"]]
+        self.assertTrue(y and n)
+        self.assertTrue(all(c["yarn_source"] == "file" and "--rope-scaling" not in c["flags"] and longctx.YARN_FILE_NOTE in c["notes"]
+                            for c in y))
+        self.assertTrue(all(c["flags"][:2] == ["--rope-scaling", "none"] and longctx.ROPE_OFF_NOTE in c["notes"] for c in n))
+        self.assertTrue(all(c["ctx"] <= 262144 for c in r["configs"]))
+
+    def test_n1_ratio_scale_is_relative_to_orig_ctx(self):
+        f = {"native_ctx": 131072, "extension": {"type": "yarn", "factor": 4.0, "orig_ctx": 65536}}
+        self.assertEqual(longctx.yarn_args(200000, f, {"yarn": "on", "yarn_scale_step": 0.5})["scale"], 3.5)
+
+    # ---- S5: maximum context stated by the card ------------------------------------------------------------------------------
+    def test_s5_stated_max_ctx_is_parsed_generically(self):
+        card = ("- Context Length: 262,144 natively and extensible up to 1,010,000 tokens.\n"
+                "vllm serve X --max-model-len 1000000 --hf-overrides '{\"rope_scaling\": {\"rope_type\": \"yarn\", \"factor\": 4.0}}'\n"
+                "llama-server --context-length 2000000\n")
+        st = models.stated_max_ctx(card, 262144)
+        self.assertEqual(st["max_ctx"], 1000000)
+        self.assertIn("--max-model-len", st["max_ctx_source"])
+        self.assertEqual(sorted(x["ctx"] for x in st["max_ctx_stated"]), [1000000, 1010000])   # the yarn-less line is not read
+        self.assertEqual(models.stated_max_ctx("context window of up to 128K tokens", 32768)["max_ctx"], 131072)
+        self.assertIsNone(models.stated_max_ctx("generates up to 8,192 tokens; extended up to 32k tokens", 32768))
+        self.assertIsNone(models.stated_max_ctx("", 0))
+
+    def test_s5_card_maximum_caps_the_plan(self):
+        ext = {"type": "yarn", "factor": 4.0, "orig_ctx": 262144, "max_ctx": 1000000, "max_ctx_source": "card text"}
+        f = {"native_ctx": 262144, "extension": ext}
+        a = longctx.yarn_args(1000000, f, {"yarn": "on"})
+        self.assertTrue(a["on"])
+        self.assertEqual((a["max_ctx"], a["cap_by"]), (1000000, "the stated maximum context (card text)"))
+        b = longctx.yarn_args(1048576, f, {"yarn": "on"})
+        self.assertFalse(b["on"])
+        self.assertIn("stated maximum context", b["reason"])
+        r = longctx.plan([TLongctxPlan.opt("q4_0", "q4_0", 1000)], f, {"yarn": "on"}, dict(self.BUD, vram_bytes=16 * self.GIB), model="m")
+        self.assertEqual(r["configs"][0]["ctx"], 1000000 // 1024 * 1024)
+        self.assertIn("stated maximum", r["configs"][0]["bound_by"])
+
+    def test_s5_extension_from_card_records_the_maximum(self):
+        class HF:
+            offline = False
+
+            def raw_json(self, *a):
+                return {"max_position_embeddings": 262144}
+        card = ('"rope_scaling": {"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 262144}\n'
+                "Context Length: 262,144 natively and extensible up to 1,000,000 tokens.\n")
+        with tempfile.TemporaryDirectory() as w, mock.patch.object(models, "tree_archs", return_value=set()):
+            an = models.Analyzer(HF(), w)
+            with mock.patch.object(models.Analyzer, "_small_text", return_value=card):
+                e = an.extension_from_card("Q/M")
+            with mock.patch.object(models.Analyzer, "_small_text", return_value=card.splitlines()[0]):
+                e2 = an.extension_from_card("Q/M")
+        self.assertEqual((e["factor"], e["orig_ctx"], e["max_ctx"]), (4.0, 262144, 1000000))
+        self.assertIn("extensible up to", e["max_ctx_source"])
+        self.assertIn("Q/M", e["max_ctx_source"])
+        self.assertNotIn("max_ctx", e2)
+
+    # ---- nits ---------------------------------------------------------------------------------------------------------------
+    def test_n4_unreported_fa_pairs_of_a_cuda_build_are_unknown(self):
+        caps = {"kv_types": ["f16", "q8_0"], "fa_quants": None}
+        self.assertEqual({o["coverage"] for o in longctx.kv_options(dict(caps, cuda=True), {}, {})}, {"unknown"})
+        self.assertEqual({o["coverage"] for o in longctx.kv_options(dict(caps, cuda=False), {}, {})}, {"compiled"})
+        self.assertEqual(longctx.pair_coverage("q8_0", "f16", {"fa_quants": "q8_0-q8_0", "cuda": True}), "needs build coverage")
+        with tempfile.TemporaryDirectory() as d:
+            open(os.path.join(d, "libggml-cuda.so"), "w").close()
+            with mock.patch.object(flow.capabilities, "backend_features", return_value=None):
+                self.assertEqual(flow.build_fa_caps(d)["cuda"], True)
+                self.assertEqual(flow.build_fa_caps(os.path.join(d, "none"))["cuda"], False)
+
+    def test_n2_slope_ubatch_fallback_is_recorded(self):
+        s = types.SimpleNamespace(cfg={"slope_ctx_points": [4096, 32768]}, work="/nonexistent")
+        with mock.patch.object(flow, "build_fa_caps", return_value={"fa_quants": None, "cuda": False}), \
+                mock.patch.object(flow.probe, "bench_default", return_value=None), \
+                mock.patch.object(flow.kvslope, "run", return_value=[]) as kr:
+            r = flow.kv_slopes(s, "/bin", {"kv_types": ["f16"]}, {"path": "/m.gguf"}, {}, ["-ngl", "99"])
+        self.assertIn("fallback", r["ub_source"])
+        self.assertEqual(r["base_args"], ["-ngl", "99", "-fa", "on", "-ub", "512"])
+        self.assertEqual(r["bin_dir"], "/bin")
+        self.assertEqual(kr.call_args[0][2], ["-ngl", "99", "-fa", "on", "-ub", 512])
+
+    def test_n3_template_overhead_uses_the_request_fields(self):
+        tok = retrieval.ServerTokenizer("http://127.0.0.1:1", template_extra={"chat_template_kwargs": {"enable_thinking": False}})
+        sent = []
+
+        def post(route, payload):
+            sent.append((route, payload))
+            return {"prompt": "<s> x </s>"} if route == "/apply-template" else {"tokens": payload["content"].split()}
+        tok.post = post
+        self.assertEqual(tok.template_overhead(), 2)
+        self.assertEqual(sent[0][1]["chat_template_kwargs"], {"enable_thinking": False})
+        with mock.patch.object(retrieval, "ServerTokenizer", wraps=retrieval.ServerTokenizer) as st:
+            TLongCheck().run_grid()
+        kw = st.call_args[1]["template_extra"]
+        self.assertEqual(kw["chat_template_kwargs"], {"enable_thinking": False})
+        self.assertNotIn("cache_prompt", kw)
 
 
 if __name__ == "__main__":
