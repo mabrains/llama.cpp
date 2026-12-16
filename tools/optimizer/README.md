@@ -325,6 +325,25 @@ The tools run through `uvx --offline`, so nothing is downloaded. They must alrea
 empty, the first run needs the user's approval. Set `UV_CACHE_DIR` to the uv cache that holds the tools if it is
 not the default one. The script writes no files.
 
+## Push gate runner (`tests/run_gate.py`)
+
+Steps 1-4 of the push gate as one unattended command (unit tests, `check_ext_off.py`, `lint.sh`, `test-backend-ops`
+per op on the ON build, `hook-test` and `check-load`). It writes `gate.json` and one log per check next to it and exits
+0 only when every check passed:
+
+```sh
+python3 -I tools/optimizer/tests/run_gate.py --on ON_BUILD --off OFF_BUILD --base REV --ops OP,OP \
+    --targets-args FILE --work-dir SESSION --out gate.json [--config FILE] [--ignore-load]
+```
+
+- `--config FILE` is passed as `optimize.py`'s global `--config` to `hook-test` and `check-load`, so a gate run can use a
+  config with the machine's own paths.
+- `--ignore-load` is passed as `optimize.py`'s global `--ignore-load` to the same two steps. They otherwise wait for a
+  quiet machine and fail when it stays busy. A run that used it is tagged `"ignore_load": true` in `gate.json` and in
+  both step records, so it is visibly not a quiet-machine run. `--config` is recorded as `"config"`.
+
+Without either option the behaviour is unchanged. The script never builds, installs, pushes or deletes anything.
+
 ## Files
 
 | Path | What |

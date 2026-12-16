@@ -2,6 +2,7 @@
 """Steps 1-4 of the push gate as one unattended command that writes gate.json.
 
   run_gate.py --on ON_BUILD --off OFF_BUILD --base REV --ops OP,OP --targets-args FILE --out gate.json [--skip-build]
+              [--config FILE] [--ignore-load]
 
 Checks, each a subprocess with its own log next to gate.json (the log path is in the record):
   unit tests, check_ext_off.py (against the OFF build), lint.sh --base REV, test-backend-ops (correctness mode,
@@ -15,8 +16,13 @@ check-load. They run in --work-dir, which must be an existing optimizer session 
 compares what the hook matched with the session's tune table, so a fresh work dir (--fresh-work-dir, only for a
 smoke run of this script) cannot prove the hook. hook-test and check-load exit 0 whatever happens, so they are judged
 from hook_test.json and load_check.json (at least one model checked; every model ok).
+--config FILE is passed as optimize.py's global --config to hook-test and check-load (the optimizer's JSON config, e.g.
+with this machine's paths). --ignore-load is passed as optimize.py's global --ignore-load to those two steps (they
+otherwise wait for a quiet machine and fail when it stays busy); a run that used it is tagged "ignore_load": true in
+gate.json and in the two steps' records, so it is visibly not a quiet-machine run.
 Each check runs in its own process group; on a timeout or Ctrl-C the whole group is killed (llama-server too).
-gate.json: {"on", "off", "base", "checks": [{"name", "ok", "log", "summary"}], "all_ok", "at"}
+gate.json: {"on", "off", "base", "checks": [{"name", "ok", "log", "summary"[, "ignore_load"]}], "all_ok", "at"
+            [, "config", "ignore_load"]}
 """
 import argparse
 import datetime
@@ -300,12 +306,19 @@ def run_gate(a):
     load_json = os.path.join(work, "load_check.json")
     if targets is not None and "--target" not in targets:
         targets, terr = None, "targets file holds no --target argument"
+    config = getattr(a, "config", None)
+    ignore_load = bool(getattr(a, "ignore_load", False))
+    # optimize.py's global options come before the subcommand
+    global_opts = (["--config", os.path.abspath(config)] if config else []) + (["--ignore-load"] if ignore_load else [])
     for sub in ("hook-test", "check-load"):
         name = "optimize.py " + sub
         if targets is None:
-            checks.append(failed(name, log(name), terr))
+            rec = failed(name, log(name), terr)
+            if ignore_load:
+                rec["ignore_load"] = True
+            checks.append(rec)
             continue
-        argv = py + [opt, "--work-dir", work, sub, "--bin-dir", on_bin]
+        argv = py + [opt] + global_opts + ["--work-dir", work, sub, "--bin-dir", on_bin]
         if sub == "hook-test":
             try:
                 os.remove(hook_json)  # a stale result must not be judged
@@ -315,9 +328,16 @@ def run_gate(a):
         else:
             argv += ["--tag", tag]
             judge = lambda rc, o: judge_load(rc, o, load_json, tag)  # noqa: E731
-        checks.append(record(name, argv + targets, log(name), judge, cwd=ROOT, timeout=a.timeout))
+        rec = record(name, argv + targets, log(name), judge, cwd=ROOT, timeout=a.timeout)
+        if ignore_load:
+            rec["ignore_load"] = True
+        checks.append(rec)
     res = {"on": a.on, "off": a.off, "base": a.base, "checks": checks, "all_ok": all(c["ok"] for c in checks),
            "at": datetime.datetime.now().astimezone().isoformat(timespec="seconds")}
+    if config:
+        res["config"] = os.path.abspath(config)
+    if ignore_load:
+        res["ignore_load"] = True
     os.makedirs(os.path.dirname(out), exist_ok=True)
     with open(out, "w", encoding="utf-8") as f:
         json.dump(res, f, indent=2)
@@ -337,6 +357,9 @@ def main(argv=None):
     p.add_argument("--work-dir", help="an existing optimizer session (session.json present) for hook-test/check-load")
     p.add_argument("--fresh-work-dir", action="store_true",
                    help="use gate_work/ next to --out instead: a fresh session has no tune table, so it cannot prove the hook")
+    p.add_argument("--config", help="optimizer JSON config, passed as optimize.py's global --config to hook-test and check-load")
+    p.add_argument("--ignore-load", action="store_true",
+                   help="pass optimize.py's global --ignore-load to hook-test and check-load (busy machine); recorded in gate.json")
     p.add_argument("--timeout", type=int, default=7200, help="seconds allowed per check (default 7200)")
     a = p.parse_args(argv)
     if not [x for x in a.ops.split(",") if x.strip()]:

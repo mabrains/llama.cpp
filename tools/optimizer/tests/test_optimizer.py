@@ -1203,11 +1203,15 @@ class TRunGate(unittest.TestCase):
 
         return P
 
-    def run_gate(self, **kw):
+    def run_gate(self, config=None, ignore_load=None, **kw):
         from unittest import mock
         args = self.rg.argparse.Namespace(on=os.path.join(self.tmp, "on"), off=os.path.join(self.tmp, "off"), base="B",
                                           ops="RMS_NORM,MUL", targets_args=self.targets, out=self.out, skip_build=False,
                                           work_dir=self.work, timeout=5)
+        if config is not None:
+            args.config = config
+        if ignore_load is not None:
+            args.ignore_load = ignore_load
         with mock.patch("subprocess.Popen", self.fake(**kw)), mock.patch("os.killpg"):
             return self.rg.run_gate(args)
 
@@ -1226,6 +1230,52 @@ class TRunGate(unittest.TestCase):
         self.assertTrue(all(os.path.exists(c["log"]) and c["ok"] for c in on_disk["checks"]))
         hook = [c for c in self.calls if "hook-test" in c][0]
         self.assertIn("b=/m/b c.gguf", hook)
+
+    def optimize_calls(self):
+        return [c for c in self.calls if "optimize.py" in " ".join(c)]
+
+    def test_default_has_no_config_or_ignore_load(self):
+        res = self.run_gate()
+        for c in self.optimize_calls():
+            self.assertNotIn("--config", c)
+            self.assertNotIn("--ignore-load", c)
+        self.assertNotIn("config", res)
+        self.assertNotIn("ignore_load", res)
+        self.assertTrue(all("ignore_load" not in c for c in res["checks"]))
+
+    def test_config_is_passed_to_every_optimize_call(self):
+        cfg = os.path.join(self.tmp, "cfg.json")
+        res = self.run_gate(config=cfg)
+        calls = self.optimize_calls()
+        self.assertEqual(len(calls), 2)
+        for c in calls:
+            self.assertEqual(c[c.index("--config") + 1], cfg)
+            # a global option: before the subcommand
+            self.assertLess(c.index("--config"), min(c.index(s) for s in ("hook-test", "check-load") if s in c))
+            self.assertNotIn("--ignore-load", c)
+        self.assertEqual(res["config"], cfg)
+        with open(self.out) as f:
+            self.assertEqual(json.load(f)["config"], cfg)
+
+    def test_ignore_load_is_passed_and_recorded(self):
+        res = self.run_gate(ignore_load=True)
+        calls = self.optimize_calls()
+        self.assertEqual(len(calls), 2)
+        for c in calls:
+            self.assertIn("--ignore-load", c)
+            self.assertLess(c.index("--ignore-load"), min(c.index(s) for s in ("hook-test", "check-load") if s in c))
+        self.assertTrue(res["ignore_load"])
+        with open(self.out) as f:
+            on_disk = json.load(f)
+        self.assertTrue(on_disk["ignore_load"])
+        tagged = sorted(c["name"] for c in on_disk["checks"] if c.get("ignore_load"))
+        self.assertEqual(tagged, ["optimize.py check-load", "optimize.py hook-test"])
+
+    def test_ignore_load_tags_the_steps_even_without_targets(self):
+        self.set_targets("--no-target\n")
+        res = self.run_gate(ignore_load=True)
+        self.assertTrue(self.check(res, "optimize.py hook-test")["ignore_load"])
+        self.assertEqual(self.optimize_calls(), [])
 
     def test_failing_op_flips_all_ok(self):
         res = self.run_gate(bad="-o MUL")
