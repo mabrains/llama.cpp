@@ -11,6 +11,10 @@ Placement, first that works:
   2. fit: llama.cpp's own --fit at the same context (it counts the draft model, the MTP context and the projector,
      and keeps layers on the CPU to make room);
   3. for a projector only: the projector on the CPU (--no-mmproj-offload), with llama.cpp's fit.
+A mixture-of-experts model (read from its GGUF) gets these fallbacks after the fit rungs and before the CPU-only one:
+  --cpu-moe (experts on the CPU, the rest on the GPU, --fit off); --cpu-moe --no-op-offload; then --n-cpu-moe N with
+  N bisected between 1 and the layer count (the fewest CPU layers that load, at most ceil(log2(layers))+1 loads);
+  a drafter file goes through the same rungs with the drafter on the GPU, then on the CPU.
 Every request goes to the measurement store (as llama-server runs); the verdicts go to <work>/load_check.json.
 """
 import json
@@ -49,6 +53,57 @@ def _cause(log_tail):
         if hit:
             return hit[-300:]
     return lines[-1][-300:] if lines else ""
+
+
+BUFFER_RE = re.compile(r"(\S+)\s+(\w+) buffer size\s*=\s*([\d.]+) MiB")
+
+
+def parse_buffers(text):
+    """[(device, kind, MiB)] from llama.cpp's '<DEV> <kind> buffer size = X MiB' lines (model, KV, RS, compute, output)."""
+    return [(m.group(1), m.group(2), float(m.group(3))) for m in BUFFER_RE.finditer(text or "")]
+
+
+def _buffers(logp):
+    try:
+        return parse_buffers(open(logp, errors="replace").read())
+    except OSError:
+        return []
+
+
+def bisect_ncmoe(n_layers, loads):
+    """Fewest CPU expert layers N in [1, n_layers] for which loads(N) is true, assuming more CPU layers never hurt.
+    Returns (N or None, probes in order); at most ceil(log2(n_layers)) + 1 probes (each N is probed once)."""
+    seen = {}
+
+    def probe(n):
+        if n not in seen:
+            seen[n] = bool(loads(n))
+        return seen[n]
+    lo, hi, best = 1, max(1, int(n_layers)), None
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if probe(mid):
+            hi, best = mid, mid
+        else:
+            lo = mid + 1
+    if best != lo and probe(lo):
+        best = lo
+    return best, list(seen)
+
+
+def moe_places(base, env, post=(), label="", n_layers=0, with_bisect=True):
+    """The MoE placement rungs on top of the fit arguments `base`: experts on the CPU with --fit off, the same without
+    op offload, then the --n-cpu-moe bisection (a 5th element {"bisect": layers}, run by check_model)."""
+    off = list(base)
+    if "--fit" in off:
+        off[off.index("--fit") + 1] = "off"
+    off += ["-ngl", "999"]
+    out = [(off + ["--cpu-moe"], env, "experts on the CPU (--cpu-moe, --fit off)%s" % label, list(post)),
+           (off + ["--cpu-moe", "--no-op-offload"], env, "experts on the CPU, no op offload (--cpu-moe --no-op-offload)%s" % label, list(post))]
+    if with_bisect and n_layers > 1:
+        out.append((off + ["--no-op-offload"], env, "fewest CPU expert layers that load (--n-cpu-moe N, bisected)%s" % label, list(post),
+                    {"bisect": int(n_layers)}))
+    return out
 
 
 def _placement_matters(r):
@@ -169,8 +224,11 @@ def check_model(s, t, bin_dir, caps, prof, lp, out_dir, run_env=None, run_args=N
     fit_low = (fit[0] + ["-ub", ub_low], fit[1], "fit at ubatch %s (the smallest of the ladder)" % ub_low)
     # works-or-not last resort: nothing offloaded to the GPU (the drafter follows --device)
     cpu_all = (fit_low[0], fit[1], "everything on the CPU (no GPU offload)", ["-dev", "none"])
+    from .modelinfo import is_moe
+    moe = is_moe(f)
+    n_lay = int(f.get("n_main") or f.get("n_layer") or 0)
     checks = [("target", os.path.basename(t["path"]), [], [{"id": "text", "messages": tp["messages"], "n_predict": tp["n_predict"]}],
-               [planned, fit, fit_low, cpu_all])]
+               [planned, fit, fit_low] + (moe_places(fit[0], fit[1], n_layers=n_lay) if moe else []) + [cpu_all])]
     dprompts = [{"id": q["id"], "messages": q["messages"], "n_predict": dp["n_predict"]} for q in dp["prompts"]]
     fit_default = fit_target_default(bin_dir)
     for d in (feats.get("drafting") or {}).get("drafters", []):
@@ -187,6 +245,12 @@ def check_model(s, t, bin_dir, caps, prof, lp, out_dir, run_env=None, run_args=N
                                "fit with the drafter's %d MiB added to the %d MiB margin" % (mib, fit_default)))
             places.append((fit[0], fit[1], "fit, drafter on the CPU", ["-ngld", "0"]))
             places.append((fit_low[0], fit[1], "fit at ubatch %s, drafter on the CPU" % ub_low, ["-ngld", "0"]))
+        if moe:
+            if d.get("model"):
+                places += moe_places(fit[0], fit[1], label=", drafter on the GPU", n_layers=n_lay)
+                places += moe_places(fit[0], fit[1], ["-ngld", "0"], ", drafter on the CPU", n_lay, with_bisect=False)
+            else:
+                places += moe_places(fit[0], fit[1], n_layers=n_lay)
         places.append(cpu_all)
         checks.append(("drafter", "%s %s (n-max %d: %s)" % (d["kind"], os.path.basename(d.get("model") or "") or "(in the model file)", n, n_src),
                        extra, dprompts, places))
@@ -212,34 +276,62 @@ def check_model(s, t, bin_dir, caps, prof, lp, out_dir, run_env=None, run_args=N
             continue
         attempts = []
         ok = False
-        for i, pl in enumerate(p for p in placements if p):
-            args, env, how = pl[:3]
-            post = list(pl[3]) if len(pl) > 3 else []
-            tag = "%s%s_%s_%d" % (prefix, check, re.sub(r"[^A-Za-z0-9]+", "_", what)[:40], i)
+        count = [0]
+
+        def attempt(args, env, how, post, n_cpu_moe=None):
+            tag = "%s%s_%s_%d" % (prefix, check, re.sub(r"[^A-Za-z0-9]+", "_", what)[:40], count[0])
+            count[0] += 1
             logp = os.path.join(out_dir, "%s_%s.log" % (t["name"], tag))
             quiet.wait_quiet(s.ui, ignore_load=s.cfg.get("ignore_load"), max_wait_s=s.cfg.get("max_wait_s", 1800))
             # log level 4 (trace): llama.cpp's "offloaded N/M layers" and the loaders' INFO lines go to the log
             lv = [] if "-lv" in args else ["-lv", "4"]
+            full = list(args) + list(extra) + post + list(run_args or []) + lv
             # a stored run with the same build, files, arguments and environment is reused (failures included: an
             # out-of-memory placement fails again on the same build); config remeasure runs everything again
-            r = runtune.server_run(bin_dir, t["path"], list(args) + list(extra) + post + list(run_args or []) + lv, dict(env, **(run_env or {})), prompts, port, logp,
+            r = runtune.server_run(bin_dir, t["path"], full, dict(env, **(run_env or {})), prompts, port, logp,
                                    prompts[0]["n_predict"], load_sensitive=False)
             if r.get("reused"):
                 logp = r.get("log_path") or logp
             ok, err = _verdict(check, r, prompts[0], tp.get("expect"))
             x = (r.get("results") or [{}])[0] if r.get("results") else {}
             acc = _acceptance(logp, prompts) if check == "drafter" else None
-            attempts.append({"placement": how, "ok": ok, "error": err, "gpu_layers": _offload(logp), "log": logp, "acceptance": acc,
-                             "mean_len": round(sum(a["mean_len"] for a in acc) / len(acc), 2) if acc else None,
-                             "reply": ((x.get("content") or "") or (x.get("reasoning") or ""))[-240:] or None,
-                             "draft_n": x.get("draft_n"), "draft_accepted": x.get("draft_accepted"), "store_ids": r.get("store_ids")})
+            a = {"placement": how, "ok": ok, "error": err, "gpu_layers": _offload(logp), "log": logp, "acceptance": acc,
+                 "mean_len": round(sum(q["mean_len"] for q in acc) / len(acc), 2) if acc else None,
+                 "reply": ((x.get("content") or "") or (x.get("reasoning") or ""))[-240:] or None,
+                 "draft_n": x.get("draft_n"), "draft_accepted": x.get("draft_accepted"), "store_ids": r.get("store_ids"),
+                 "flags": [str(v) for v in args + list(extra) + post], "buffers": _buffers(logp)}
+            if n_cpu_moe is not None:
+                a["n_cpu_moe"] = n_cpu_moe
+            attempts.append(a)
             log("load-check %s %s %s [%s]: %s" % (t["name"], check, what, how.split(":")[0], "ok" if ok else err))
+            return r, ok
+
+        for pl in (p for p in placements if p):
+            args, env, how = pl[:3]
+            post = list(pl[3]) if len(pl) > 3 else []
+            if len(pl) > 4 and pl[4].get("bisect"):
+                stop = []
+
+                def loads(n):
+                    r, o = attempt(args + ["--n-cpu-moe", str(n)], env, "%s N=%d" % (how, n), post, n)
+                    if r.get("failure") and not _placement_matters(r):
+                        stop.append(1)
+                        return False
+                    return o
+                best, _ = bisect_ncmoe(pl[4]["bisect"], lambda n: loads(n) if not stop else False)
+                ok = best is not None
+                if ok or stop:
+                    break
+                continue
+            r, ok = attempt(args, env, how, post)
             if ok or (r.get("failure") and not _placement_matters(r)):
                 break
+        okay = [a for a in attempts if a["ok"]]
+        best_a = min(okay, key=lambda a: a.get("n_cpu_moe") or 10 ** 9) if okay else None
         res.append({"check": check, "what": what, "ok": ok, "attempts": attempts,
-                    "placement": next((a["placement"] for a in attempts if a["ok"]), None),
-                    "mean_len": next((a.get("mean_len") for a in attempts if a["ok"]), None),
-                    "note": next((a.get("error") for a in attempts if a["ok"]), None),
+                    "placement": best_a["placement"] if best_a else None,
+                    "mean_len": best_a.get("mean_len") if best_a else None,
+                    "note": best_a.get("error") if best_a else None,
                     "error": None if ok else (attempts[-1]["error"] if attempts else "no placement to try")})
     return {"path": t["path"], "ctx": ctx, "checks": res, "ok": all(c["ok"] for c in res)}
 

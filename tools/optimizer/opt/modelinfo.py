@@ -148,6 +148,14 @@ def summarize_tensors(tensors, n_main):
                 layer_bytes=[layer_bytes[i] for i in range(n_main)])
 
 
+def is_moe(facts, tensors=None):
+    """True for a mixture-of-experts model, from the GGUF only: an expert count above 0, routed parameters in the tensor
+    summary, or (when the tensor list is given) tensors named like `blk.N.ffn_{up,gate,down,gate_up}_exps.weight`."""
+    if (facts.get("n_expert") or 0) > 0 or ((facts.get("params") or {}).get("routed") or 0) > 0:
+        return True
+    return any(re.search(r"\.ffn_(up|gate|down|gate_up)_exps\.", t[0] if isinstance(t, (list, tuple)) else str(t)) for t in tensors or [])
+
+
 def facts_from_header(h):
     """The model and quant facts the estimator needs, from one (merged) GGUF header."""
     kv = h["kv"]

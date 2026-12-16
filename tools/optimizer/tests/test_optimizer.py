@@ -443,6 +443,103 @@ class TLoadCheck(unittest.TestCase):
         self.assertTrue(loadcheck._placement_matters({"failure": "exited rc=1", "log_tail": "cudaMalloc failed: out of memory"}))
 
 
+class TLoadCheckMoe(unittest.TestCase):
+    LOG = ("0.00.615.922 I load_tensors:   CPU_Mapped model buffer size =   265.23 MiB\n"
+           "0.01.217.373 I llama_kv_cache:      CUDA0 KV buffer size =  1024.00 MiB\n"
+           "0.34.964.517 I sched_reserve:      CUDA0 compute buffer size =   184.69 MiB\n"
+           "0.34.964.524 I sched_reserve:  CUDA_Host compute buffer size =    60.02 MiB\n")
+
+    def test_is_moe_from_gguf_only(self):
+        from opt.modelinfo import is_moe
+        self.assertTrue(is_moe({"n_expert": 128}))
+        self.assertTrue(is_moe({"n_expert": None, "params": {"routed": 5}}))
+        self.assertTrue(is_moe({}, [["blk.3.ffn_down_exps.weight", [1], 0, 0, 4]]))
+        self.assertFalse(is_moe({"n_expert": 0, "params": {"routed": 0}}, [["blk.3.ffn_down.weight", [1], 0, 0, 4]]))
+        self.assertFalse(is_moe({}))
+
+    def test_parse_buffers(self):
+        from opt import loadcheck
+        b = loadcheck.parse_buffers(self.LOG)
+        self.assertEqual(b[0], ("CPU_Mapped", "model", 265.23))
+        self.assertEqual(b[1], ("CUDA0", "KV", 1024.0))
+        self.assertEqual([x for x in b if x[1] == "compute"], [("CUDA0", "compute", 184.69), ("CUDA_Host", "compute", 60.02)])
+        self.assertEqual(loadcheck.parse_buffers(""), [])
+
+    def test_bisection_converges_and_is_bounded(self):
+        import math
+        from opt import loadcheck
+        for n_layers, first in ((40, 7), (40, 1), (40, 40), (9, 5), (1, 1), (2, 2)):
+            best, probes = loadcheck.bisect_ncmoe(n_layers, lambda n, first=first: n >= first)
+            self.assertEqual(best, first, (n_layers, first))
+            self.assertLessEqual(len(probes), math.ceil(math.log2(n_layers)) + 1 if n_layers > 1 else 1)
+        best, probes = loadcheck.bisect_ncmoe(40, lambda n: False)
+        self.assertIsNone(best)
+        self.assertLessEqual(len(probes), math.ceil(math.log2(40)) + 1)
+
+    def _run(self, facts, loads_from):
+        from unittest import mock
+        from opt import loadcheck, runtune, quiet, flow
+        calls = []
+
+        def fake_run(bin_dir, path, argv, env, prompts, port, logp, n, load_sensitive=False):
+            calls.append(list(argv))
+            if "-dev" in argv:
+                ok = True
+            elif "--cpu-moe" in argv:
+                ok = False
+            elif "--n-cpu-moe" in argv:
+                ok = int(argv[argv.index("--n-cpu-moe") + 1]) >= loads_from
+            else:
+                ok = False
+            if ok:
+                return {"results": [{"content": "391", "predicted_n": 3}], "failure": None}
+            return {"results": [], "failure": "oom", "log_tail": "cudaMalloc failed: out of memory"}
+
+        class S:
+            cfg = {"min_ctx": 4096}
+            state = {}
+            work = "/nonexistent-work"
+            ui = None
+        lp = {"text": {"messages": [], "n_predict": 4, "expect": "391"}, "draft": {"prompts": [], "n_predict": 4},
+              "image": {"text": "x", "n_predict": 4}}
+        t = {"name": "m", "path": "/nonexistent/m.gguf", "facts": facts}
+        with mock.patch.object(runtune, "server_run", fake_run), mock.patch.object(quiet, "wait_quiet"), \
+                mock.patch.object(flow, "model_extras", return_value=([], [])), mock.patch.object(flow, "chat_template", return_value=""), \
+                mock.patch.object(flow, "spec_default_nmax", return_value=None), mock.patch.object(loadcheck, "fit_target_default", return_value=None), \
+                mock.patch.object(loadcheck.features, "detect_all", return_value={}), mock.patch.object(loadcheck.probe, "threads_rule", return_value=(4, "")), \
+                mock.patch.object(loadcheck.config, "min_ctx", return_value=4096), mock.patch.object(loadcheck, "_acceptance", return_value=None):
+            return loadcheck.check_model(S(), t, "/nonexistent/bin", {}, {}, lp, "/nonexistent-out", None, None), calls
+
+    def test_rung_order_moe_vs_dense(self):
+        r, calls = self._run({"n_expert": 64, "n_main": 40, "n_layer": 41}, 7)
+        c = r["checks"][0]
+        self.assertTrue(c["ok"])
+        how = [a["placement"] for a in c["attempts"]]
+        self.assertTrue(how[0].startswith("fit:"))  # no tuned point: planned is absent
+        i_low = next(i for i, h in enumerate(how) if h.startswith("fit at ubatch"))
+        self.assertIn("--cpu-moe, --fit off", how[i_low + 1])
+        self.assertIn("--no-op-offload", how[i_low + 2])
+        self.assertIn("--n-cpu-moe", how[i_low + 3])
+        self.assertEqual(c["attempts"][i_low + 1]["flags"][c["attempts"][i_low + 1]["flags"].index("--fit") + 1], "off")
+        # bisection found 7 as the fewest CPU layers; the CPU-only rung was never needed
+        self.assertTrue(c["placement"].endswith("N=7"))
+        self.assertFalse(any("-dev" in x for x in calls))
+        n = [int(x[x.index("--n-cpu-moe") + 1]) for x in calls if "--n-cpu-moe" in x]
+        self.assertLessEqual(len(n), 7)
+        self.assertEqual(min(x for x in n if x >= 7), 7)
+        self.assertTrue(c["attempts"][-1]["flags"].count("--n-cpu-moe") == 1)
+        d, calls = self._run({"n_expert": 0, "n_main": 40}, 7)
+        self.assertEqual([a["placement"].split(":")[0] for a in d["checks"][0]["attempts"]][-1], "everything on the CPU (no GPU offload)")
+        self.assertFalse(any(("--cpu-moe" in x or "--n-cpu-moe" in x) for x in calls))
+
+    def test_cpu_only_stays_last_when_nothing_loads(self):
+        r, calls = self._run({"n_expert": 64, "n_main": 40}, 10 ** 6)
+        c = r["checks"][0]
+        self.assertTrue(c["ok"])
+        self.assertEqual(c["attempts"][-1]["placement"], "everything on the CPU (no GPU offload)")
+        self.assertTrue(any("--n-cpu-moe" in x for x in calls))
+
+
 class TSplitMoe(unittest.TestCase):
     """Split GGUFs and MoE placement in the models step (no GPU, no network)."""
 

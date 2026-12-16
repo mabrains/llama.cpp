@@ -107,7 +107,13 @@ tuned settings). Run it before deleting old build folders, so new builds stay co
 sane reply, that every drafter the build supports for it attaches and accepts at least one draft, and that every
 projector next to it answers an image prompt (`--run-arg X`, repeatable, adds one llama-server argument to every run, verbatim after the model arguments; `--tools`, `--ui-mcp-proxy`, `--agent`, MCP options and `--connect` are refused with exit 2) (prompts: `prompts/load_check.json`). It tries the tuned point on the GPU
 first, then llama.cpp's own `--fit` at the same context (which counts the drafter, the MTP context and the projector,
-and keeps layers on the CPU to make room), then for a projector the CPU placement. A loader error is reported once
+and keeps layers on the CPU to make room), then for a projector the CPU placement. A mixture-of-experts model (read from its GGUF header: expert count, routed tensors) gets
+three more rungs after the fit ones and before the CPU-only last resort: `--cpu-moe` with `--fit off` (experts on the
+CPU, the rest on the GPU), `--cpu-moe --no-op-offload`, and `--n-cpu-moe N` (with `--no-op-offload`) with N bisected
+between 1 and the layer count (the fewest CPU expert layers that load, at most `ceil(log2(layers))+1` loads). A drafter
+file runs the same rungs with the drafter on the GPU, then `--cpu-moe` rungs with it on the CPU (`-ngld 0`). Every
+attempt records its flags and the parsed `<device> <kind> buffer size` lines (model, KV, compute, ...) in the verdict
+and the store. A loader error is reported once
 (another placement cannot fix it), with the log line that names the cause. Verdicts: `<work>/load_check.json` and the
 store.
 
