@@ -1557,8 +1557,11 @@ def step_recommend(s, dry=False, targets=None, plan_out=None):
     return recommend.run(s, targets=targets)
 
 
-def step_all(s):
-    raise SystemExit("run the steps in order: detect, models, build-options, build-variants, tune-build, tune-run, presets, router-test")
+def step_all(s, targets=None, bin_dir=None):
+    """`all`: tune-run, kv-bias, stage Q (KLD), stage L (long check), presets and a summary (opt.pipeline). The steps before it
+    (detect, models, build-options, build-variants, tune-build, build-union) are run one by one; they need no targets."""
+    from . import pipeline
+    return pipeline.run(s, targets or [], bin_dir=bin_dir)
 
 
 # ------------------------------------------------------------------------------------------------ layer B hook test

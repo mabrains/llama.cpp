@@ -26,6 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from opt import common, config, quiet, steps  # noqa: E402
 from opt.hf import HFError  # noqa: E402
+from opt import pipeline as pipeline_mod  # noqa: E402
 
 
 def main():
@@ -129,12 +130,15 @@ def main():
     lc.add_argument("--run-arg", action="append", default=[], help="one extra llama-server argument (repeatable; use --run-arg=-x for a value that "
                     "starts with '-'); --tools, --ui-mcp-proxy, --agent, MCP options and --connect are refused (exit 2)")
     lc.add_argument("--port", type=int, help="server port (config server_port)")
-    sub.add_parser("all", help="the whole flow")
+    al = sub.add_parser("all", help="tune-run, kv-bias, KLD (stage Q), long check (stage L), presets and a summary; every step can be skipped "
+                        "(config all_skip); --dry only reports what each step would run")
+    al.add_argument("--dry", action="store_true", help="report only: nothing is loaded or timed (config all_dry)")
+    al.add_argument("--bin-dir", help="build bin directory (default: the union build)")
     tr.add_argument("--dry-only", action="store_true", help="only the placement fit and the KV slopes of stage C (llama-fit-params projections): "
                     "no llama-server or llama-bench run; needs --stages C; merges placement, kv_slopes and kv_slopes_dry into an existing record")
     for p in (rt, ht, tr):
         p.add_argument("--bin-dir", help="build bin directory to test (default: the union build)")
-    for p in (bo, tb, tr, pr, rt, rc, vp, ht, vb, sh, cl, kb, lc):
+    for p in (bo, tb, tr, pr, rt, rc, vp, ht, vb, sh, cl, kb, lc, al):
         p.add_argument("--target", action="append", default=[], help="name=path of a local model (repeatable)")
         p.add_argument("--with-phantoms", action="store_true", help="add the phantom targets of the recommended variants")
     args = ap.parse_args()
@@ -361,7 +365,16 @@ def _run(cmd, s, args, targets):
     elif cmd == "validate-phantom":
         flow.step_validate_phantom(s, targets)
     elif cmd == "all":
-        flow.step_all(s)
+        if args.dry:
+            s.cfg["all_dry"] = True
+        try:
+            flow.step_all(s, targets, getattr(args, "bin_dir", None))
+        except pipeline_mod.StaleBudget as e:
+            print(e, file=sys.stderr)
+            sys.exit(2)
+        except flow.BuildMissing as e:
+            print("all: %s" % e, file=sys.stderr)
+            sys.exit(2)
 
 
 if __name__ == "__main__":

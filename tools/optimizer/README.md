@@ -469,6 +469,15 @@ dropped (same YaRN state and bias flag, at least the context and KV bits, no ext
 performance hold lasts, and `flow.pareto_merge` cannot be reused here because it needs measured decode speed. A request in
 `budgets["requests"]` that no configuration holds is listed in `infeasible_requests` with the nearest feasible context and its bound.
 
+`all` runs `tune-run`, `kv-bias`, stage Q (the short-context KLD of every lossy option of the plan, `kld`), stage L (`long-check`) and
+`presets`, then writes `all_summary.json` and `all_summary.md` (planned and confirmed context, KLD cost and noise verdict, retrieval
+verdict per configuration; no speeds). Each step is skipped by config `all_skip` (names `tune-run`, `kv-bias`, `kld`, `long-check`,
+`presets`) or by answering no. Interactively it asks once for the KLD budget (D2, `kld_budget`: options above it are listed under
+"other options" with their cost), the multi-needle share of the retrieval rule (D1, `retrieval_multi_min`) and the long-check time
+budget (D5, `retrieval_budget_s`, with an estimate when an earlier grid measured a prefill rate); in batch these come from config.
+A stale RAM budget (the plan's top-level `ram_budget_stale`) is shown; interactively it is asked (default no), in batch it is refused
+(exit 2, with the message) unless `all_stale_budget_ok` is true. `all --dry` (config `all_dry`) loads nothing and reports only.
+
 ## Hugging Face
 
 Official API and resolver URLs only, one request at a time with a minimum gap, cached responses, back-off on HTTP 429

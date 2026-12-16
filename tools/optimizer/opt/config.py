@@ -126,6 +126,11 @@ DEFAULTS = {
     "retrieval_multi_n": 4,       # needles of multikey, values of multivalue
     "retrieval_pass": "strict",   # per length: all single-needle depths pass and >= retrieval_multi_min of the multi items
     "retrieval_multi_min": 0.9,
+    "kld_budget": None,           # all: a lossy option whose mean KLD is above this moves to "other options" (null = cost shown only)
+    "all_skip": [],               # all: steps to skip, of tune-run, kv-bias, kld, long-check, presets
+    "all_dry": False,             # all: report what each step would run; nothing is loaded or timed
+    "all_stale_budget_ok": False,  # all (batch): go on with a stale RAM budget (default: refuse with a message)
+    "all_tune_stages": None,      # all: tune-run stages (default A,S,C,D,V,R,K)
     "retrieval_budget_s": None,   # time budget of the install-time long check (asked per install when null)
     "retrieval_budget_margin": 0.5,  # long-check: an item starts only if elapsed + estimated time x (1 + this) fits the budget
     "retrieval_request_timeout_s": 3600,  # long-check: longest wait for one answer
