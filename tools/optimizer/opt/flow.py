@@ -348,8 +348,9 @@ def ram_budget_info(s):
 
 
 def _best(cs):
-    """The headline config: the largest context, then one compiled into the build, then without SSD overflow, then more KV bits."""
-    return max(cs, key=lambda c: (c["ctx"], c.get("coverage") == "compiled", not c.get("ssd_overflow_bytes"), c["kv_bits"]), default=None)
+    """The headline config: one that fits RAM (no SSD overflow) first, then the largest context, then one compiled into the build,
+    then more KV bits. A config that pages weights from the SSD is the headline only when none fits RAM."""
+    return max(cs, key=lambda c: (not c.get("ssd_overflow_bytes"), c["ctx"], c.get("coverage") == "compiled", c["kv_bits"]), default=None)
 
 
 def context_plan(s, name, facts, rec, extension=None, prof=None, path=None):
@@ -372,15 +373,23 @@ def context_plan(s, name, facts, rec, extension=None, prof=None, path=None):
     bud = {"vram_bytes": vram, "vram_margin_bytes": int(vram * (s.cfg.get("vram_margin_frac") or 0)),
            "vram_unaccounted_bytes": int(un * MIB), "ram_bytes": ri["bytes"], "requests": req}
     ext, ext_src = extension_for(s, name, path or rec.get("path"), extension or facts.get("extension"))
+    native = int(facts.get("native_ctx") or 0)
+    if ext and native and int(ext.get("orig_ctx") or 0) > native:
+        # a card for a different (longer) base: its scale would come out below 1
+        ext_src = "refused (%s): card orig_ctx %s exceeds the file's native context %d; no YaRN" % (ext_src, ext.get("orig_ctx"), native)
+        ext = None
     fx = dict(facts, extension=ext)
     if not ext and longctx._extension(fx):
         ext_src = "gguf rope keys"
+    elif not ext and not ext_src:
+        ext_src = "none"
     yarn = ((s.cfg.get("requirements") or {}).get(name) or {}).get("yarn") or s.cfg.get("yarn", "on")
     res = longctx.plan(slopes["options"], fx, {"yarn": ["off", "on"] if yarn not in ("off", False, 0, None) else "off"}, bud,
                        cfg=s.cfg, model=name)
     skipped = [dict(x, reason=_short_reason(x["reason"])) for x in res["skipped"]]
     allc = res["configs"] + res["dropped"]
     best = _best(allc)
+    ovf = max(allc, key=lambda c: (c["ctx"], c.get("coverage") == "compiled", -c.get("ssd_overflow_bytes", 0)), default=None)
     comp = _best([c for c in allc if c.get("coverage") == "compiled"])
     return dict(res, model=name, dry=bool(rec.get("kv_slopes_dry")), skipped=skipped, extension=ext, extension_source=ext_src or "none",
                 budgets=dict(bud, unaccounted_source=un_src, ram_budget=ri, ram_budget_measured=ri["measured"],
@@ -388,8 +397,13 @@ def context_plan(s, name, facts, rec, extension=None, prof=None, path=None):
                              ram_checked=ri["measured"]),
                 max_ctx=best["ctx"] if best else 0, max_option=best["option"] if best else None,
                 max_coverage=best["coverage"] if best else None, max_kv_bytes=best["kv_bytes"] if best else 0,
+                max_ssd_overflow_bytes=best["ssd_overflow_bytes"] if best else 0,
+                max_ctx_with_overflow=ovf["ctx"] if ovf else 0, max_option_with_overflow=ovf["option"] if ovf else None,
+                max_overflow_bytes_with_overflow=ovf["ssd_overflow_bytes"] if ovf else 0,
+                max_kv_bytes_with_overflow=ovf["kv_bytes"] if ovf else 0,
                 max_ctx_compiled=comp["ctx"] if comp else 0, max_option_compiled=comp["option"] if comp else None,
-                max_kv_bytes_compiled=comp["kv_bytes"] if comp else 0)
+                max_kv_bytes_compiled=comp["kv_bytes"] if comp else 0,
+                max_ssd_overflow_bytes_compiled=comp["ssd_overflow_bytes"] if comp else 0)
 
 
 def step_context_plan(s, targets, out_path):
@@ -412,8 +426,10 @@ def step_context_plan(s, targets, out_path):
                 t["name"], len(p["configs"]), p["max_ctx"], p["max_option"], p["max_coverage"],
                 len({x["option"] for x in p["skipped"]}), p["extension_source"]))
     ok = {n: p for n, p in models.items() if p.get("max_ctx")}
-    best = max(ok.items(), key=lambda kv: (kv[1]["max_ctx"], kv[1]["max_coverage"] == "compiled"), default=None)
-    comp = max(ok.items(), key=lambda kv: kv[1]["max_ctx_compiled"], default=None)
+    best = max(ok.items(), key=lambda kv: (not kv[1]["max_ssd_overflow_bytes"], kv[1]["max_ctx"], kv[1]["max_coverage"] == "compiled"),
+               default=None)
+    comp = max(ok.items(), key=lambda kv: (not kv[1]["max_ssd_overflow_bytes_compiled"], kv[1]["max_ctx_compiled"]), default=None)
+    ovf = max(ok.items(), key=lambda kv: kv[1]["max_ctx_with_overflow"], default=None)
     ri = ram_budget_info(s)
     warns = [ri["note"]] if (not ri["measured"] or ri.get("stale")) else []
     dry = [n for n, p in models.items() if p.get("dry")]
@@ -424,10 +440,18 @@ def step_context_plan(s, targets, out_path):
            "kv_bytes_at_max_planned_ctx": int(best[1]["max_kv_bytes"]) if best else 0,
            "max_planned_model": best[0] if best else None, "max_planned_option": best[1]["max_option"] if best else None,
            "max_planned_coverage": best[1]["max_coverage"] if best else None,
+           "max_planned_ctx_ssd_overflow_bytes": int(best[1]["max_ssd_overflow_bytes"]) if best else 0,
+           "max_planned_ctx_note": ("weights paged from SSD: slow (no configuration fits the RAM budget)"
+                                    if best and best[1]["max_ssd_overflow_bytes"] else "fits the RAM budget"),
+           "max_planned_ctx_with_overflow": int(ovf[1]["max_ctx_with_overflow"]) if ovf else 0,
+           "max_planned_model_with_overflow": ovf[0] if ovf else None,
+           "max_planned_option_with_overflow": ovf[1]["max_option_with_overflow"] if ovf else None,
+           "max_planned_ssd_overflow_bytes_with_overflow": int(ovf[1]["max_overflow_bytes_with_overflow"]) if ovf else 0,
            "max_planned_ctx_compiled": int(comp[1]["max_ctx_compiled"]) if comp else 0,
            "max_planned_model_compiled": comp[0] if comp else None,
            "max_planned_option_compiled": comp[1]["max_option_compiled"] if comp else None,
            "kv_bytes_at_max_planned_ctx_compiled": int(comp[1]["max_kv_bytes_compiled"]) if comp else 0,
+           "max_planned_ctx_compiled_ssd_overflow_bytes": int(comp[1]["max_ssd_overflow_bytes_compiled"]) if comp else 0,
            "ram_budget_bytes": int(ri["bytes"] or 0), "ram_budget_at": ri.get("at"), "ram_budget_limited_by": ri.get("limited_by"),
            "ram_budget_stale": bool(ri.get("stale")), "ram_budget_cgroup_at_measure": ri.get("cgroup_at_measure"),
            "ram_budget_cgroup_now": ri.get("cgroup_now"), "warnings": warns, "models": models}

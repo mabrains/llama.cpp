@@ -2974,6 +2974,55 @@ class TContextPlanIntegration(unittest.TestCase):
             self.assertEqual(r["model"], "other")
             self.assertGreater(r["max_ctx"], 262144)
 
+    def test_headline_prefers_configs_that_fit_ram(self):
+        o = TLongctxPlan.opt
+        g = {"model_ram": 2 * self.GIB}
+        rec = {"kv_slopes": {"options": [o("q8_0", "q8_0", 100000, **g), o("q4_0", "q4_0", 0, ram_pt=6000, nkvo=True, **g)]}}
+        with tempfile.TemporaryDirectory() as w:
+            os.makedirs(os.path.join(w, "runtune", "a"))
+            json.dump(dict(rec, path="/a.gguf"), open(os.path.join(w, "runtune", "a", "runtune.json"), "w"))
+            s = self._s(w, ram=3 * self.GIB)
+            p = flow.context_plan(s, "a", {"native_ctx": 262144, "arch": "x"}, rec)
+            out = flow.step_recommend(s, dry=True, targets=[{"name": "a", "path": "/a.gguf", "facts": {"native_ctx": 262144, "arch": "x"}}],
+                                      plan_out=os.path.join(w, "plan.json"))
+        self.assertEqual(p["max_option"], "q8_0-q8_0")
+        self.assertEqual(p["max_ssd_overflow_bytes"], 0)
+        self.assertGreater(p["max_ctx_with_overflow"], p["max_ctx"])
+        self.assertEqual(p["max_option_with_overflow"], "q4_0-q4_0+nkvo")
+        self.assertGreater(p["max_overflow_bytes_with_overflow"], 0)
+        self.assertEqual((out["max_planned_ctx"], out["max_planned_ctx_ssd_overflow_bytes"]), (p["max_ctx"], 0))
+        self.assertEqual(out["max_planned_ctx_with_overflow"], p["max_ctx_with_overflow"])
+        self.assertGreater(out["max_planned_ssd_overflow_bytes_with_overflow"], 0)
+        # when nothing fits RAM the overflow config is the headline and says so
+        rec2 = {"kv_slopes": {"options": [o("q8_0", "q8_0", 100000, model_ram=20 * self.GIB)]}}
+        with tempfile.TemporaryDirectory() as w:
+            q = flow.context_plan(self._s(w, ram=3 * self.GIB), "b", {"native_ctx": 262144, "arch": "x"}, rec2)
+        self.assertGreater(q["max_ssd_overflow_bytes"], 0)
+        self.assertEqual(q["max_ctx"], q["max_ctx_with_overflow"])
+
+    def test_card_longer_than_the_file_is_refused(self):
+        ext = {"type": "yarn", "factor": 4.0, "orig_ctx": 262144, "kind": "card"}
+        with tempfile.TemporaryDirectory() as w:
+            p = flow.context_plan(self._s(w, ram=64 * self.GIB), "m", {"native_ctx": 131072, "arch": "x"}, self._rec(), ext)
+        self.assertIn("refused", p["extension_source"])
+        self.assertIn("exceeds the file's native context 131072", p["extension_source"])
+        self.assertFalse([c for c in p["configs"] + p["dropped"] if c["yarn"]])
+        self.assertLessEqual(p["max_ctx"], 131072)
+
+    def test_extension_from_gguf_base_model_repo_url(self):
+        ext = {"factor": 4.0, "orig_ctx": 262144, "kind": "card"}
+        with tempfile.TemporaryDirectory() as w:
+            s = self._s(w)
+            mp = os.path.join(w, "models.json")
+            bases = {"Q/M-1": {"specs": {"extension": ext}, "variants": []}, "Q/Other": {"specs": {"extension": {"factor": 2}}, "variants": []}}
+            json.dump({"bases": bases}, open(mp, "w"))
+            s.state["models"] = mp
+            kv = {"kv": {"general.base_model.0.repo_url": "https://huggingface.co/Q/M-1"}}
+            with mock.patch.object(flow.gguf, "read_local", return_value=kv):
+                self.assertEqual(flow.extension_for(s, "m", "/x/q.gguf"), (ext, "card (models step, Q/M-1)"))
+            with mock.patch.object(flow.gguf, "read_local", return_value={"kv": {"general.base_model.0.repo_url": "https://huggingface.co/Z/None"}}):
+                self.assertEqual(flow.extension_for(s, "m", "/x/q.gguf"), (None, None))
+
 
 class THFOffline(unittest.TestCase):
     """hf_offline: the cache is the only source; nothing opens a URL (no network in these tests)."""
