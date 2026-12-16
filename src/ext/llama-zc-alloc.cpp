@@ -64,8 +64,8 @@ llama_zc_region::~llama_zc_region() {
     }
 }
 
-static long zc_udmabuf_limit_mb() {
-    FILE * f = std::fopen("/sys/module/udmabuf/parameters/size_limit_mb", "r");
+static long zc_udmabuf_limit_mb(const char * path = nullptr) {
+    FILE * f = std::fopen(path ? path : "/sys/module/udmabuf/parameters/size_limit_mb", "r");
     if (!f) {
         return -1;
     }
@@ -75,6 +75,155 @@ static long zc_udmabuf_limit_mb() {
     }
     std::fclose(f);
     return v;
+}
+
+size_t llama_zc_udmabuf_limit(const char * path) {
+    const long mb = zc_udmabuf_limit_mb(path);
+    return mb > 0 ? (size_t) mb * 1024 * 1024 : 0;
+}
+
+static bool zc_read_text(const std::string & path, std::string & out) {
+    FILE * f = std::fopen(path.c_str(), "r");
+    if (!f) {
+        return false;
+    }
+    out.clear();
+    char   buf[4096];
+    size_t n = 0;
+    while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) {
+        out.append(buf, n);
+    }
+    std::fclose(f);
+    return true;
+}
+
+// the number after "key" at the start of a line ("key: 123 kB" in meminfo, "key 123" in memory.stat)
+static bool zc_line_value(const std::string & text, const char * key, uint64_t & v) {
+    const size_t klen = std::strlen(key);
+    for (size_t pos = 0; pos < text.size();) {
+        size_t eol = text.find('\n', pos);
+        if (eol == std::string::npos) {
+            eol = text.size();
+        }
+        if (text.compare(pos, klen, key) == 0 && pos + klen < eol &&
+            (text[pos + klen] == ':' || text[pos + klen] == ' ')) {
+            const char * s             = text.c_str() + pos + klen + 1;
+            char *       end           = nullptr;
+            errno                      = 0;
+            const unsigned long long x = std::strtoull(s, &end, 10);
+            if (end == s || errno != 0) {
+                return false;
+            }
+            v = x;
+            return true;
+        }
+        pos = eol + 1;
+    }
+    return false;
+}
+
+// a cgroup v2 limit file: false when missing, unreadable or "max"
+static bool zc_cgroup_limit(const std::string & path, uint64_t & v) {
+    std::string s;
+    if (!zc_read_text(path, s) || s.compare(0, 3, "max") == 0) {
+        return false;
+    }
+    char * end                 = nullptr;
+    errno                      = 0;
+    const unsigned long long x = std::strtoull(s.c_str(), &end, 10);
+    if (end == s.c_str() || errno != 0) {
+        return false;
+    }
+    v = x;
+    return true;
+}
+
+static std::string zc_mib(uint64_t b) {
+    return std::to_string(b >> 20) + " MiB";
+}
+
+llama_zc_ram_room llama_zc_read_ram_room(const std::string & proc, const std::string & cgroup_root) {
+    llama_zc_ram_room room;
+    std::string       text;
+    uint64_t          v = 0;
+    if (zc_read_text(proc + "/meminfo", text) && zc_line_value(text, "MemAvailable", v)) {
+        room.bytes  = v * 1024;
+        room.source = "MemAvailable";
+        room.detail = "MemAvailable " + zc_mib(room.bytes);
+    }
+
+    // cgroup v2: the "0::<path>" line of /proc/self/cgroup
+    std::string cg;
+    if (zc_read_text(proc + "/self/cgroup", text)) {
+        for (size_t pos = 0; pos < text.size();) {
+            size_t eol = text.find('\n', pos);
+            if (eol == std::string::npos) {
+                eol = text.size();
+            }
+            if (text.compare(pos, 3, "0::") == 0) {
+                cg = text.substr(pos + 3, eol - pos - 3);
+                break;
+            }
+            pos = eol + 1;
+        }
+    }
+    // every level from the process's cgroup up to "/" (inside a cgroup namespace the process's own level is "/", and
+    // its limit files sit at the cgroup root; on a host the real root has no limit files and is skipped)
+    for (std::string p = cg; !p.empty();) {
+        const std::string level = p;
+        const std::string dir   = cgroup_root + (p == "/" ? "" : p);
+        if (p == "/") {
+            p.clear();
+        } else {
+            const size_t sl = p.rfind('/');
+            p               = sl == 0 ? "/" : p.substr(0, sl);
+        }
+        uint64_t     lim   = UINT64_MAX;
+        uint64_t     x     = 0;
+        const char * which = nullptr;
+        if (zc_cgroup_limit(dir + "/memory.max", x) && x < lim) {
+            lim   = x;
+            which = "memory.max";
+        }
+        if (zc_cgroup_limit(dir + "/memory.high", x) && x <= lim) {
+            lim   = x;
+            which = "memory.high";
+        }
+        if (!which) {
+            continue;
+        }
+        uint64_t anon  = 0;
+        uint64_t shmem = 0;
+        if (zc_read_text(dir + "/memory.stat", text)) {
+            zc_line_value(text, "anon", anon);
+            zc_line_value(text, "shmem", shmem);
+        }
+        const uint64_t used = anon + shmem;
+        const uint64_t r    = lim > used ? lim - used : 0;
+        room.detail += std::string(room.detail.empty() ? "" : "; ") + "cgroup " + level + " " + which + " " +
+                       zc_mib(lim) + " - anon+shmem " + zc_mib(used) + " = " + zc_mib(r);
+        if (r < room.bytes) {
+            room.bytes  = r;
+            room.source = "cgroup " + level + " " + which;
+        }
+    }
+    return room;
+}
+
+bool llama_zc_ram_fits(uint64_t need, const llama_zc_ram_room & room, uint64_t reserve) {
+    if (room.bytes == UINT64_MAX) {
+        return true;
+    }
+    return need <= room.bytes && reserve <= room.bytes - need;
+}
+
+size_t llama_zc_region::place(const void * base, uint64_t file_offset, size_t align) {
+    if (align <= 1) {
+        return 0;
+    }
+    const size_t want = (size_t) (file_offset % align);
+    const size_t have = (size_t) ((uintptr_t) base % align);
+    return (want + align - have) % align;
 }
 
 llama_zc_region * llama_zc_region::create(size_t size, llama_zc_kind kind, std::string & err) {

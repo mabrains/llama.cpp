@@ -20,6 +20,10 @@
 // lists of buffer types used for each layer
 using buft_list_t = std::vector<std::pair<ggml_backend_dev_t, ggml_backend_buffer_type_t>>;
 
+#ifdef LLAMA_EXT_ZERO_COPY
+struct llama_zc_load;  // -lm zero-copy (tools/optimizer P2-T20): src/ext/llama-zc-load.h
+#endif
+
 enum llama_fver {
     GGUF_FILE_VERSION_V1 = 1,
     GGUF_FILE_VERSION_V2 = 2,
@@ -84,6 +88,11 @@ struct llama_model_loader {
 
     bool use_mmap = false;
     bool use_direct_io = false;
+#ifdef LLAMA_EXT_ZERO_COPY
+    // -lm zero-copy: loads as mmap, and the weights in host-pointer buffers are read into zero-copy regions;
+    // nullptr in every other mode and with LLAMA_EXT_ZERO_COPY=0. The model keeps a reference (its buffers use them)
+    std::shared_ptr<llama_zc_load> zc;
+#endif
     bool check_tensors;
     bool no_alloc;
     bool load_mtp;

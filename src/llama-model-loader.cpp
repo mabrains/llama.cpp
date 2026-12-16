@@ -15,6 +15,10 @@
 #include <regex>
 #include <unordered_set>
 
+#ifdef LLAMA_EXT_ZERO_COPY
+#    include "ext/llama-zc-load.h"
+#endif
+
 static const size_t kiB = 1024;
 static const size_t MiB = 1024*kiB;
 static const size_t GiB = 1024*MiB;
@@ -572,6 +576,16 @@ llama_model_loader::llama_model_loader(
 
     this->use_mmap      = load_mode == LLAMA_LOAD_MODE_MMAP || load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK || load_mode == LLAMA_LOAD_MODE_AUTO;
     this->use_direct_io = load_mode == LLAMA_LOAD_MODE_DIRECT_IO;
+#ifdef LLAMA_EXT_ZERO_COPY
+    if (load_mode == LLAMA_LOAD_MODE_ZERO_COPY) {
+        // -lm zero-copy loads as mmap, then moves the weights in host-pointer buffers into zero-copy regions
+        // LLAMA_EXT_ZERO_COPY=0 (create() returns nullptr) leaves plain mmap; the memory-fit pass maps nothing
+        this->use_mmap = true;
+        if (!no_alloc) {
+            this->zc = llama_zc_load::create();
+        }
+    }
+#endif
 
     if (!fname.empty()) {
         // Load the main GGUF
@@ -1298,6 +1312,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }
 
         const bool is_matmul = info.op == GGML_OP_MUL_MAT || info.op == GGML_OP_MUL_MAT_ID;
+#ifdef LLAMA_EXT_ZERO_COPY
+        if (zc && info.op == GGML_OP_MUL_MAT_ID) {
+            // LLAMA_EXT_ZC_SCOPE=experts: the expert weights, their scales and biases
+            zc->expert_names.insert(tn.str());
+        }
+#endif
         const bool is_matmul_weight = is_matmul && tn.suffix != nullptr && strcmp(tn.suffix, "weight") == 0 && !(flags & TENSOR_NO_SCALE);
         const bool is_matmul_scale  = is_matmul && tn.suffix != nullptr &&
             (strcmp(tn.suffix, "scale") == 0 || strcmp(tn.suffix, "input_scale") == 0);
@@ -1604,6 +1624,11 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
 }
 
 void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps) {
+#ifdef LLAMA_EXT_ZERO_COPY
+    if (zc && !zc->plan(*this)) {
+        zc.reset();  // the regions would not fit in RAM: plain mmap (plan logged why)
+    }
+#endif
     // note: read_lazy also requires mmap; this condition make sure it's usable even when --load-mode is not set to mmap
     if (use_mmap || lazy.any()) {
         mappings.reserve(files.size());
@@ -1622,6 +1647,14 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
                 }
             }
 
+#ifdef LLAMA_EXT_ZERO_COPY
+            if (zc) {
+                // no MAP_POPULATE and no read-ahead of the region spans (the regions are filled with O_DIRECT)
+                mappings.emplace_back(zc->map_file(*this, idx, prefetch, is_numa));
+                mmaps_used.emplace_back(mappings.back()->size(), 0);
+                continue;
+            }
+#endif
             const size_t prefetch_size = prefetch && use_mmap ? -1 : 0;
 
             std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch_size, is_numa,
@@ -1899,6 +1932,14 @@ bool llama_model_loader::load_all_data(
         if (from_mapping) {
             const auto & mapping = mappings.at(weight->idx);
             uint8_t * data = (uint8_t *) mapping->addr() + weight->offs;
+#ifdef LLAMA_EXT_ZERO_COPY
+            if (zc) {
+                // -lm zero-copy: read the tensor into its region (nullptr: it has none and stays mapped)
+                if (uint8_t * zc_data = zc->fill(*this, cur, weight->idx, weight->offs)) {
+                    data = zc_data;
+                }
+            }
+#endif
 
             // the tensors of a file can be spread across several buffers - find the one containing this tensor's data
             ggml_backend_buffer_t buf_mmap = nullptr;
@@ -2067,6 +2108,11 @@ bool llama_model_loader::load_all_data(
                 }
             }
         }
+#ifdef LLAMA_EXT_ZERO_COPY
+        if (zc) {
+            zc->finish(*this);  // unmap the region spans, log the regions
+        }
+#endif
         if (progress_callback) {
             // Even though the model is done loading, we still honor
             // cancellation since we need to free allocations.

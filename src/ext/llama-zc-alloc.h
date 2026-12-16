@@ -28,8 +28,33 @@ size_t llama_zc_page_size();
 // available, else the file system block size, never below 512; at least 1.
 size_t llama_zc_direct_align(const std::string & path);
 
-// true only when env LLAMA_EXT_ZERO_COPY is "1" (also "on", "true"); "0", "auto" or unset = false
+// true only when env LLAMA_EXT_ZERO_COPY is "1" (also "on", "true"); "0", "auto" or unset = false. The -lm zero-copy
+// load mode (llama-zc-load.h) does not use it: there unset and auto honour the flag, and only 0 switches it off.
 bool llama_zc_enabled();
+
+// the udmabuf module's largest region in bytes (/sys/module/udmabuf/parameters/size_limit_mb, or the file at path),
+// 0 when unknown
+size_t llama_zc_udmabuf_limit(const char * path = nullptr);
+
+// RAM that zero-copy regions may take, read at run time. Region pages are anonymous (or shmem): the kernel cannot drop
+// them and read them again as it does a mapping's file pages, it can only swap them, so regions that do not fit end in
+// an OOM kill during the fill, not in an error. bytes is the smallest of MemAvailable (<proc>/meminfo) and, for the
+// process's cgroup v2 and each ancestor (<proc>/self/cgroup, <cgroup_root><path>), min(memory.high, memory.max)
+// minus its unreclaimable usage (anon + shmem of memory.stat); limits of "max" are skipped.
+struct llama_zc_ram_room {
+    uint64_t    bytes = UINT64_MAX;  // UINT64_MAX: nothing could be read
+    std::string source;              // what gave bytes: "MemAvailable" or "cgroup <path> memory.high|memory.max"
+    std::string detail;              // every value read, for the log
+};
+
+// Limits: unreclaimable kernel memory charged to the cgroup (kernel stacks, page tables, unreclaimable slab, percpu,
+// sockets) is not subtracted, so the room is overstated by that much (tens of MiB); the default reserve of 0 protects
+// only the fill of the regions, not the KV cache and compute buffers allocated afterwards (LLAMA_EXT_ZC_RAM_RESERVE_MIB).
+llama_zc_ram_room llama_zc_read_ram_room(const std::string & proc        = "/proc",
+                                         const std::string & cgroup_root = "/sys/fs/cgroup");
+
+// whether need bytes of regions fit: need + reserve <= room.bytes; true when the room is unknown
+bool llama_zc_ram_fits(uint64_t need, const llama_zc_ram_room & room, uint64_t reserve);
 
 class llama_zc_region {
   public:
@@ -49,6 +74,12 @@ class llama_zc_region {
     size_t size() const { return size_; }
 
     llama_zc_kind kind() const { return kind_; }
+
+    // Offset into a region at base such that base + offset and file_offset have the same misalignment modulo align
+    // (align = llama_zc_direct_align(path)), so fill_from_file can read the aligned middle of a span that starts at
+    // file_offset with O_DIRECT. The region must be at least span length + align bytes. Every later byte of the span
+    // keeps the congruence, so a tensor at file offset t sits at base + offset + (t - file_offset).
+    static size_t place(const void * base, uint64_t file_offset, size_t align);
 
     // Read len bytes of path starting at offset into the region (at region_off, default 0).
     // direct: O_DIRECT for the middle part. When file offset and destination address have the same misalignment

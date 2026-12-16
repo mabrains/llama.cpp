@@ -210,12 +210,15 @@ extern "C" {
     };
 
     enum llama_load_mode {
-        LLAMA_LOAD_MODE_AUTO       = -1, // auto-detect based on device capabilities
-        LLAMA_LOAD_MODE_NONE       =  0, // no special loading mode
-        LLAMA_LOAD_MODE_MMAP       =  1, // memory map the model
-        LLAMA_LOAD_MODE_MLOCK      =  2, // force system to keep model in RAM rather than swapping or compressing
-        LLAMA_LOAD_MODE_MMAP_MLOCK =  3, // mmap + force system to keep model in RAM rather than swapping or compressing
-        LLAMA_LOAD_MODE_DIRECT_IO  =  4, // use direct I/O if available
+        LLAMA_LOAD_MODE_AUTO       = -1,  // auto-detect based on device capabilities
+        LLAMA_LOAD_MODE_NONE       = 0,   // no special loading mode
+        LLAMA_LOAD_MODE_MMAP       = 1,   // memory map the model
+        LLAMA_LOAD_MODE_MLOCK      = 2,   // force system to keep model in RAM rather than swapping or compressing
+        LLAMA_LOAD_MODE_MMAP_MLOCK = 3,  // mmap + force system to keep model in RAM rather than swapping or compressing
+        LLAMA_LOAD_MODE_DIRECT_IO  = 4,  // use direct I/O if available
+#ifdef LLAMA_EXT_ZERO_COPY
+        LLAMA_LOAD_MODE_ZERO_COPY = 64,  // fork (P2-T20): mmap, host weights in zero-copy regions
+#endif
     };
 
     LLAMA_API const char * llama_load_mode_name(enum llama_load_mode load_mode);
