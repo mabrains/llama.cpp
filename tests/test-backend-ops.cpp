@@ -13577,6 +13577,10 @@ struct test_generic_op : public test_case {
             // ggml_set_rows returns a view of the destination, src[2]: the rows that no index selects keep its (initialised)
             // contents. A fresh output tensor would leave them uninitialised, which gives random NaN/garbage differences.
             out = ggml_view_tensor(ctx, source_tensors[2]);
+        } else if (op == GGML_OP_CPY && source_count > 1 && source_tensors[1] != nullptr) {
+            // ggml_cpy returns a view of its destination, src[1], and some backends write src[1] rather than dst (CUDA:
+            // ggml_cuda_cpy(ctx, dst->src[0], dst->src[1])). A fresh output tensor stays unwritten there: garbage, inf, NaN.
+            out = ggml_view_tensor(ctx, source_tensors[1]);
         } else {
             out = ggml_new_tensor_4d(ctx, type, ne[0], ne[1], ne[2], ne[3]);
         }
@@ -13618,6 +13622,17 @@ struct test_generic_op : public test_case {
         }
     }
 
+    double max_nmse_err(ggml_backend_t backend) override {
+        // as test_mul_mat / test_mul_mat_id: with native FP4 on Blackwell the FP4 weight types quantise src1 to FP4 unless
+        // src1 asks for Q8 (op_params[3]), so the error against the F32 reference is larger
+        if ((op == GGML_OP_MUL_MAT || op == GGML_OP_MUL_MAT_ID) && !sources.empty() &&
+            (sources[0].type == GGML_TYPE_NVFP4 || sources[0].type == GGML_TYPE_MXFP4) &&
+            op_params[3] != GGML_PREC_Q8 && backend_has_feature(backend, "BLACKWELL_NATIVE_FP4")) {
+            return 2e-2;
+        }
+        return test_case::max_nmse_err(backend);
+    }
+
     void initialize_tensors(ggml_context * ctx) override {
         ggml_tensor * out = ggml_get_tensor(ctx, "out");
 
@@ -13638,6 +13653,31 @@ struct test_generic_op : public test_case {
             init_tensor_uniform(t->view_src ? t->view_src : t, lo, hi);
         };
 
+        // Index sources: every element of the backing gets a valid index in [0, n), so the strided elements of an index
+        // view (e.g. the first n_expert_used columns of an argsort result) are in range too; an unwritten one is garbage
+        // and reads out of bounds
+        auto fill_indices = [&rng](ggml_tensor * t, int64_t n) {
+            ggml_tensor * b    = t->view_src ? t->view_src : t;
+            const int64_t nels = ggml_nelements(b);
+            if (nels == 0 || n <= 0) {
+                return;
+            }
+            std::uniform_int_distribution<int64_t> dist(0, n - 1);
+            if (b->type == GGML_TYPE_I64) {
+                std::vector<int64_t> data(nels);
+                for (auto & v : data) {
+                    v = dist(rng);
+                }
+                ggml_backend_tensor_set(b, data.data(), 0, nels * sizeof(int64_t));
+            } else {
+                std::vector<int32_t> data(nels);
+                for (auto & v : data) {
+                    v = (int32_t) dist(rng);
+                }
+                ggml_backend_tensor_set(b, data.data(), 0, nels * sizeof(int32_t));
+            }
+        };
+
         const bool gdn_raw    = op == GGML_OP_GATED_DELTA_NET && op_params[1] != 0 && !out->src[9];
         const bool gdn_replay = op == GGML_OP_GATED_DELTA_NET && out->src[9] != nullptr;
 
@@ -13650,6 +13690,14 @@ struct test_generic_op : public test_case {
             // FLASH_ATTN_EXT: src[3] is the KQ mask
             if (op == GGML_OP_FLASH_ATTN_EXT && i == 3) {
                 init_tensor_kq_mask(t);
+                continue;
+            }
+
+            // FLASH_ATTN_EXT: src[5] = kv_rows (the K/V row of each mask column), src[7] = bias_idxs (the bin of each mask
+            // column in the bias table src[6]): random float bits as indices read out of bounds
+            if (op == GGML_OP_FLASH_ATTN_EXT && (i == 5 || i == 7) &&
+                (t->type == GGML_TYPE_I32 || t->type == GGML_TYPE_I64)) {
+                fill_indices(t, i == 5 ? out->src[1]->ne[1] : (out->src[6] ? out->src[6]->ne[0] : 1));
                 continue;
             }
 
@@ -13776,14 +13824,7 @@ struct test_generic_op : public test_case {
 
             if (t->type == GGML_TYPE_I32 || t->type == GGML_TYPE_I64) {
                 if (op == GGML_OP_GET_ROWS || op == GGML_OP_GET_ROWS_BACK) {
-                    const int64_t num_rows = sources[0].ne[1];
-                    const int64_t nels = ggml_nelements(t);
-                    std::vector<int32_t> data(nels);
-                    std::uniform_int_distribution<int32_t> dist(0, num_rows - 1);
-                    for (int64_t i = 0; i < nels; i++) {
-                        data[i] = dist(rng);
-                    }
-                    ggml_backend_tensor_set(t, data.data(), 0, nels * sizeof(int32_t));
+                    fill_indices(t, sources[0].ne[1]);
                 } else if (op == GGML_OP_SET_ROWS) {
                     init_set_rows_row_ids(t, ne[1]);
                 } else if (op == GGML_OP_ROPE) {
@@ -19890,6 +19931,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_from_file(const c
             sources.push_back(hole);
             sources.push_back(vec);
             sources.push_back(vec);
+        }
+
+        // CUSTOM and MAP_CUSTOM* keep a function pointer and userdata of the exporting process in op_params: a backend
+        // that runs them (the CPU) would call a stale pointer, so they cannot be replayed from a file
+        if (op == GGML_OP_CUSTOM || op == GGML_OP_MAP_CUSTOM1 || op == GGML_OP_MAP_CUSTOM2 ||
+            op == GGML_OP_MAP_CUSTOM3) {
+            fprintf(stderr, "%s: skipping %s(name=%s): its op_params hold pointers of the exporting process\n",
+                    __func__, ggml_op_name(op), name.c_str());
+            continue;
         }
 
         test_cases.emplace_back(new test_generic_op(op, type, ne, op_params, sources, std::move(name)));
