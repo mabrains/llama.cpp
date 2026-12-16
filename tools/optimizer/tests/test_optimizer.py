@@ -11,7 +11,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from opt import buildopts, flow, gguf, kld, kvbias, modelinfo, models, quiet, redact, tunetable  # noqa: E402
+from opt import buildopts, flow, gguf, kld, kvbias, modelinfo, models, quiet, redact, retrieval, tunetable  # noqa: E402
 
 
 def _s(b, s):
@@ -2059,6 +2059,106 @@ class TRopeScaling(unittest.TestCase):
         self.assertEqual((ok["source"], ok["conflict"]), ("both", False))
         ty = models.Analyzer.reconcile_rope_scaling({"type": "linear", "factor": 4.0}, {"type": "yarn", "factor": 4.0})
         self.assertTrue(ty["conflict"])
+
+
+class TRetrieval(unittest.TestCase):
+    tok = retrieval.WordTokenizer()
+
+    def test_deterministic_and_seeded(self):
+        a = retrieval.items(self.tok, [600], {"retrieval_depths": [0.5]})
+        b = retrieval.items(self.tok, [600], {"retrieval_depths": [0.5]})
+        self.assertEqual(json.dumps(a), json.dumps(b))
+        c = retrieval.items(self.tok, [600], {"retrieval_depths": [0.5], "retrieval_seed": 7})
+        self.assertNotEqual(a[0]["prompt"], c[0]["prompt"])
+
+    def test_length_fits_target(self):
+        for n in (300, 1000, 3000):
+            for task in ("single", "multikey", "multivalue"):
+                it = retrieval.build_item(self.tok, task, 0.5, n)
+                self.assertLessEqual(it["tokens"], n)
+                self.assertGreater(it["tokens"], n - 40)
+                self.assertEqual(it["tokens"], self.tok.count(it["prompt"]))
+
+    def test_needle_depth(self):
+        for d in (0.0, 0.1, 0.5, 0.9, 1.0):
+            it = retrieval.build_item(self.tok, "single", d, 2000)
+            self.assertAlmostEqual(it["needle_fraction"], d, delta=0.05)
+            self.assertIn(retrieval.needle_sentence(it["key"], it["expected"][0]), it["prompt"])
+
+    def test_tasks_shape(self):
+        mk = retrieval.build_item(self.tok, "multikey", 0.5, 1500)
+        self.assertEqual(len(mk["others"]), 3)
+        for v in mk["others"]:
+            self.assertIn(v, mk["prompt"])
+        mv = retrieval.build_item(self.tok, "multivalue", 0.5, 1500)
+        self.assertEqual(len(mv["expected"]), 4)
+        self.assertEqual(len(mv["expected"][0]), 7)
+        self.assertEqual(mv["prompt"].count("The access code for " + mv["key"]), 4)
+
+    def test_pool_haystack_and_too_small_target(self):
+        it = retrieval.build_item(self.tok, "single", 0.5, 400, pool=["Alpha beta gamma.", "Delta epsilon."])
+        self.assertIn("Delta epsilon.", it["prompt"])
+        with self.assertRaises(ValueError):
+            retrieval.build_item(self.tok, "single", 0.5, 10)
+
+    def test_lengths(self):
+        self.assertEqual(retrieval.lengths(16384, 65536, 64), [16320, 32704, 65472])
+        self.assertEqual(retrieval.lengths(16384, 16384, 64), [16320])
+
+    def test_score_edge_cases(self):
+        it = {"task": "single", "expected": ["1234567"], "others": []}
+
+        def ok(a):
+            return retrieval.score(it, a)["passed"]
+        self.assertTrue(ok("1234567"))
+        self.assertTrue(ok("  1234567.\n"))
+        self.assertTrue(ok("The access code is 1234567, as stated."))
+        self.assertTrue(ok("1,234,567"))
+        self.assertTrue(ok("<think>maybe 7654321 or 1111111</think>\n1234567"))
+        self.assertFalse(ok(""))
+        self.assertFalse(ok("I could not find it."))
+        self.assertFalse(ok("12345678"))
+        self.assertFalse(ok("<think>the code is 1234567 but let me check"))
+        self.assertTrue(ok("It is 0000000 or 1234567"))
+        multi = {"task": "multikey", "expected": ["1234567"], "others": ["7654321"]}
+        self.assertFalse(retrieval.score(multi, "1234567 and 7654321")["passed"])
+        self.assertTrue(retrieval.score(multi, "1234567")["passed"])
+        mv = {"task": "multivalue", "expected": ["1111111", "2222222"], "others": []}
+        self.assertTrue(retrieval.score(mv, "1111111, 2222222")["passed"])
+        part = retrieval.score(mv, "1111111")
+        self.assertFalse(part["passed"])
+        self.assertEqual(part["missing"], ["2222222"])
+
+    def test_verdict(self):
+        rows = [{"task": "single", "target_tokens": 100, "passed": True}] * 3 + \
+               [{"task": "multikey", "target_tokens": 100, "passed": True}] * 9 + \
+               [{"task": "multikey", "target_tokens": 100, "passed": False}] + \
+               [{"task": "single", "target_tokens": 200, "passed": False}]
+        v = retrieval.verdict(rows)
+        self.assertTrue(v[100]["ok"])
+        self.assertFalse(v[200]["ok"])
+
+    def test_server_tokenizer(self):
+        class R:
+            def __init__(self, b):
+                self.b = b
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return self.b
+        seen = []
+
+        def opener(req, timeout):
+            seen.append((req.full_url, json.loads(req.data)))
+            return R(b'{"tokens": [1, 2, 3]}')
+        t = retrieval.ServerTokenizer("http://x:1/", opener=opener)
+        self.assertEqual(t.count("hi"), 3)
+        self.assertEqual(seen[0][0], "http://x:1/tokenize")
 
 
 if __name__ == "__main__":

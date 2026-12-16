@@ -257,6 +257,20 @@ With `--reference-only` (config `kld_reference_only`) the step stops after the r
 `reference.ppl` / `reference.ppl_err` (llama-perplexity's `Final estimate: PPL` line). The candidate runs with the same
 `LLAMA_EXT_MODEL_TUNE=0` pin as the reference unless `--candidate-env LLAMA_EXT_MODEL_TUNE=...` sets it.
 
+### Retrieval check with generated text (`opt/retrieval.py`)
+
+A long-context check without a dataset or a model call here: the haystack is seeded grammar sentences (or, when the
+runner passes `pool`, paragraphs of the model's own output), the needles are "The access code for <word> <word> is
+<digits>." sentences. Tasks: `single`, `multikey` (several keys, ask for one), `multivalue` (one key, several values).
+`lengths(min_ctx, planned_ctx, reserve)` gives min_ctx doubled up to the planned context minus the reserve;
+`build_item(tok, task, depth, length)` fits a prompt to at most that many tokens (within one unit) through a tokenizer
+object with `count(text)` (`ServerTokenizer` = the server's `/tokenize`; `WordTokenizer` is the test stub);
+`score(item, answer)` drops reasoning blocks and needs each expected number as a whole number (a wrong needle's value
+fails single and multikey); `verdict(rows)` applies `retrieval_pass` (strict per length). Same seed and config give
+byte-identical prompts. Config keys: `retrieval_seed`, `retrieval_depths`, `retrieval_tasks`,
+`retrieval_needle_value_digits`, `retrieval_max_tokens`, `retrieval_multi_n`, `retrieval_pass`, `retrieval_multi_min`,
+`retrieval_budget_s`.
+
 ## User-facing toggles
 
 Only switches that change what the model does are asked (`opt/features.py`, a registry): vision (or other projector

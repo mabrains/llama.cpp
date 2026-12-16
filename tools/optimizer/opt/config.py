@@ -110,6 +110,16 @@ DEFAULTS = {
     "kld_reference_only": False,  # stop after the reference run (base logits file + reference perplexity)
     "kld_base_dir": None,         # keep (and reuse) the base logits file in this directory instead of a temporary one
     "kld_timeout_s": 7200,        # longest llama-perplexity run
+    # --- retrieval check with generated text (opt.retrieval) ---
+    "retrieval_seed": 20261216,   # every prompt is deterministic from this seed and the config
+    "retrieval_depths": [0.1, 0.3, 0.5, 0.7, 0.9],  # needle position, as a fraction of the haystack tokens
+    "retrieval_tasks": ["single", "multikey", "multivalue"],  # RULER-style task names
+    "retrieval_needle_value_digits": 7,  # digits of a needle value
+    "retrieval_max_tokens": 64,   # answer budget (also the output reserve subtracted from each length)
+    "retrieval_multi_n": 4,       # needles of multikey, values of multivalue
+    "retrieval_pass": "strict",   # per length: all single-needle depths pass and >= retrieval_multi_min of the multi items
+    "retrieval_multi_min": 0.9,
+    "retrieval_budget_s": None,   # time budget of the install-time long check (asked per install when null)
     "measure_ctx": "auto",        # context for the spill placement of measure-variants (auto = min_ctx)
 
     # --- configurations / presets ---
