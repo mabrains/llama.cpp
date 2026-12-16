@@ -19,9 +19,10 @@ runner, the bias cache and the store event (the `kv-bias` step).
 import gzip
 import json
 import os
+import re
 
 from . import bench, store
-from .common import TOOL_DIR, log, read_json, sha256_file, write_json, file_sha256_cached
+from .common import TOOL_DIR, is_sha256, log, read_json, sha256_file, write_json, file_sha256_cached
 
 BIAS_NAME = "kv-mean-center.gguf"
 META_NAME = "kv-bias.json"
@@ -113,13 +114,21 @@ def build_tag(bin_dir):
     """First 8 hex digits identifying the build: the commit, else the tool binary's hash."""
     b = store.build_id(bin_dir) or {}
     commit = b.get("commit")
-    if commit:
-        return commit[:8]
-    return sha256_file(os.path.join(bin_dir, "llama-kv-mean-center"))[:8]
+    tag = commit[:8] if commit else sha256_file(os.path.join(bin_dir, "llama-kv-mean-center"))[:8]
+    if not re.fullmatch(r"[0-9a-f]{8}", tag):
+        raise ValueError("kv-bias: malformed build id %r (want 8 hex digits)" % tag)
+    return tag
 
 
 def cache_dir(work, model_sha, build8):
-    return os.path.join(work, "kvbias", model_sha[:8], build8)
+    """<work>/kvbias/<model sha8>/<build id8>; refuses anything that is not hex or would leave <work>/kvbias."""
+    if not is_sha256(model_sha) or not re.fullmatch(r"[0-9a-f]{8}", str(build8)):
+        raise ValueError("kv-bias: malformed model sha256 or build id")
+    root = os.path.realpath(os.path.join(work, "kvbias"))
+    d = os.path.join(root, model_sha[:8], build8)
+    if os.path.commonpath([root, os.path.realpath(d)]) != root:
+        raise ValueError("kv-bias: cache path leaves %s" % root)
+    return d
 
 
 def expected_meta(model_sha, build8, flags, env, tokens):

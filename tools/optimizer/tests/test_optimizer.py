@@ -1425,6 +1425,35 @@ class TKvBias(unittest.TestCase):
         self.assertIn("too small", info2["failure"])
         self.assertTrue(corpus)
 
+    def test_cache_path_stays_inside_work(self):
+        from opt import common
+        good = "a" * 64
+        with tempfile.TemporaryDirectory() as d:
+            work = os.path.join(d, "work")
+            os.makedirs(work)
+            c = kvbias.cache_dir(work, good, "deadbeef")
+            self.assertTrue(os.path.realpath(c).startswith(os.path.realpath(os.path.join(work, "kvbias")) + os.sep))
+            for bad_sha, b8 in (("../../x" + "a" * 57, "deadbeef"), (good, "../../ab"), (good, "zzzzzzzz"), (good, "dead")):
+                with self.assertRaises(ValueError):
+                    kvbias.cache_dir(work, bad_sha, b8)
+            model = os.path.join(d, "m.gguf")
+            with open(model, "wb") as f:
+                f.write(b"GGUFfake")
+            real = common.sha256_file(model)
+            for token in ("../../evil", "G" * 64, "a" * 63):
+                with open(os.path.join(d, "SHA256SUMS"), "w") as f:
+                    f.write("%s  m.gguf\n" % token)
+                for fn in ("sha256_cache.json",):
+                    if os.path.exists(os.path.join(work, fn)):
+                        os.remove(os.path.join(work, fn))
+                self.assertEqual(common.file_sha256_cached(model, work), real)
+            st = os.stat(model)
+            import hashlib
+            key = hashlib.sha1(("%s|%d|%d" % (os.path.abspath(model), st.st_size, int(st.st_mtime))).encode()).hexdigest()
+            with open(os.path.join(work, "sha256_cache.json"), "w") as f:
+                json.dump({key: "../../x"}, f)
+            self.assertEqual(common.file_sha256_cached(model, work), real)
+
     def test_cache_and_runner_with_a_fake_tool(self):
         import json as _json
         with tempfile.TemporaryDirectory() as d:

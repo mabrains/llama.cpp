@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -118,13 +119,17 @@ def sha256_file(path, chunk=16 << 20):
     return h.hexdigest()
 
 
+def is_sha256(v):
+    return isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v) is not None
+
+
 def file_sha256_cached(path, work):
     """SHA-256 of a model file, cached by (path, size, mtime) in the work dir (hashing 6 GB takes a while)."""
     st = os.stat(path)
     key = hashlib.sha1(("%s|%d|%d" % (os.path.abspath(path), st.st_size, int(st.st_mtime))).encode()).hexdigest()
     cache = os.path.join(work, "sha256_cache.json")
     c = read_json(cache, {}) or {}
-    if key in c:
+    if is_sha256(c.get(key)):
         return c[key]
     # a SHA256SUMS file next to the model (as written by verified downloads) is used when it names the file
     sums = os.path.join(os.path.dirname(path), "SHA256SUMS")
@@ -135,6 +140,8 @@ def file_sha256_cached(path, work):
             if len(parts) >= 2 and os.path.basename(parts[-1].lstrip("*")) == os.path.basename(path):
                 digest = parts[0].lower()
                 break
+    if not is_sha256(digest):     # a malformed SHA256SUMS entry is ignored (the digest becomes part of cache paths)
+        digest = None
     if digest is None:
         log("hashing", os.path.basename(path), "(once; cached)")
         digest = sha256_file(path)
