@@ -12,9 +12,10 @@ Placement, first that works:
      and keeps layers on the CPU to make room);
   3. for a projector only: the projector on the CPU (--no-mmproj-offload), with llama.cpp's fit.
 A mixture-of-experts model (read from its GGUF) gets these fallbacks after the fit rungs and before the CPU-only one:
-  --cpu-moe (experts on the CPU, the rest on the GPU, --fit off); --cpu-moe --no-op-offload; then --n-cpu-moe N with
-  N bisected between 1 and the layer count (the fewest CPU layers that load, at most ceil(log2(layers))+1 loads);
-  a drafter file goes through the same rungs with the drafter on the GPU, then on the CPU.
+  --cpu-moe (experts on the CPU, the rest on the GPU, --fit off); --cpu-moe --no-op-offload. The first of these that
+  loads is then refined: --n-cpu-moe N with the same flags, N bisected below the layer count (the known success), the
+  fewest CPU layers that load, at most ceil(log2(layers))+1 extra loads; if neither loads there is no bisection.
+  A drafter file goes through the same rungs with the drafter on the GPU, then --cpu-moe with it on the CPU.
 Every request goes to the measurement store (as llama-server runs); the verdicts go to <work>/load_check.json.
 """
 import json
@@ -70,16 +71,17 @@ def _buffers(logp):
         return []
 
 
-def bisect_ncmoe(n_layers, loads):
+def bisect_ncmoe(n_layers, loads, known=None):
     """Fewest CPU expert layers N in [1, n_layers] for which loads(N) is true, assuming more CPU layers never hurt.
-    Returns (N or None, probes in order); at most ceil(log2(n_layers)) + 1 probes (each N is probed once)."""
-    seen = {}
+    `known` is an N already known to load (--cpu-moe is N = n_layers): it is not probed again. Returns (N or None,
+    probes in order); at most ceil(log2(n_layers)) + 1 probes (each N is probed once)."""
+    seen = {} if known is None else {known: True}
 
     def probe(n):
         if n not in seen:
             seen[n] = bool(loads(n))
         return seen[n]
-    lo, hi, best = 1, max(1, int(n_layers)), None
+    lo, hi, best = 1, max(1, int(n_layers)), known
     while lo < hi:
         mid = (lo + hi) // 2
         if probe(mid):
@@ -88,22 +90,20 @@ def bisect_ncmoe(n_layers, loads):
             lo = mid + 1
     if best != lo and probe(lo):
         best = lo
-    return best, list(seen)
+    return best, [n for n in seen if n != known]
 
 
 def moe_places(base, env, post=(), label="", n_layers=0, with_bisect=True):
     """The MoE placement rungs on top of the fit arguments `base`: experts on the CPU with --fit off, the same without
-    op offload, then the --n-cpu-moe bisection (a 5th element {"bisect": layers}, run by check_model)."""
+    op offload. Their 5th element {"seed": layers} makes check_model bisect --n-cpu-moe N below `layers` after the first
+    of them that loads (with that rung's flags)."""
     off = list(base)
     if "--fit" in off:
         off[off.index("--fit") + 1] = "off"
     off += ["-ngl", "999"]
-    out = [(off + ["--cpu-moe"], env, "experts on the CPU (--cpu-moe, --fit off)%s" % label, list(post)),
-           (off + ["--cpu-moe", "--no-op-offload"], env, "experts on the CPU, no op offload (--cpu-moe --no-op-offload)%s" % label, list(post))]
-    if with_bisect and n_layers > 1:
-        out.append((off + ["--no-op-offload"], env, "fewest CPU expert layers that load (--n-cpu-moe N, bisected)%s" % label, list(post),
-                    {"bisect": int(n_layers)}))
-    return out
+    seed = {"seed": int(n_layers)} if with_bisect and n_layers > 1 else {}
+    return [(off + ["--cpu-moe"], env, "experts on the CPU (--cpu-moe, --fit off)%s" % label, list(post), seed),
+            (off + ["--cpu-moe", "--no-op-offload"], env, "experts on the CPU, no op offload (--cpu-moe --no-op-offload)%s" % label, list(post), seed)]
 
 
 def _placement_matters(r):
@@ -309,21 +309,20 @@ def check_model(s, t, bin_dir, caps, prof, lp, out_dir, run_env=None, run_args=N
         for pl in (p for p in placements if p):
             args, env, how = pl[:3]
             post = list(pl[3]) if len(pl) > 3 else []
-            if len(pl) > 4 and pl[4].get("bisect"):
+            seed = pl[4].get("seed") if len(pl) > 4 else None
+            r, ok = attempt(args, env, how, post, seed)
+            if ok and seed:
+                # refine: the same flags with --n-cpu-moe N instead of --cpu-moe; N = seed (all layers) is the known success
+                nargs = [x for x in args if x != "--cpu-moe"] + ["--n-cpu-moe", "%d"]
                 stop = []
 
                 def loads(n):
-                    r, o = attempt(args + ["--n-cpu-moe", str(n)], env, "%s N=%d" % (how, n), post, n)
-                    if r.get("failure") and not _placement_matters(r):
+                    r2, o = attempt([x if x != "%d" else str(n) for x in nargs], env, "%s, N=%d" % (how, n), post, n)
+                    if r2.get("failure") and not _placement_matters(r2):
                         stop.append(1)
-                        return False
                     return o
-                best, _ = bisect_ncmoe(pl[4]["bisect"], lambda n: loads(n) if not stop else False)
-                ok = best is not None
-                if ok or stop:
-                    break
-                continue
-            r, ok = attempt(args, env, how, post)
+                bisect_ncmoe(seed, lambda n: False if stop else loads(n), known=seed)
+                break
             if ok or (r.get("failure") and not _placement_matters(r)):
                 break
         okay = [a for a in attempts if a["ok"]]

@@ -475,8 +475,14 @@ class TLoadCheckMoe(unittest.TestCase):
         best, probes = loadcheck.bisect_ncmoe(40, lambda n: False)
         self.assertIsNone(best)
         self.assertLessEqual(len(probes), math.ceil(math.log2(40)) + 1)
+        # seeded with the known success at n_layers (= --cpu-moe): it is never probed again
+        best, probes = loadcheck.bisect_ncmoe(40, lambda n: n >= 7, known=40)
+        self.assertEqual(best, 7)
+        self.assertNotIn(40, probes)
+        self.assertLessEqual(len(probes), math.ceil(math.log2(40)) + 1)
+        self.assertEqual(loadcheck.bisect_ncmoe(40, lambda n: False, known=40), (40, [20, 30, 35, 38, 39]))
 
-    def _run(self, facts, loads_from):
+    def _run(self, facts, loads_from, cpu_moe_ok=("--no-op-offload",)):
         from unittest import mock
         from opt import loadcheck, runtune, quiet, flow
         calls = []
@@ -486,7 +492,7 @@ class TLoadCheckMoe(unittest.TestCase):
             if "-dev" in argv:
                 ok = True
             elif "--cpu-moe" in argv:
-                ok = False
+                ok = bool(cpu_moe_ok) and all(x in argv for x in cpu_moe_ok)
             elif "--n-cpu-moe" in argv:
                 ok = int(argv[argv.index("--n-cpu-moe") + 1]) >= loads_from
             else:
@@ -510,34 +516,46 @@ class TLoadCheckMoe(unittest.TestCase):
                 mock.patch.object(loadcheck.config, "min_ctx", return_value=4096), mock.patch.object(loadcheck, "_acceptance", return_value=None):
             return loadcheck.check_model(S(), t, "/nonexistent/bin", {}, {}, lp, "/nonexistent-out", None, None), calls
 
-    def test_rung_order_moe_vs_dense(self):
+    def test_bisection_after_the_first_cpu_moe_success(self):
         r, calls = self._run({"n_expert": 64, "n_main": 40, "n_layer": 41}, 7)
         c = r["checks"][0]
         self.assertTrue(c["ok"])
         how = [a["placement"] for a in c["attempts"]]
         self.assertTrue(how[0].startswith("fit:"))  # no tuned point: planned is absent
-        i_low = next(i for i, h in enumerate(how) if h.startswith("fit at ubatch"))
-        self.assertIn("--cpu-moe, --fit off", how[i_low + 1])
-        self.assertIn("--no-op-offload", how[i_low + 2])
-        self.assertIn("--n-cpu-moe", how[i_low + 3])
-        self.assertEqual(c["attempts"][i_low + 1]["flags"][c["attempts"][i_low + 1]["flags"].index("--fit") + 1], "off")
-        # bisection found 7 as the fewest CPU layers; the CPU-only rung was never needed
-        self.assertTrue(c["placement"].endswith("N=7"))
-        self.assertFalse(any("-dev" in x for x in calls))
-        n = [int(x[x.index("--n-cpu-moe") + 1]) for x in calls if "--n-cpu-moe" in x]
+        i = next(i for i, h in enumerate(how) if h.startswith("fit at ubatch"))
+        self.assertIn("--cpu-moe, --fit off", how[i + 1])
+        self.assertIn("--cpu-moe --no-op-offload", how[i + 2])
+        self.assertFalse(c["attempts"][i + 1]["ok"])
+        self.assertTrue(c["attempts"][i + 2]["ok"])
+        fl = c["attempts"][i + 1]["flags"]
+        self.assertEqual(fl[fl.index("--fit") + 1], "off")
+        # the bisection reuses the successful rung's flags with --n-cpu-moe N instead of --cpu-moe
+        for a in c["attempts"][i + 3:]:
+            self.assertIn("--no-op-offload", a["flags"])
+            self.assertNotIn("--cpu-moe", a["flags"])
+        n = [a["n_cpu_moe"] for a in c["attempts"][i + 3:]]
         self.assertLessEqual(len(n), 7)
-        self.assertEqual(min(x for x in n if x >= 7), 7)
-        self.assertTrue(c["attempts"][-1]["flags"].count("--n-cpu-moe") == 1)
+        self.assertNotIn(40, n)
+        self.assertTrue(c["placement"].endswith("N=7"))
+        self.assertEqual(c["attempts"][i + 2]["n_cpu_moe"], 40)   # the --cpu-moe success is kept in the record
+        self.assertFalse(any("-dev" in x for x in calls))
         d, calls = self._run({"n_expert": 0, "n_main": 40}, 7)
-        self.assertEqual([a["placement"].split(":")[0] for a in d["checks"][0]["attempts"]][-1], "everything on the CPU (no GPU offload)")
+        self.assertEqual(d["checks"][0]["attempts"][-1]["placement"], "everything on the CPU (no GPU offload)")
         self.assertFalse(any(("--cpu-moe" in x or "--n-cpu-moe" in x) for x in calls))
 
-    def test_cpu_only_stays_last_when_nothing_loads(self):
-        r, calls = self._run({"n_expert": 64, "n_main": 40}, 10 ** 6)
+    def test_plain_cpu_moe_success_bisects_without_op_offload_flag(self):
+        r, calls = self._run({"n_expert": 64, "n_main": 40}, 7, cpu_moe_ok=("--cpu-moe",))
+        c = r["checks"][0]
+        self.assertTrue(c["ok"])
+        self.assertTrue(c["placement"].endswith("N=7"))
+        self.assertFalse(any("--no-op-offload" in x for x in calls))
+
+    def test_no_bisection_and_cpu_only_last_when_cpu_moe_fails(self):
+        r, calls = self._run({"n_expert": 64, "n_main": 40}, 7, cpu_moe_ok=())
         c = r["checks"][0]
         self.assertTrue(c["ok"])
         self.assertEqual(c["attempts"][-1]["placement"], "everything on the CPU (no GPU offload)")
-        self.assertTrue(any("--n-cpu-moe" in x for x in calls))
+        self.assertFalse(any("--n-cpu-moe" in x for x in calls))
 
 
 class TSplitMoe(unittest.TestCase):
