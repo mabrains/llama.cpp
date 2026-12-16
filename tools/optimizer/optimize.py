@@ -307,15 +307,17 @@ def _run(cmd, s, args, targets):
     from opt import flow
     if cmd == "tune-run":
         stages = tuple(x.strip() for x in args.stages.split(",") if x.strip())
+        if args.dry_only and stages != ("C",):
+            # checked here, not by catching ValueError around the run: that would hide real errors' tracebacks
+            print("tune-run: --dry-only runs the dry part of stage C only: use --stages C (got %s)" % ",".join(stages),
+                  file=sys.stderr)
+            sys.exit(2)
         try:
             if args.dry_only:
                 flow.step_tune_run_dry(s, targets, stages)
             else:
                 flow.step_tune_run(s, targets, stages)
         except flow.BuildMissing as e:
-            print("tune-run: %s" % e, file=sys.stderr)
-            sys.exit(2)
-        except ValueError as e:
             print("tune-run: %s" % e, file=sys.stderr)
             sys.exit(2)
     elif cmd == "presets":
