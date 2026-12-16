@@ -345,6 +345,15 @@ largest context is `O x factor`; beyond it, or with the toggle off, the context 
 native one (or the extension's largest context when the toggle is off). Config keys: `yarn`, `yarn_scale_policy`,
 `yarn_scale_step`. The `yarn` feature in `opt/features.py` takes its requirements from this function.
 
+### KV-cache options (`opt/longctx.py`)
+
+`longctx.kv_options(build_caps, facts, cfg)` lists the KV configurations as `{k, v, bias, nkvo, coverage, notes}`.
+`build_caps` carries `kv_types` (what `--cache-type-k` accepts), `fa_quants` (the CUDA backend's FA_QUANTS feature) and
+optionally `flags`. It gives a uniform pair for each accepted type (`pq2_0m` only when the build accepts it), mixed pairs
+only when `k-v` is in FA_QUANTS, KV4+bias (`q4_0` with `--kv-mean-center FNAME` / `LLAMA_ARG_KV_MEAN_CENTER`) and a `-nkvo`
+twin of each non-bias option (config key `kv_nkvo`; its note says the placement depends on flash attention). Coverage is
+`compiled` when the build has the FA pair (or does not say) and `needs build coverage` otherwise.
+
 ## Hugging Face
 
 Official API and resolver URLs only, one request at a time with a minimum gap, cached responses, back-off on HTTP 429

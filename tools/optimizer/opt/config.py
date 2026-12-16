@@ -129,6 +129,7 @@ DEFAULTS = {
     "yarn": "on",                 # YaRN for contexts above native: off keeps it out (a requested context then is infeasible)
     "yarn_scale_policy": "ratio", # ratio: the smallest scale >= ctx/native (step below), capped at the factor; card: the factor
     "yarn_scale_step": 0.5,       # the ratio policy rounds the scale up to a multiple of this
+    "kv_nkvo": True,              # kv_options also lists a -nkvo (KV cache on the host) twin of each KV option
     "measure_ctx": "auto",        # context for the spill placement of measure-variants (auto = min_ctx)
 
     # --- configurations / presets ---

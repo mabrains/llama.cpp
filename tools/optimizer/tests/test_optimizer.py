@@ -2063,6 +2063,53 @@ class TRopeScaling(unittest.TestCase):
         self.assertTrue(ty["conflict"])
 
 
+class TKvOptions(unittest.TestCase):
+    """longctx.kv_options: KV types, mixed pairs, PQ2_0M, KV4+bias, -nkvo, with coverage (P1a-T04a)."""
+    CAPS = {"kv_types": ["f16", "q8_0", "q4_0", "pq2_0m"], "fa_quants": "f16-f16,q8_0-q8_0,q4_0-q4_0,f16-q8_0"}
+
+    def _find(self, opts, k, v, bias=False, nkvo=False):
+        r = [o for o in opts if (o["k"], o["v"], o["bias"], o["nkvo"]) == (k, v, bias, nkvo)]
+        return r[0] if r else None
+
+    def test_uniform_types_and_coverage(self):
+        o = longctx.kv_options(self.CAPS, {}, {})
+        self.assertEqual(self._find(o, "q8_0", "q8_0")["coverage"], "compiled")
+        self.assertEqual(self._find(o, "f16", "f16")["coverage"], "compiled")
+
+    def test_mixed_pair_only_when_in_fa_quants(self):
+        o = longctx.kv_options(self.CAPS, {}, {})
+        self.assertEqual(self._find(o, "f16", "q8_0")["coverage"], "compiled")
+        self.assertIsNone(self._find(o, "q8_0", "q4_0"))
+
+    def test_pq2_0m_needs_build_coverage_and_acceptance(self):
+        o = longctx.kv_options(self.CAPS, {}, {})
+        self.assertEqual(self._find(o, "pq2_0m", "pq2_0m")["coverage"], "needs build coverage")
+        o = longctx.kv_options(dict(self.CAPS, kv_types=["f16", "q4_0"]), {}, {})
+        self.assertIsNone(self._find(o, "pq2_0m", "pq2_0m"))
+
+    def test_kv4_bias_needs_q4_0_and_flag(self):
+        o = longctx.kv_options(self.CAPS, {}, {})
+        b = self._find(o, "q4_0", "q4_0", bias=True)
+        self.assertIn("--kv-mean-center", b["notes"][0])
+        o = longctx.kv_options(dict(self.CAPS, flags=["-ctk"]), {}, {})
+        self.assertIsNone(self._find(o, "q4_0", "q4_0", bias=True))
+        o = longctx.kv_options(dict(self.CAPS, kv_types=["f16", "q8_0"]), {}, {})
+        self.assertFalse([x for x in o if x["bias"]])
+
+    def test_nkvo_twins_quote_fa_dependence_and_can_be_off(self):
+        o = longctx.kv_options(self.CAPS, {}, {})
+        n = self._find(o, "f16", "f16", nkvo=True)
+        self.assertIn("flash attention", " ".join(n["notes"]))
+        self.assertIsNone(self._find(o, "q4_0", "q4_0", bias=True, nkvo=True))
+        o = longctx.kv_options(self.CAPS, {}, {"kv_nkvo": False})
+        self.assertFalse([x for x in o if x["nkvo"]])
+
+    def test_all_pairs_build_and_no_cache_model(self):
+        o = longctx.kv_options(dict(self.CAPS, fa_quants="all"), {}, {})
+        self.assertTrue(all(x["coverage"] == "compiled" for x in o))
+        self.assertEqual(longctx.kv_options(self.CAPS, {"kv": False}, {}), [])
+
+
 class TLongctx(unittest.TestCase):
     """YaRN arguments for a requested context (plan 6.3)."""
     POL = {"yarn": "on", "yarn_scale_policy": "ratio", "yarn_scale_step": 0.5}
