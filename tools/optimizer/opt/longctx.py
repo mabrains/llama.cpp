@@ -55,7 +55,8 @@ def yarn_args(ctx, facts, policy):
     if policy.get("yarn_scale_policy", "ratio") == "card":
         scale = ext["factor"]
     else:
-        scale = _ratio_scale(ctx / native, ext["factor"], float(policy.get("yarn_scale_step", 0.5)))
+        base = ext["orig_ctx"] or native     # YaRN scales relative to the original training context
+        scale = _ratio_scale(ctx / base, ext["factor"], float(policy.get("yarn_scale_step", 0.5)))
     flags = ["--rope-scaling", "yarn", "--rope-scale", str(scale), "--yarn-orig-ctx", str(ext["orig_ctx"])]
     how = policy.get("yarn_scale_policy", "ratio")
     return {"flags": flags, "scale": scale, "max_ctx": max_ctx, "on": True,

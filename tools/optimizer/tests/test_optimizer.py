@@ -2086,14 +2086,13 @@ class TLongctx(unittest.TestCase):
         self.assertEqual(r["max_ctx"], 1048576)
 
     def test_ratio_scale_is_capped_at_the_factor(self):
-        # native 131072, factor 2: 300000 / 131072 = 2.29 would round to 2.5, the cap gives 2.0
-        facts = {"native_ctx": 131072, "extension": {"type": "yarn", "factor": 2.0, "orig_ctx": 262144}}
+        # ratio 300000 / 262144 = 1.144 rounds up to 1.5, above the stated factor 1.3: the cap gives 1.3
+        facts = {"native_ctx": 262144, "extension": {"type": "yarn", "factor": 1.3, "orig_ctx": 262144}}
         r = longctx.yarn_args(300000, facts, self.POL)
         self.assertTrue(r["on"])
-        self.assertEqual(r["scale"], 2.0)
-        self.assertEqual(longctx.yarn_args(300000, facts, dict(self.POL, yarn_scale_policy="card"))["scale"], 2.0)
-        self.assertEqual(longctx.yarn_args(150000, facts, self.POL)["scale"], 1.5)
-        self.assertEqual(longctx.yarn_args(150000, facts, dict(self.POL, yarn_scale_policy="card"))["scale"], 2.0)
+        self.assertEqual(r["scale"], 1.3)
+        self.assertEqual(longctx.yarn_args(300000, facts, dict(self.POL, yarn_scale_policy="card"))["scale"], 1.3)
+        self.assertEqual(longctx.yarn_args(270000, facts, self.POL)["scale"], 1.3)  # 1.03 -> 1.5 -> cap 1.3
 
     def test_beyond_stated_extension_is_infeasible(self):
         r = longctx.yarn_args(2000000, {"native_ctx": 262144, "extension": self.EXT}, self.POL)
@@ -2117,6 +2116,28 @@ class TLongctx(unittest.TestCase):
         r = longctx.yarn_args(300000, facts, self.POL)
         self.assertEqual((r["on"], r["scale"]), (True, 1.5))
         self.assertEqual(longctx.yarn_args(300000, {"native_ctx": 262144, "rope_scaling": {}}, self.POL)["on"], False)
+
+    def test_ratio_is_relative_to_orig_ctx_when_orig_is_below_native(self):
+        facts = {"native_ctx": 131072, "extension": {"type": "yarn", "factor": 4.0, "orig_ctx": 32768}}
+        r = longctx.yarn_args(200000, facts, self.POL)   # max = 32768 x 4 = 131072 < 200000
+        self.assertFalse(r["on"])
+        self.assertEqual(r["max_ctx"], 131072)
+        facts8 = {"native_ctx": 131072, "extension": {"type": "yarn", "factor": 8.0, "orig_ctx": 32768}}
+        r = longctx.yarn_args(200000, facts8, self.POL)  # 200000 / 32768 = 6.1 -> 6.5 (step 0.5), under the cap 8
+        self.assertTrue(r["on"])
+        self.assertEqual(r["scale"], 6.5)
+        self.assertEqual(r["flags"][3], "6.5")
+        self.assertEqual(longctx.yarn_args(131072, facts8, self.POL)["on"], False)
+
+    def test_detect_yarn_policy_overrides_come_from_cfg(self):
+        ext = {"type": "yarn", "factor": 4.0, "orig_ctx": 262144}
+        base = {"caps": {"has__rope_scaling": True}, "extension": ext, "facts": {"native_ctx": 262144}, "ctx": 300000}
+        self.assertIn("1.5", features.detect_yarn(base)["requires"]["on"]["flags"])
+        card = dict(base, cfg={"yarn_scale_policy": "card", "yarn": "on", "yarn_scale_step": 0.5})
+        self.assertEqual(features.detect_yarn(card)["requires"]["on"]["flags"][3], "4.0")
+        off = dict(base, cfg={"yarn": "off"})
+        self.assertEqual(features.detect_yarn(off)["requires"]["on"]["flags"], ["--rope-scaling", "--rope-scale", "--yarn-orig-ctx"])
+        self.assertIn("orig_ctx x factor", features.detect_yarn(base)["requires"]["on"]["context"])
 
     def test_detect_yarn_requires_come_from_yarn_args(self):
         caps = {"has__rope_scaling": True}

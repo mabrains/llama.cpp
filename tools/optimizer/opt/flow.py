@@ -262,7 +262,7 @@ def step_tune_run(s, targets, stages=("A", "S", "C", "D", "V", "R", "K")):
         proj, drafters = model_extras(t["path"], f)
         tmpl = chat_template(t["path"])
         feats = features.detect_all({"caps": caps, "facts": f, "projectors": proj, "drafters": drafters, "chat_template_text": tmpl,
-                                     "extension": t.get("extension")})
+                                     "extension": t.get("extension"), "cfg": s.cfg})
         kvs = buildopts.kv_candidates(caps["kv_types"], f, fa, probe.kv_bits)
         th, th_why = probe.threads_rule(prof)
         fit_ctx = s.cfg["bench_prompt"] + s.cfg["bench_gen"]

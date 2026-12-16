@@ -200,7 +200,7 @@ def check_model(s, t, bin_dir, caps, prof, lp, out_dir, run_env=None, run_args=N
     f = t["facts"]
     proj, drafters = model_extras(t["path"], f)
     feats = features.detect_all({"caps": caps, "facts": f, "projectors": proj, "drafters": drafters,
-                                 "chat_template_text": chat_template(t["path"]), "extension": t.get("extension")})
+                                 "chat_template_text": chat_template(t["path"]), "extension": t.get("extension"), "cfg": s.cfg})
     th, _ = probe.threads_rule(prof)
     ctx = config.min_ctx(s.cfg, t["name"])
     rec = read_json((s.state.get("runtune") or {}).get(t["name"], "")) or read_json(os.path.join(s.work, "runtune", t["name"], "runtune.json")) or {}
