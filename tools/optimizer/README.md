@@ -487,6 +487,27 @@ Exit codes: 0 when every file is identical or new and empty and nothing is unche
 file is unchecked; 2 for usage errors and refusals. The unit tests of the script are in `test_optimizer.py`
 (`TCheckExtOff`), on a fake git repo with a C++ file, a header and a CUDA file.
 
+## Running on the production machine (`deploy/run_on_target.sh`)
+
+A runbook for a machine that can't be reached from the development machine. Copy `tools/optimizer/` to it and run,
+without root:
+
+    deploy/run_on_target.sh --work <work> --config <config.json> --target <name>=<model.gguf> [--tune]
+
+Steps, in order, each logged to `<work>/deploy/logs/<step>.log`: `detect --measure quick --redact`, `quiet`,
+`build-options`, `build-union` (the build), `verify-build`, `check-load` (only with `--target`), and with `--tune`
+also `tune-run` and `presets`. `--tune` is off by default because it measures speed (the script says so before it
+starts). The first failing step stops the run; the bundle of what exists is still written.
+
+The result is `<work>/deploy/bundle_<date>.tar.gz`: the redacted profile, the logs and the measurement store records, all
+passed through `opt/redact.py` (host and user names, home and other absolute paths, device UUIDs). `deploy/redact_bundle.py`
+fails the run if any of them is left; `REDACT_EXTRA=name1,name2` adds names to remove. Bring the archive back; nothing
+in it becomes a default elsewhere.
+
+The script uses no network. For an offline configure keep the CCCL checkout in the config's `fetchcontent_dir` (or pass
+`FETCHCONTENT_SOURCE_DIR_CCCL=<dir>` to CMake); every path comes from the arguments. Self-test:
+`python3 -I tests/test_deploy_redaction.py`.
+
 ## Lint (gate step 3)
 
 One command runs the lint step of the push gate, offline:
