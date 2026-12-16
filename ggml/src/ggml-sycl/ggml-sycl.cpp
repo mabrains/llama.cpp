@@ -67,6 +67,9 @@
 #    endif
 #endif
 #include <sycl/half_type.hpp>
+#ifdef GGML_EXT_SYCL_ZC
+#    include "ext-zc.hpp"
+#endif
 
 #include "ggml.h"
 #include "ggml-sycl.h"
@@ -9644,6 +9647,11 @@ static void ggml_backend_sycl_device_get_props(ggml_backend_dev_t dev, ggml_back
         /* .mmap_support          = */ true,
         /* .fast_async_host_input = */ false,
     };
+#ifdef GGML_EXT_SYCL_ZC
+    // ext: host-pointer buffers imported in place (env GGML_EXT_SYCL_ZC=1 and a driver that can map host memory)
+    props->caps.buffer_from_host_ptr =
+        ggml_sycl_ext_zc_enabled(((ggml_backend_sycl_device_context *) dev->context)->device);
+#endif
 }
 
 static ggml_backend_t ggml_backend_sycl_device_init(ggml_backend_dev_t dev, const char * params) {
@@ -9663,11 +9671,16 @@ static ggml_backend_buffer_type_t ggml_backend_sycl_device_get_host_buffer_type(
 }
 
 static ggml_backend_buffer_t ggml_backend_sycl_device_buffer_from_host_ptr(ggml_backend_dev_t dev, void * ptr, size_t size, size_t max_tensor_size) {
+#ifdef GGML_EXT_SYCL_ZC
+    const int device = ((ggml_backend_sycl_device_context *) dev->context)->device;
+    return ggml_sycl_ext_zc_buffer_from_host_ptr(dev, device, ptr, size, max_tensor_size);
+#else
     GGML_UNUSED(dev);
     GGML_UNUSED(ptr);
     GGML_UNUSED(size);
     GGML_UNUSED(max_tensor_size);
     return nullptr;
+#endif
 }
 
 static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
@@ -10176,6 +10189,11 @@ static bool ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, const g
 }
 
 static bool ggml_backend_sycl_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
+#ifdef GGML_EXT_SYCL_ZC
+    if (ggml_sycl_ext_zc_is_buft(buft, ((ggml_backend_sycl_device_context *) dev->context)->device)) {
+        return true;  // ext: host-pointer buffers of this device, read in place
+    }
+#endif
     if (buft->iface.get_name != ggml_backend_sycl_buffer_type_get_name) {
         return false;
     }

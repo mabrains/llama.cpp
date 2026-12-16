@@ -45,6 +45,11 @@
 #include <vector>
 #include <unordered_map>
 
+#ifdef GGML_EXT_SYCL_ZC
+#    include <sys/mman.h>
+#    include <unistd.h>
+#endif
+
 #ifdef __EMSCRIPTEN__
 #   define N_THREADS 1
 #else
@@ -1184,6 +1189,108 @@ static void print_test_result_locked(printer * output_printer, const test_result
     output_printer->print_test_result(result);
 }
 
+#ifdef GGML_EXT_SYCL_ZC
+// ext: --zc-weights. The weight of a MUL_MAT / MUL_MAT_ID case (src0, or the tensor src0 views) is placed in
+// page-aligned anonymous memory of this process, wrapped with ggml_backend_dev_buffer_from_host_ptr: the device must
+// read it in place. Like a GGUF tensor, the weight sits on the wrapped buffer's own alignment a (32) and not on more:
+// at a + k * 4a from the page, ending less than 4a bytes before an inaccessible guard page, so a CPU read past the
+// tensor faults. The weight's bytes must be the same after each comparison (the device
+// must not write into them). After the usual comparison, new values are written straight into that memory and the
+// case is compared again: a device copy of the first values would fail it. A range the device refuses to wrap is
+// reported as not supported ("zc-weights refused") and counted. GGML_EXT_SYCL_ZC_TEST_RO=1 makes the pages read-only
+// (mprotect) before they are wrapped: the device must refuse them.
+static bool g_zc_weights = false;
+
+static std::atomic<int> g_zc_in_place{ 0 };  // cases whose weight lived in caller memory
+static std::atomic<int> g_zc_second{ 0 };    // of these, second generations that passed
+static std::atomic<int> g_zc_refused{ 0 };   // cases whose range the device refused to wrap
+
+struct zc_weight {
+    ggml_tensor *         w        = nullptr;
+    void *                map      = nullptr;
+    size_t                map_size = 0;
+    size_t                span     = 0;  // wrapped bytes (page multiple); the guard page follows
+    bool                  ro       = false;
+    ggml_backend_buffer_t buf      = nullptr;
+
+    zc_weight()                              = default;
+    zc_weight(const zc_weight &)             = delete;
+    zc_weight & operator=(const zc_weight &) = delete;
+
+    ~zc_weight() {
+        if (buf) {
+            ggml_backend_buffer_free(buf);
+        }
+        if (map) {
+            munmap(map, map_size);
+        }
+    }
+};
+
+// the weight of a MUL_MAT / MUL_MAT_ID case: an input (no op) that src0 is or views
+static ggml_tensor * zc_weight_of(ggml_tensor * out) {
+    if (out->op != GGML_OP_MUL_MAT && out->op != GGML_OP_MUL_MAT_ID) {
+        return nullptr;
+    }
+    ggml_tensor * w = out->src[0];
+    while (w->view_src != nullptr) {
+        w = w->view_src;
+    }
+    return w->op == GGML_OP_NONE && ggml_nbytes(w) > 0 ? w : nullptr;
+}
+
+// false with err empty: the device refused the range (no buffer); false with err set: a failure
+static bool zc_place(ggml_tensor * w, ggml_backend_t backend, zc_weight & z, std::string & err) {
+    ggml_backend_dev_t dev   = ggml_backend_get_device(backend);
+    const size_t       page  = (size_t) sysconf(_SC_PAGESIZE);
+    const size_t       n     = ggml_nbytes(w);
+    const size_t       align = ggml_backend_buft_get_alignment(ggml_backend_dev_buffer_type(dev));
+    z.span                   = GGML_PAD(n + 5 * align, page);  // room for a + k * 4a with a <= align
+    z.map_size               = z.span + page;
+    z.map                    = mmap(nullptr, z.map_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (z.map == MAP_FAILED) {
+        z.map = nullptr;
+        err   = "mmap failed";
+        return false;
+    }
+    if (mprotect((char *) z.map + z.span, page, PROT_NONE) != 0) {
+        err = "mprotect of the guard page failed";
+        return false;
+    }
+    const char * ro = getenv("GGML_EXT_SYCL_ZC_TEST_RO");
+    z.ro            = ro != nullptr && strcmp(ro, "1") == 0;
+    if (z.ro && mprotect(z.map, z.span, PROT_READ) != 0) {
+        err = "mprotect(PROT_READ) failed";
+        return false;
+    }
+    z.buf = ggml_backend_dev_buffer_from_host_ptr(dev, z.map, z.span, n);
+    if (z.buf == nullptr) {
+        return false;  // refused
+    }
+    if (z.ro) {
+        err = "read-only pages were wrapped (they must be refused)";
+        return false;
+    }
+    const size_t a = ggml_backend_buffer_get_alignment(z.buf);
+    if (a == 0 || z.span < n + 5 * a) {
+        err = "the wrapped buffer's alignment is larger than the device buffer type's";
+        return false;
+    }
+    char * addr = (char *) z.map + (z.span - n - a) / (4 * a) * (4 * a) + a;
+    if (ggml_backend_tensor_alloc(z.buf, w, addr) != GGML_STATUS_SUCCESS) {
+        err = "ggml_backend_tensor_alloc failed";
+        return false;
+    }
+    if (w->data != addr || ggml_backend_buffer_get_base(z.buf) != z.map || !ggml_backend_buffer_is_host(z.buf) ||
+        !ggml_backend_dev_supports_buft(dev, ggml_backend_buffer_get_type(z.buf))) {
+        err = "the buffer is not the caller's memory in place (data, base, is_host or supports_buft)";
+        return false;
+    }
+    z.w = w;
+    return true;
+}
+#endif
+
 // Splits the -o filter into comma separated entries. Commas inside parentheses
 // (i.e. inside a full test case string) are not treated as separators.
 static std::vector<std::string_view> op_filter_entries(const char * op_names_filter) {
@@ -1506,6 +1613,23 @@ struct test_case {
             ggml_backend_buffer_set_usage(buf_weights.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         }
 
+#ifdef GGML_EXT_SYCL_ZC
+        zc_weight zc;
+        if (g_zc_weights) {
+            ggml_tensor * w = zc_weight_of(out);
+            std::string   zc_err;
+            if (w != nullptr && w->buffer == nullptr && !zc_place(w, backend1, zc, zc_err)) {
+                const bool refused = zc_err.empty();
+                g_zc_refused += refused ? 1 : 0;
+                test_result result(std::string(ggml_backend_name(backend1)) + (refused ? " zc-weights refused" : ""),
+                                   current_op_name, vars(), "test", !refused, false,
+                                   "zc-weights: " + (refused ? std::string("refused") : zc_err));
+                print_test_result_locked(output_printer, result);
+                return refused ? test_status_t::NOT_SUPPORTED : test_status_t::FAIL;
+            }
+        }
+#endif
+
         // allocate
         ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend1));
 
@@ -1608,14 +1732,59 @@ struct test_case {
             fused_nodes_to_verify.push_back(out);
         }
         bool cmp_ok = true;
+#ifdef GGML_EXT_SYCL_ZC
+        // the weight's bytes before a comparison; the device must leave them as they are
+        std::vector<uint8_t> zc_bytes;
+        auto                 zc_snap = [&]() {
+            if (zc.w != nullptr) {
+                zc_bytes.assign((const uint8_t *) zc.w->data, (const uint8_t *) zc.w->data + ggml_nbytes(zc.w));
+            }
+        };
+        auto zc_kept = [&]() {
+            if (zc.w != nullptr && memcmp(zc_bytes.data(), zc.w->data, zc_bytes.size()) != 0) {
+                printf("[%s] zc-weights: the weight's bytes changed during the comparison ", ggml_op_desc(out));
+                return false;
+            }
+            return true;
+        };
+#endif
         for (int i = 0; i < n_eval() && cmp_ok && ud.ok; i++) {
             if (i > 0) {
                 initialize_tensors(ctx.get());
             }
+#ifdef GGML_EXT_SYCL_ZC
+            zc_snap();
+#endif
             cmp_ok = ggml_backend_compare_graph_backend(backend1, backend2, gf, callback, &ud,
                                                         run_whole_graph() ? fused_nodes_to_verify.data() : nullptr,
                                                         fused_nodes_to_verify.size());
+#ifdef GGML_EXT_SYCL_ZC
+            cmp_ok = zc_kept() && cmp_ok;
+#endif
         }
+#ifdef GGML_EXT_SYCL_ZC
+        if (zc.w != nullptr) {
+            g_zc_in_place++;
+        }
+        // second generation: new values written straight into the caller's pages (set_tensor is a memcpy there),
+        // then the same comparison; the CPU copy of the graph takes the new values, the device must read them in place
+        if (zc.w != nullptr && cmp_ok && ud.ok) {
+            std::vector<uint8_t> before(ggml_nbytes(zc.w));
+            memcpy(before.data(), zc.w->data, before.size());
+            initialize_tensors(ctx.get());
+            if (memcmp(before.data(), zc.w->data, before.size()) == 0) {
+                init_tensor_uniform(zc.w, -2.0f, 2.0f);  // a case whose init repeats itself: other values
+            }
+            zc_snap();
+            cmp_ok = ggml_backend_compare_graph_backend(backend1, backend2, gf, callback, &ud,
+                                                        run_whole_graph() ? fused_nodes_to_verify.data() : nullptr,
+                                                        fused_nodes_to_verify.size());
+            cmp_ok = zc_kept() && cmp_ok;
+            if (cmp_ok && ud.ok) {
+                g_zc_second++;
+            }
+        }
+#endif
 
         // compare backend1 with itself: a second copy of the graph must give the same bytes
         if (deterministic(backend1)) {
@@ -20412,6 +20581,12 @@ static void usage(char ** argv) {
     printf("  --list-ops                  list all available GGML operations\n");
     printf("  --show-coverage             show test coverage\n");
     printf("  --test-file <path>          read test operators from a test file generated by test-export-graph-ops\n");
+#ifdef GGML_EXT_SYCL_ZC
+    printf("  --zc-weights                MUL_MAT/MUL_MAT_ID weights in this process's memory, wrapped with\n");
+    printf(
+        "                              buffer_from_host_ptr and read in place (test mode; GGML_EXT_SYCL_ZC=1 on "
+        "SYCL)\n");
+#endif
     printf("  -j <n>                      run tests using <n> parallel worker threads (default: 1, test mode only)\n\n");
     printf("Examples:\n");
     printf("  %s -j 8\n", argv[0]);
@@ -20484,6 +20659,10 @@ int main(int argc, char ** argv) {
                 usage(argv);
                 return 1;
             }
+#ifdef GGML_EXT_SYCL_ZC
+        } else if (strcmp(argv[i], "--zc-weights") == 0) {
+            g_zc_weights = true;
+#endif
         } else if (strcmp(argv[i], "-j") == 0) {
             if (i + 1 < argc) {
                 parallel_workers = atoi(argv[++i]);
@@ -20552,6 +20731,23 @@ int main(int argc, char ** argv) {
             continue;
         }
 
+#ifdef GGML_EXT_SYCL_ZC
+        if (g_zc_weights) {
+            ggml_backend_dev_props zc_props;
+            ggml_backend_dev_get_props(dev, &zc_props);
+            if (mode != MODE_TEST || !zc_props.caps.buffer_from_host_ptr) {
+                printf("  zc-weights: %s %s\n", ggml_backend_dev_name(dev),
+                       mode != MODE_TEST ? "needs test mode" : "offers no host-pointer buffers (buffer_from_host_ptr)");
+                output_printer->print_backend_status(
+                    backend_status_info(ggml_backend_dev_name(dev), test_status_t::FAIL));
+                continue;
+            }
+            g_zc_in_place = 0;
+            g_zc_second   = 0;
+            g_zc_refused  = 0;
+        }
+#endif
+
         ggml_backend_ptr backend(ggml_backend_dev_init(dev, NULL));
         GGML_ASSERT(backend != NULL);
 
@@ -20568,6 +20764,12 @@ int main(int argc, char ** argv) {
                                                              total / 1024 / 1024, free / 1024 / 1024, true));
 
         bool ok = test_backend(backend.get(), dev, mode, op_names_filter, params_filter, output_printer.get(), test_file_path, parallel_workers, backend_filter != NULL);
+#ifdef GGML_EXT_SYCL_ZC
+        if (g_zc_weights) {
+            printf("  zc-weights: %d cases read their weight in place, %d second generations passed, %d refused\n",
+                   g_zc_in_place.load(), g_zc_second.load(), g_zc_refused.load());
+        }
+#endif
 
         if (ok) { n_ok++; }
         output_printer->print_backend_status(backend_status_info(ggml_backend_name(backend.get()), ok ? test_status_t::OK : test_status_t::FAIL));
