@@ -3734,27 +3734,32 @@ class TP1aT11Fixes(unittest.TestCase):
 
 
 class TAllPipeline(unittest.TestCase):
-    """P1a-T15: tune-run, kv-bias, stage Q, stage L and presets in `all`; questions, batch keys, stale budget, summary."""
+    """P1a-T15: kv-bias, tune-run, stage Q, stage L and presets in `all`; questions, batch keys, stale budget, summary."""
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp(dir=os.environ.get("TMPDIR"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.t = {"name": "m", "path": "/m.gguf", "facts": {}}
+        kv = lambda k, v, *x: ["-ctk", k, "-ctv", v] + list(x)  # noqa: E731
         self.plan = {"configs": [
-            {"name": "m@f16", "option": "f16", "kv": "f16/f16", "ctx": 4096, "flags": [], "base_args": ["-ngl", "99", "-fa", "on", "-ub", "256"]},
-            {"name": "m@q8", "option": "q8", "kv": "q8_0/q8_0", "ctx": 8192, "flags": ["-ctk", "q8_0", "-ctv", "q8_0"],
+            {"name": "m@f16", "option": "f16", "kv": "f16/f16", "ctx": 4096, "flags": kv("f16", "f16"), "coverage": "compiled",
+             "base_args": ["-ngl", "99", "-fa", "on", "-ub", "256"]},
+            {"name": "m@q8", "option": "q8", "kv": "q8_0/q8_0", "ctx": 8192, "flags": kv("q8_0", "q8_0"), "coverage": "compiled",
              "base_args": ["-ngl", "99", "-fa", "on", "-ub", "256", "-t", "4"]},
-            {"name": "m@q4", "option": "q4", "kv": "q4_0/q4_0", "ctx": 16384, "flags": ["-ctk", "q4_0", "-ctv", "q4_0"],
-             "base_args": ["-ngl", "99"]}], "max_ctx": 16384}
+            {"name": "m@q4", "option": "q4", "kv": "q4_0/q4_0", "ctx": 16384, "flags": kv("q4_0", "q4_0"), "coverage": "needs build coverage",
+             "base_args": ["-ngl", "99"]},
+            {"name": "m@yarn", "option": "f16", "kv": "f16/f16", "ctx": 32768, "flags": kv("f16", "f16", "--rope-scaling", "yarn"),
+             "base_args": ["-ngl", "99"]}], "max_ctx": 32768}
 
     def session(self, cfg=None, interactive=False, answers=None, stale=False):
         ui = common.UI(interactive, answers=answers)
         s = types.SimpleNamespace(cfg=dict(config.DEFAULTS, **(cfg or {})), state={}, work=self.tmp, ui=ui, profile=lambda: {},
                                   save=lambda: None)
-        self.doc = {"models": {"m": self.plan}, "ram_budget_stale": stale, "warnings": ["STALE: the cgroup high_bytes differ"] if stale else []}
+        self.doc = {"models": {"m": self.plan}}
+        self.stale = stale
         return s
 
-    def run_all(self, s, kld_costs=None, long_verdict=None):
+    def run_all(self, s, kld_costs=None, long_verdict=None, bias_raises=False, tune_raises=False, targets=None):
         calls = []
 
         def fake_kld(s_, model, bin_dir, cand, env, common_args, corpus, out, **kw):
@@ -3767,97 +3772,153 @@ class TAllPipeline(unittest.TestCase):
             return {"m": {"m@f16": {"verdict": long_verdict or {4096: {"ok": True}}},
                           "m@q8": {"verdict": {4096: {"ok": True}, 8192: {"ok": True}}},
                           "m@q4": {"skipped": "needs build coverage"}}}
-        with mock.patch.object(flow, "step_context_plan", return_value=self.doc), \
-                mock.patch.object(flow, "step_tune_run", side_effect=lambda *a, **k: calls.append(("tune",))), \
+
+        def fake_bias(*a, **k):
+            calls.append(("bias",))
+            if bias_raises:
+                raise SystemExit("kv-bias: no llama-kv-mean-center")
+            return {"m": {"ok": True}}
+
+        def fake_tune(*a, **k):
+            calls.append(("tune",))
+            if tune_raises:
+                raise RuntimeError("boom")
+        ri = {"measured": True, "bytes": 1, "stale": self.stale, "note": "STALE: the cgroup high_bytes differ" if self.stale else "ok"}
+        with mock.patch.object(flow, "ram_budget_info", return_value=ri), \
+                mock.patch.object(flow, "step_context_plan", side_effect=lambda *a, **k: calls.append(("plan",)) or self.doc), \
+                mock.patch.object(flow, "step_tune_run", side_effect=fake_tune), \
                 mock.patch.object(flow, "step_presets", side_effect=lambda *a, **k: calls.append(("presets",))), \
-                mock.patch.object(kvbias, "step_kv_bias", side_effect=lambda *a, **k: calls.append(("bias",)) or {"m": {"ok": True}}), \
+                mock.patch.object(kvbias, "step_kv_bias", side_effect=fake_bias), \
                 mock.patch.object(kld, "step_kld", side_effect=fake_kld), \
                 mock.patch.object(runtune, "step_long_check", side_effect=fake_long), \
                 mock.patch.object(modelsflow, "_bin", return_value="/bin"), \
                 mock.patch.object(common.UI, "say"):
-            sm = pipeline.run(s, [self.t])
+            try:
+                sm = pipeline.run(s, targets or [self.t])
+            except SystemExit:
+                self.calls = calls
+                raise
         return sm, calls
 
     def test_steps_run_in_order_and_the_summary_has_limits_costs_verdicts(self):
         sm, calls = self.run_all(self.session())
-        self.assertEqual([c[0] for c in calls], ["tune", "bias", "kld", "kld", "long", "presets"])
-        self.assertEqual(calls[2][1], ["-ctk", "q8_0", "-ctv", "q8_0"])
-        self.assertEqual(calls[2][2], ["-ngl", "99"])           # -fa, -ub and -t are the step's own
+        # kv-bias first (stage C needs the bias file), then tune-run, the plan, KLD, long check, presets
+        self.assertEqual([c[0] for c in calls], ["bias", "tune", "plan", "kld", "kld", "kld", "long", "presets"])
+        self.assertEqual(calls[3][1], ["-ctk", "q8_0", "-ctv", "q8_0"])
+        self.assertEqual(calls[3][2], ["-ngl", "99"])           # -fa, -ub and -t are the step's own
+        self.assertEqual(calls[5][1], ["-ctk", "f16", "-ctv", "f16", "--rope-scaling", "yarn"])
         rows = {r["name"]: r for r in sm["models"]["m"]["configurations"]}
         self.assertEqual(rows["m@q8"]["kld_mean"], 0.002)
         self.assertEqual(rows["m@q8"]["confirmed_ctx"], 8192)
-        self.assertEqual(rows["m@f16"]["kld_note"], "precise-KV reference")
+        self.assertEqual(rows["m@f16"]["kld_note"], "precise-KV reference")       # real flag shape: no KLD run for it
         self.assertIn("skipped", rows["m@q4"]["long_check"])
         md = open(os.path.join(self.tmp, "all_summary.md")).read()
         self.assertIn("m@q8", md)
         self.assertNotIn("tok/s", md)
         self.assertTrue(os.path.exists(os.path.join(self.tmp, "all_summary.json")))
 
+    def test_reference_detection(self):
+        s = self.session()
+        self.assertTrue(pipeline.is_reference(s, {"flags": ["-ctv", "f16", "-ctk", "f16"]}))
+        self.assertTrue(pipeline.is_reference(s, {"flags": ["--cache-type-k", "f16", "--cache-type-v", "f16"]}))
+        self.assertFalse(pipeline.is_reference(s, {"flags": ["-ctk", "f16", "-ctv", "f16", "-nkvo"]}))
+        self.assertFalse(pipeline.is_reference(s, {"flags": ["-ctk", "f16", "-ctv", "f16", "--kv-mean-center", "<bias file>"]}))
+        self.assertFalse(pipeline.is_reference(s, {"flags": ["-ctk", "q8_0", "-ctv", "f16"]}))
+
     def test_every_step_is_skippable_by_a_config_key(self):
         sm, calls = self.run_all(self.session({"all_skip": ["tune-run", "kld", "presets"]}))
-        self.assertEqual([c[0] for c in calls], ["bias", "long"])
+        self.assertEqual([c[0] for c in calls], ["bias", "plan", "long"])
         self.assertEqual(sm["steps"]["skipped"], ["kld", "presets", "tune-run"])
         with self.assertRaises(SystemExit):
             pipeline.skipped_steps(self.session({"all_skip": ["nope"]}))
 
     def test_kld_budget_moves_options_to_other_options(self):
-        sm, _ = self.run_all(self.session({"kld_budget": 0.01}), kld_costs={"-ctk": 0.002})
-        s = self.session({"kld_budget": 0.001})
-        sm, _ = self.run_all(s)
+        sm, _ = self.run_all(self.session({"kld_budget": 0.001}))
         m = sm["models"]["m"]
-        self.assertEqual([r["name"] for r in m["other_options"]], ["m@q8", "m@q4"])
+        self.assertEqual([r["name"] for r in m["other_options"]], ["m@q8", "m@q4", "m@yarn"])
         self.assertEqual([r["name"] for r in m["configurations"]], ["m@f16"])
 
-    def test_stale_budget_is_refused_in_batch_unless_configured(self):
+    def test_stale_budget_is_refused_in_batch_before_any_step(self):
         with self.assertRaises(pipeline.StaleBudget) as cm:
             self.run_all(self.session(stale=True))
         self.assertIn("all_stale_budget_ok", str(cm.exception))
+        self.assertEqual(self.calls, [])                    # no kv-bias, tune-run, plan or anything else ran
         sm, calls = self.run_all(self.session({"all_stale_budget_ok": True}, stale=True))
         self.assertTrue(sm["ram_budget_stale"])
         self.assertIn("stale", open(os.path.join(self.tmp, "all_summary.md")).read())
 
-    def test_stale_budget_asks_when_interactive(self):
+    def test_stale_budget_asks_first_when_interactive(self):
         with self.assertRaises(pipeline.StaleBudget):
-            self.run_all(self.session(interactive=True, answers=["y", ""], stale=True))      # tune-run yes, stale: the default (no)
-        s = self.session(interactive=True, answers=["y", "y"] + [""] * 3 + ["y"] * 4, stale=True)
+            self.run_all(self.session(interactive=True, answers=[""], stale=True))          # the stale question: the default, no
+        self.assertEqual(self.calls, [])
+        s = self.session(interactive=True, answers=["y"] + ["y"] * 5 + ["", ""] + [""], stale=True)
         sm, _ = self.run_all(s)
         self.assertTrue(sm["ram_budget_stale"])
 
     def test_interactive_questions_set_d1_d2_d5(self):
-        # tune-run? kv-bias? then (plan, no stale) KLD budget, multi share, time budget, then kld? long-check? presets?
-        # order: tune-run y; the plan; the three values; then kv-bias, kld, long-check, presets
-        s = self.session(interactive=True, answers=["y", "0.005", "0.75", "1800", "y", "y", "y", "y"])
+        # steps first (5), then D2 and D1 (before anything runs), then D5 after the plan
+        s = self.session(interactive=True, answers=["y"] * 5 + ["0.005", "0.75", "1800"])
         sm, calls = self.run_all(s)
         self.assertEqual(s.cfg["kld_budget"], 0.005)
         self.assertEqual(s.cfg["retrieval_multi_min"], 0.75)
         self.assertEqual(s.cfg["retrieval_budget_s"], 1800.0)
         self.assertIn(("long", 1800.0), calls)
 
+    def test_invalid_answer_keeps_the_current_value(self):
+        s = self.session({"retrieval_multi_min": 0.9}, interactive=True, answers=["y"] * 5 + ["", "75", ""])
+        self.run_all(s)
+        self.assertEqual(s.cfg["retrieval_multi_min"], 0.9)
+
     def test_interactive_no_skips_a_step(self):
-        s = self.session(interactive=True, answers=["y", "", "", "", "n", "y", "y", "y"])
+        s = self.session(interactive=True, answers=["y", "n", "y", "y", "y", "", "", ""])
         sm, calls = self.run_all(s)
         self.assertNotIn("bias", [c[0] for c in calls])
         self.assertIn("kv-bias", sm["steps"]["skipped"])
 
-    def test_dry_mode_loads_nothing(self):
+    def test_dry_mode_loads_nothing_and_does_not_project(self):
         sm, calls = self.run_all(self.session({"all_dry": True}))
-        self.assertEqual(calls, [])
-        self.assertTrue(sm["dry"])
-        rows = sm["models"]["m"]["configurations"]
-        self.assertTrue(all(r["kld_mean"] is None for r in rows))
+        self.assertEqual([c[0] for c in calls], ["plan"])
+        self.assertTrue(sm["dry"] and sm["plan_unverified"])
+        self.assertTrue(all(r["kld_mean"] is None for r in sm["models"]["m"]["configurations"]))
+        self.assertIn("unverified", open(os.path.join(self.tmp, "all_summary.md")).read())
+
+    def test_dry_mode_runs_the_real_plan_without_fit_params(self):
+        s = self.session({"all_dry": True, "plan_verify": True})
+        seen = []
+
+        def fake_plan(s_, name, facts, rec, *a, **k):
+            seen.append(s_.cfg["plan_verify"])
+            return {"model": name, "configs": [], "error": "x"}
+        with mock.patch.object(flow, "ram_budget_info", return_value={"measured": False, "bytes": None, "note": "n"}), \
+                mock.patch.object(flow, "local_record", return_value=(None, {})), \
+                mock.patch.object(flow, "context_plan", side_effect=fake_plan), \
+                mock.patch.object(memory, "project", side_effect=AssertionError("llama-fit-params called")), \
+                mock.patch.object(modelsflow, "_bin", return_value="/bin"), mock.patch.object(common.UI, "say"):
+            pipeline.run(s, [self.t])
+        self.assertEqual(seen, [False])
+        self.assertTrue(s.cfg["plan_verify"])               # restored
+        real = flow.plan_projector(types.SimpleNamespace(cfg={"plan_verify": False}), {}, "/m.gguf")
+        self.assertIsNone(real[0])
+
+    def test_failing_steps_are_recorded_and_the_summary_is_written(self):
+        sm, calls = self.run_all(self.session(), bias_raises=True)
+        self.assertIn("kv-bias", sm["failed"])
+        self.assertIn("presets", [c[0] for c in calls])
+        self.assertIn("kv-bias", open(os.path.join(self.tmp, "all_summary.md")).read())
+        sm, calls = self.run_all(self.session(), tune_raises=True)
+        self.assertIn("tune-run", sm["failed"])
+        self.assertNotIn("presets", [c[0] for c in calls])
 
     def test_all_batch_config_runs_dry_from_the_command_line(self):
         cfgf = os.path.join(self.tmp, "c.json")
         json.dump({"all_dry": True, "measurements_store": None}, open(cfgf, "w"))
         work = os.path.join(self.tmp, "w")
         os.makedirs(work)
-        optimize = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "optimize.py")
-        spec = importlib.util.spec_from_file_location("optimize_main", optimize)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
+        mod = self.load_main()
         argv = ["optimize.py", "--work-dir", work, "--batch", "--config", cfgf, "all", "--target", "m=/m.gguf"]
-        doc = {"models": {"m": self.plan}, "ram_budget_stale": False, "warnings": []}
+        doc = {"models": {"m": self.plan}}
         with mock.patch.object(sys, "argv", argv), mock.patch.object(mod.steps, "resolve_targets", return_value=[self.t]), \
+                mock.patch.object(flow, "ram_budget_info", return_value={"measured": False, "bytes": None, "note": "n"}), \
                 mock.patch.object(flow, "step_context_plan", return_value=doc), \
                 mock.patch.object(modelsflow, "_bin", return_value="/bin"), \
                 mock.patch.object(flow, "step_tune_run", side_effect=AssertionError("ran")), \
@@ -3865,14 +3926,50 @@ class TAllPipeline(unittest.TestCase):
                 mock.patch.object(runtune, "step_long_check", side_effect=AssertionError("ran")), \
                 mock.patch.object(common.UI, "say"):
             mod.main()
-        self.assertTrue(os.path.exists(os.path.join(work, "all_summary.md")))
         sm = json.load(open(os.path.join(work, "all_summary.json")))
         self.assertTrue(sm["dry"])
 
-    def test_confirmed_limit(self):
-        self.assertEqual(pipeline.confirmed_limit({"4096": {"ok": True}, "8192": {"ok": False}}), (4096, True))
-        self.assertEqual(pipeline.confirmed_limit({"4096": {"ok": False}, "8192": {"ok": True}}), (8192, False))
-        self.assertEqual(pipeline.confirmed_limit(None), (None, False))
+    def load_main(self):
+        optimize = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "optimize.py")
+        spec = importlib.util.spec_from_file_location("optimize_main", optimize)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_stale_budget_exits_2_and_no_subcommand_does_not_crash(self):
+        work = os.path.join(self.tmp, "w")
+        os.makedirs(work)
+        mod = self.load_main()
+        ri = {"measured": True, "bytes": 1, "stale": True, "note": "STALE: x"}
+        for argv in (["optimize.py", "--work-dir", work, "--batch", "all", "--target", "m=/m.gguf"],
+                     ["optimize.py", "--work-dir", work, "--batch", "--target", "m=/m.gguf"]):
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(mod.steps, "resolve_targets", return_value=[self.t]), \
+                    mock.patch.object(flow, "ram_budget_info", return_value=ri), \
+                    mock.patch.object(modelsflow, "_bin", return_value="/bin"), \
+                    mock.patch.object(flow, "step_tune_run", side_effect=AssertionError("ran")):
+                try:
+                    mod.main()
+                except SystemExit as e:
+                    self.assertEqual(e.code, 2)             # the stale refusal; the no-subcommand call is also `all`
+
+    def test_confirmed_limit_is_capped_by_a_failing_length(self):
+        self.assertEqual(pipeline.confirmed_limit({"4096": {"ok": True}, "8192": {"ok": False}}), (4096, 4096))
+        self.assertEqual(pipeline.confirmed_limit({"4096": {"ok": False}, "8192": {"ok": True}}), (None, 8192))
+        self.assertEqual(pipeline.confirmed_limit(None), (None, None))
+
+    def test_time_estimate_is_per_model_and_counts_doubling_lengths(self):
+        s = self.session({"retrieval_depths": [0.5], "retrieval_tasks": ["single"], "min_ctx": 1024})
+        os.makedirs(os.path.join(self.tmp, "longcheck", "m"))
+        json.dump({"measured_prefill_tps": 100.0}, open(os.path.join(self.tmp, "longcheck", "m", "a.json"), "w"))
+        est, n = pipeline.estimate_long_check_s(s, [self.t, {"name": "other"}], {"m": {"configs": [
+            {"ctx": 4096, "coverage": "compiled"}, {"ctx": 8192, "coverage": "needs build coverage"}]}})
+        self.assertEqual(n, 1)
+        self.assertGreater(est, 4096 / 100.0 * 1.5)        # more than the planned context alone: 1k, 2k, 4k
+        self.assertEqual(pipeline.estimate_long_check_s(s, [{"name": "other"}], {})[0], None)
+
+    def test_kv_bias_runs_before_the_plan_so_the_bias_option_reaches_stage_q(self):
+        sm, calls = self.run_all(self.session())
+        self.assertLess([c[0] for c in calls].index("bias"), [c[0] for c in calls].index("tune"))
 
 
 if __name__ == "__main__":

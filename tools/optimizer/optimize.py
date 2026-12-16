@@ -3,7 +3,7 @@
 the run settings on this machine, and write the build configuration, a model-keyed switch table and llama-server
 presets. Interactive by default; --batch takes everything from --config and flags.
 
-  python3 -I tools/optimizer/optimize.py --work-dir W all                       # the whole flow, interactive
+  python3 -I tools/optimizer/optimize.py --work-dir W all                       # tune-run to presets (kv-bias, KLD, long check), interactive
   python3 -I tools/optimizer/optimize.py --work-dir W --batch --config c.json all
   python3 -I tools/optimizer/optimize.py --work-dir W detect --measure quick --redact W/profile.redacted.json
   python3 -I tools/optimizer/optimize.py --work-dir W models                     # HF / local specs and variants
@@ -365,10 +365,13 @@ def _run(cmd, s, args, targets):
     elif cmd == "validate-phantom":
         flow.step_validate_phantom(s, targets)
     elif cmd == "all":
-        if args.dry:
+        if getattr(args, "dry", False):
             s.cfg["all_dry"] = True
         try:
-            flow.step_all(s, targets, getattr(args, "bin_dir", None))
+            sm = flow.step_all(s, targets, getattr(args, "bin_dir", None))
+            if sm and sm.get("failed"):
+                print("all: failed step(s): %s (see all_summary.md)" % ", ".join(sorted(sm["failed"])), file=sys.stderr)
+                sys.exit(1)
         except pipeline_mod.StaleBudget as e:
             print(e, file=sys.stderr)
             sys.exit(2)
