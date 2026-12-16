@@ -2204,11 +2204,22 @@ void ggml_cuda_mul_mat_vec_q(
     }
 
     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
+    const size_t src1_q8_1_size = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
     const char * src1_q8_1_d = nullptr;
     if (pre_q8) {
         src1_q8_1_d = (const char *) pre_q8->data;
+        // A fused caller may pass a dst that overlaps src1: the gate/up/GLU fusion allows it since #34089, because
+        // src1 is normally quantized into a pool buffer before the matmul writes. Rows left in src1's own buffer by
+        // the Prism transform would be overwritten by blocks that finish early while others still read them, so
+        // read them from a pool copy instead.
+        const char * dst_b = (const char *) dst_d;
+        if (dst_b < src1_q8_1_d + src1_q8_1_size && src1_q8_1_d < dst_b + ggml_nbytes(dst)) {
+            char * copy = src1_q8_1.alloc(src1_q8_1_size);
+            CUDA_CHECK(cudaMemcpyAsync(copy, src1_q8_1_d, src1_q8_1_size, cudaMemcpyDeviceToDevice, stream));
+            src1_q8_1_d = copy;
+        }
     } else {
-        src1_q8_1_d = src1_q8_1.alloc(ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
+        src1_q8_1_d = src1_q8_1.alloc(src1_q8_1_size);
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;

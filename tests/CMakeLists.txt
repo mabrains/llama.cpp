@@ -324,6 +324,7 @@ set_tests_properties(test-llama-context PROPERTIES
 )
 
 llama_build_and_test(test-kv-mean-center.cpp LABEL behavior)
+llama_build_and_test(test-fwht-q8-alias.cpp LABEL behavior LINK ggml)
 llama_build(test-fusion.cpp)
 
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)
