@@ -431,6 +431,10 @@ endif()
 llama_build_and_test(test-prism-hadamard-skip.cpp  LABEL "main behavior")
 
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
+if (GGML_EXT_SYCL_ZC AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # --zc-weights: weights in caller memory wrapped by ggml_backend_dev_buffer_from_host_ptr
+    target_compile_definitions(test-backend-ops PRIVATE GGML_EXT_SYCL_ZC)
+endif()
 
 # the internal ops of the MoE expert cache, on the devices that have them
 llama_build_and_test(test-moe-cache-ops.cpp LINK ggml)

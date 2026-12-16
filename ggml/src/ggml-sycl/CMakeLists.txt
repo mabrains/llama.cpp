@@ -262,6 +262,16 @@ if (GGML_SYCL_HOST_MEM_FALLBACK)
     target_compile_definitions(ggml-sycl PRIVATE GGML_SYCL_HOST_MEM_FALLBACK)
 endif()
 
+# ext: host buffers over caller memory imported into Level Zero (ext-zc.cpp); needs the Level Zero API
+if (GGML_EXT_SYCL_ZC)
+    if (GGML_SYCL_SUPPORT_LEVEL_ZERO_API AND (LEVEL_ZERO_FOUND OR (ZE_LOADER_LIB AND LEVEL_ZERO_DEV_INCLUDE_DIR)))
+        message(STATUS "GGML_EXT_SYCL_ZC: on (runtime switch GGML_EXT_SYCL_ZC=0|1|auto, auto = off)")
+        target_compile_definitions(ggml-sycl PRIVATE GGML_EXT_SYCL_ZC)
+    else()
+        message(WARNING "GGML_EXT_SYCL_ZC needs the Level Zero API (GGML_SYCL_SUPPORT_LEVEL_ZERO_API): not compiled in")
+    endif()
+endif()
+
 if (GGML_SYCL_DEVICE_ARCH)
     message(STATUS "GGML_SYCL_DEVICE_ARCH=${GGML_SYCL_DEVICE_ARCH} (AOT via spir64_gen)")
     # AOT (oneAPI 2026.2) ignores the grf_size<256> kernel property on ESIMD kernels and builds them
