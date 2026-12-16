@@ -82,6 +82,10 @@ def main():
     sw.add_argument("--variants", help="comma-separated '<base or repo>:<quant>' (default: config sweep_variants)")
     sw.add_argument("--kv", help="comma-separated KV types (default: config sweep_kv, else q8_0)")
     sw.add_argument("--ctx", help="comma-separated contexts (default: config sweep_ctx, else every planned one)")
+    kb = sub.add_parser("kv-bias", help="calibrate the per-channel K mean (llama-kv-mean-center) from the model's own answers; cached "
+                                        "per model and build")
+    kb.add_argument("--bin-dir", help="build bin directory with llama-server and llama-kv-mean-center (default: the union build)")
+    kb.add_argument("--force", action="store_true", help="rebuild the bias even when the cache matches")
     tr = sub.add_parser("tune-run", help="measure run configurations per target model")
     tr.add_argument("--stages", default="A,S,C,D,V,R,K", help="stages to run (A needs the rest of the record; e.g. C,R re-runs those; K measures the thinking reserve; G recomputes the drafting agreement from saved outputs)")
     pr = sub.add_parser("presets", help="questionnaire, preset INI, model tune table, request recipes")
@@ -102,7 +106,7 @@ def main():
     sub.add_parser("all", help="the whole flow")
     for p in (rt, ht):
         p.add_argument("--bin-dir", help="build bin directory to test (default: the union build)")
-    for p in (bo, tb, tr, pr, rt, rc, vp, ht, vb, sh, cl):
+    for p in (bo, tb, tr, pr, rt, rc, vp, ht, vb, sh, cl, kb):
         p.add_argument("--target", action="append", default=[], help="name=path of a local model (repeatable)")
         p.add_argument("--with-phantoms", action="store_true", help="add the phantom targets of the recommended variants")
     args = ap.parse_args()
@@ -238,6 +242,14 @@ def _run(cmd, s, args, targets):
         from opt import sweep
         split = lambda x: [y.strip() for y in (x or "").split(",") if y.strip()]  # noqa: E731
         sweep.run(s, split(args.variants), split(args.kv), [int(c) for c in split(args.ctx)])
+        return
+    if cmd == "kv-bias":
+        from opt import kvbias
+        res = kvbias.step_kv_bias(s, targets, bin_dir=getattr(args, "bin_dir", None), force=args.force)
+        for name, r in sorted(res.items()):
+            print("%s: %s" % (name, r.get("bias") if r["ok"] else "FAILED: %s" % r.get("failure")))
+        if not all(r["ok"] for r in res.values()):
+            sys.exit(1)
         return
     if cmd == "phantoms":
         from opt import modelsflow

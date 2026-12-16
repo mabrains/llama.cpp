@@ -83,6 +83,17 @@ DEFAULTS = {
     "keep_synthetic": False,      # keep the synthetic copies after the sweep (each costs its file size minus holes)
     "sweep_local_files": {},      # variant -> path of a real local copy (first shard): measured instead of a synthetic one
     "sweep_route_check": True,    # check routing and finite activations before measuring a file (opt.routecheck)
+    # --- KV bias (opt.kvbias, step kv-bias) ---
+    "kvbias_tokens": 4096,        # corpus size: the model's own greedy answers on the tool prompts, this many tokens in total
+    "kvbias_prompt_set": None,    # prompt-set JSON for the corpus (default: prompt_set, else prompts/prompts.json)
+    "kvbias_request_extra": None, # request fields that switch thinking off (default chat_template_kwargs.enable_thinking=false;
+                                  # {"reasoning_effort": "none"} for a model that honours that instead)
+    "kvbias_max_gzip_ratio": 4.0, # a response or corpus compressing better than this is repetitive and rejected
+    "kvbias_flags": ["-ctk", "q4_0", "-fa", "on"],  # llama-kv-mean-center flags: must match what the preset serves with
+    "kvbias_env": {},             # environment of the calibration run (the preset's rotation switches, e.g. LLAMA_ATTN_ROT_DISABLE)
+    "kvbias_server_args": [],      # extra llama-server arguments for the corpus generation (e.g. -ngl, -c)
+    "kvbias_timeout_s": 7200,     # longest llama-kv-mean-center run
+    "kvbias_ready_s": 900,        # longest wait for the corpus server
     "measure_ctx": "auto",        # context for the spill placement of measure-variants (auto = min_ctx)
 
     # --- configurations / presets ---
