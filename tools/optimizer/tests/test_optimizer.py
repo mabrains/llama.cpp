@@ -13,7 +13,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from opt import buildopts, capabilities, features, flow, gguf, kld, kvbias, longctx, modelinfo, models, quiet, redact, retrieval, tunetable  # noqa: E402
+from opt import buildopts, capabilities, features, flow, gguf, kld, kvbias, kvslope, longctx, memory, modelinfo, models, quiet, redact, retrieval, tunetable  # noqa: E402
 
 
 def _s(b, s):
@@ -2108,6 +2108,70 @@ class TKvOptions(unittest.TestCase):
         o = longctx.kv_options(dict(self.CAPS, fa_quants="all"), {}, {})
         self.assertTrue(all(x["coverage"] == "compiled" for x in o))
         self.assertEqual(longctx.kv_options(self.CAPS, {"kv": False}, {}), [])
+
+
+class TKvSlopes(unittest.TestCase):
+    """opt.kvslope: stage C dry runs per KV option, parsed from llama-fit-params output in memory.project's format (P1a-T04b)."""
+    # per option: (CUDA0 context MiB at 4096, at 32768, Host context MiB at 4096, at 32768)
+    CTX = {("q8_0", "q8_0", False): (100, 800, 0, 0), ("q4_0", "q4_0", False): (60, 460, 0, 0), ("f16", "f16", True): (0, 0, 200, 1600)}
+
+    def _fit(self, args):
+        a = list(args)
+        c = int(a[a.index("-c") + 1])
+        key = (a[a.index("-ctk") + 1], a[a.index("-ctv") + 1], "-nkvo" in a)
+        lo, hi, hlo, hhi = self.CTX[key]
+        f = (c - 4096) / float(32768 - 4096)
+        return "CUDA0 5000 %d 300\nHost 1000 %d 20\n" % (round(lo + (hi - lo) * f), round(hlo + (hhi - hlo) * f))
+
+    def _project(self, bin_dir, model, args):
+        with mock.patch.object(memory, "run",
+                               lambda cmd, timeout=0: (0, self._fit(cmd), "")):
+            return memory.project(bin_dir, model, args)
+
+    def test_slopes_and_fixed_parts(self):
+        opts = [{"k": "q8_0", "v": "q8_0", "bias": False, "nkvo": False, "coverage": "compiled"},
+                {"k": "f16", "v": "f16", "bias": False, "nkvo": True, "coverage": "compiled"}]
+        r = kvslope.run("/b", "/m.gguf", ["-ngl", "99", "-fa", "on"], opts, "/w", [32768, 4096], project=self._project)
+        a, b = r
+        mib = 1 << 20
+        self.assertEqual(a["key"], "q8_0-q8_0")
+        self.assertAlmostEqual(a["vram_per_token"], 700.0 / 28672 * mib, places=3)
+        self.assertAlmostEqual(a["fixed_vram"], (100 - 700.0 / 28672 * 4096) * mib, places=3)
+        self.assertEqual(a["ram_per_token"], 0)
+        self.assertEqual(a["model_vram"], 5000 * mib)
+        self.assertEqual(b["key"], "f16-f16+nkvo")
+        self.assertAlmostEqual(b["ram_per_token"], 1400.0 / 28672 * mib, places=3)
+        self.assertEqual(b["vram_per_token"], 0)
+        self.assertIn("-nkvo", b["args"])
+
+    def test_bias_option_uses_cached_file_or_is_skipped(self):
+        opts = [{"k": "q4_0", "v": "q4_0", "bias": True, "nkvo": False, "coverage": "compiled"}]
+        r = kvslope.run("/b", "/m.gguf", [], opts, "/w", [4096, 32768], project=self._project)
+        self.assertIn("no KV bias file", r[0]["skipped"])
+        with mock.patch.object(kvslope, "find_bias", lambda *a: "/w/bias.gguf"):
+            r = kvslope.run("/b", "/m.gguf", [], opts, "/w", [4096, 32768], project=self._project)
+        self.assertEqual(r[0]["args"][-2:], ["--kv-mean-center", "/w/bias.gguf"])
+        self.assertAlmostEqual(r[0]["vram_per_token"], 400.0 / 28672 * (1 << 20), places=3)
+
+    def test_failed_dry_run_is_recorded_not_raised(self):
+        opts = [{"k": "q8_0", "v": "q8_0", "bias": False, "nkvo": False}]
+        bad = lambda *a: {"ok": False, "devices": {}, "stderr_tail": "boom"}  # noqa: E731
+        r = kvslope.run("/b", "/m.gguf", [], opts, "/w", [4096, 32768], project=bad)
+        self.assertIn("boom", r[0]["skipped"])
+
+    def test_find_bias_needs_the_cache_files(self):
+        with tempfile.TemporaryDirectory() as w:
+            m = os.path.join(w, "m.gguf")
+            open(m, "wb").write(b"x")
+            with mock.patch.object(kvslope, "file_sha256_cached", lambda *a: "ab" * 32), \
+                    mock.patch.object(kvbias, "build_tag", lambda b: "cdcdcdcd"):
+                self.assertIsNone(kvslope.find_bias(w, "/b", m))
+                d = kvbias.cache_dir(w, "ab" * 32, "cdcdcdcd")
+                os.makedirs(d)
+                open(os.path.join(d, kvbias.BIAS_NAME), "wb").write(b"g")
+                self.assertIsNone(kvslope.find_bias(w, "/b", m))
+                open(os.path.join(d, kvbias.META_NAME), "w").write("{}")
+                self.assertEqual(kvslope.find_bias(w, "/b", m), os.path.join(d, kvbias.BIAS_NAME))
 
 
 class TLongctx(unittest.TestCase):

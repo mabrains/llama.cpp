@@ -5,7 +5,7 @@ import re
 import statistics
 import time
 
-from . import bench, buildopts, capabilities, config, features, gguf, modelinfo, phantom, probe, quiet, runtune, tunetable
+from . import bench, buildopts, capabilities, config, features, gguf, kvslope, longctx, modelinfo, phantom, probe, quiet, runtune, tunetable
 from .common import TREE_DIR, log, now_iso, read_json, write_json
 
 
@@ -251,6 +251,16 @@ def tune_placement(s, bin_dir, path, facts, prof, fit_ctx, margin=None):
                       fit_without_margin=rec.get("fitted"))
 
 
+def kv_slopes(s, bin_dir, caps, t, f, ngl):
+    """Stage C, per KV option: the VRAM and RAM slopes and fixed parts (opt.kvslope) for every longctx.kv_options entry."""
+    feats = capabilities.backend_features(bin_dir).get("features") or {}
+    fa_quants = feats.get("FA_QUANTS") if isinstance(feats, dict) else None
+    opts = longctx.kv_options({"kv_types": caps.get("kv_types"), "fa_quants": fa_quants, "flags": caps.get("flags")}, f, s.cfg)
+    base = list(ngl) + ["-fa", "on", "-ub", s.cfg.get("kv_slope_ub") or probe.bench_default(bin_dir, "-ub") or 512]
+    return {"ctx_points": list(s.cfg["slope_ctx_points"]), "base_args": [str(a) for a in base],
+            "options": kvslope.run(bin_dir, t["path"], base, opts, s.work, s.cfg["slope_ctx_points"])}
+
+
 def step_tune_run(s, targets, stages=("A", "S", "C", "D", "V", "R", "K")):
     prof = s.profile()
     bin_dir = chosen_bin(s)
@@ -303,6 +313,8 @@ def step_tune_run(s, targets, stages=("A", "S", "C", "D", "V", "R", "K")):
         rec["placement"] = {"args": ngl, "fit": fit_rec}
         rec["kv_candidates"] = kvs
         rec["budget_mib"] = ctx["budget_mib"]
+        if "C" in stages:
+            rec["kv_slopes"] = kv_slopes(s, bin_dir, caps, t, f, ngl)
         if t.get("kind") == "phantom":
             # a phantom measures speed and memory only: drafting, vision and reasoning need the real weights
             srv = {"note": "phantom: server stages (drafting, vision, reasoning) unmeasured until download"}

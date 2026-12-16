@@ -354,6 +354,15 @@ only when `k-v` is in FA_QUANTS, KV4+bias (`q4_0` with `--kv-mean-center FNAME` 
 twin of each non-bias option (config key `kv_nkvo`; its note says the placement depends on flash attention). Coverage is
 `compiled` when the build has the FA pair (or does not say) and `needs build coverage` otherwise.
 
+Stage C of `tune-run` also runs `opt/kvslope.py`: two `llama-fit-params --fit-print on` dry runs per KV option at the two
+`slope_ctx_points` (the option's `-ctk/-ctv`, `--kv-mean-center <cached bias>` for KV4+bias, `-nkvo`), on the stage-A placement.
+The result is `kv_slopes` in `runtune.json`: `{ctx_points, base_args, options: [...]}`, one record per option with `key`
+(`k-v[+bias][+nkvo]`), `k`, `v`, `bias`, `nkvo`, `coverage`, `args`, and in bytes `vram_per_token`, `ram_per_token`, `fixed_vram`,
+`fixed_ram` (the part that does not grow with the context), `model_vram`, `compute_vram`, `model_ram`, `compute_ram`. VRAM is the
+GPU device's context column, RAM the Host column (where `-nkvo` puts the KV cache). The bias option is `skipped` with a reason when
+the kv-bias step has no cached file for the model and build (`kvslope.find_bias` never generates one); a failed dry run is also a
+`skipped` record. Config key `kv_slope_ub` sets the dry runs' `-ub` (default: the build's).
+
 ## Hugging Face
 
 Official API and resolver URLs only, one request at a time with a minimum gap, cached responses, back-off on HTTP 429
