@@ -2556,5 +2556,84 @@ class TFaPairs(unittest.TestCase):
             self.assertEqual(capabilities.backend_features("/nonexistent/bin")["source"], "none")
 
 
+class TLongctxPlan(unittest.TestCase):
+    """longctx.plan: limits per KV option, YaRN toggle states, Pareto reduction, nearest feasible context (P1a-T05a).
+    A synthetic 9B-like fixture: native 262144, YaRN factor 4 from 262144, invented slopes."""
+    GIB = 1 << 30
+    FACTS = {"native_ctx": 262144, "extension": {"type": "yarn", "factor": 4.0, "orig_ctx": 262144}}
+    BUD = {"vram_bytes": 8 * GIB, "vram_margin_bytes": GIB // 5, "vram_unaccounted_bytes": GIB // 2, "ram_bytes": 4 * GIB}
+
+    @staticmethod
+    def opt(k, v, vram_pt, ram_pt=0, nkvo=False, bias=False, **kw):
+        o = {"key": "%s-%s%s%s" % (k, v, "+bias" if bias else "", "+nkvo" if nkvo else ""), "k": k, "v": v, "bias": bias,
+             "nkvo": nkvo, "coverage": "compiled", "args": ["-ctk", k, "-ctv", v], "vram_per_token": vram_pt,
+             "ram_per_token": ram_pt, "fixed_vram": 0, "fixed_ram": 0, "model_vram": 5 * (1 << 30), "compute_vram": 1 << 29,
+             "model_ram": 0, "compute_ram": 0}
+        o.update(kw)
+        return o
+
+    def options(self):
+        return [self.opt("q8_0", "q8_0", 3000), self.opt("q4_0", "q4_0", 1500),
+                self.opt("f16", "f16", 8000, ram_pt=0)]
+
+    def test_yarn_on_goes_past_native_when_memory_allows(self):
+        r = longctx.plan(self.options(), self.FACTS, {"yarn": "on"}, self.BUD, model="m")
+        by = {c["option"]: c for c in r["configs"]}
+        self.assertEqual(by["q4_0-q4_0"]["ctx"], 1048576)       # capped by orig x factor, memory would allow ~1.2M
+        self.assertTrue(by["q4_0-q4_0"]["yarn"])
+        self.assertIn("--rope-scaling", by["q4_0-q4_0"]["flags"])
+        self.assertEqual(by["q4_0-q4_0"]["name"], "m@long-1024k-yarn")
+        self.assertEqual(by["q4_0-q4_0"]["bound_by"], "the stated extension")
+        self.assertTrue(0 < by["q8_0-q8_0"]["ctx"] < 1048576 and by["q8_0-q8_0"]["bound_by"] == "VRAM")
+        self.assertNotIn("f16-f16", by)                          # 8000 B/token: below native, same as the plain state
+        self.assertIsNone(by["q4_0-q4_0"]["kld_cost"])
+        self.assertIsNone(by["q4_0-q4_0"]["retrieval_verdict"])
+
+    def test_toggle_off_never_exceeds_native_and_has_no_rope_flags(self):
+        r = longctx.plan(self.options(), self.FACTS, {"yarn": "off"}, self.BUD, model="m")
+        self.assertTrue(r["configs"])
+        for c in r["configs"]:
+            self.assertFalse(c["yarn"])
+            self.assertLessEqual(c["ctx"], 262144)
+            self.assertNotIn("--rope-scaling", c["flags"])
+            self.assertNotIn("yarn", c["name"])
+
+    def test_both_states_and_pareto(self):
+        r = longctx.plan(self.options(), self.FACTS, {"yarn": ["off", "on"]}, self.BUD, model="m")
+        off = [c for c in r["configs"] if not c["yarn"]]
+        self.assertEqual(sorted(c["option"] for c in off), ["f16-f16", "q8_0-q8_0"])   # q4_0: same ctx as q8_0, fewer bits
+        self.assertTrue(any(d["option"] == "q4_0-q4_0" and d["by"] == "q8_0-q8_0" for d in r["dropped"]))
+        self.assertEqual(sorted(c["option"] for c in r["configs"] if c["yarn"]), ["q4_0-q4_0", "q8_0-q8_0"])
+
+    def test_ram_budget_binds_nkvo(self):
+        o = [self.opt("q8_0", "q8_0", 0, ram_pt=2000, nkvo=True, model_vram=1 << 30)]
+        r = longctx.plan(o, self.FACTS, {"yarn": "on"}, dict(self.BUD, ram_bytes=self.GIB), model="m")
+        c = r["configs"][0]
+        self.assertEqual(c["bound_by"], "RAM budget")
+        self.assertEqual(c["ctx"], (self.GIB // 2000) // 1024 * 1024)
+
+    def test_request_above_max_reports_nearest_feasible(self):
+        r = longctx.plan(self.options(), self.FACTS, {"yarn": "off"}, dict(self.BUD, requests=[100000, 600000]), model="m")
+        self.assertEqual([x["request"] for x in r["infeasible_requests"]], [600000])
+        self.assertEqual(r["infeasible_requests"][0]["nearest_feasible"], 262144)
+        self.assertEqual(r["infeasible_requests"][0]["bound_by"], "native context")
+        r = longctx.plan(self.options(), self.FACTS, {"yarn": "on"}, dict(self.BUD, requests=[2000000]), model="m")
+        self.assertEqual(r["infeasible_requests"][0]["nearest_feasible"], 1048576)
+
+    def test_skipped_option_and_nothing_fits(self):
+        o = [{"key": "q4_0-q4_0+bias", "k": "q4_0", "v": "q4_0", "bias": True, "nkvo": False, "skipped": "no bias file"},
+             self.opt("f16", "f16", 8000, model_vram=9 * (1 << 30))]
+        r = longctx.plan(o, self.FACTS, {"yarn": "on"}, dict(self.BUD, requests=[4096]), model="m")
+        self.assertEqual(r["configs"], [])
+        self.assertEqual(len(r["skipped"]), 2)
+        self.assertIsNone(r["infeasible_requests"][0]["nearest_feasible"])
+
+    def test_name_collision_and_separator(self):
+        o = [self.opt("q8_0", "q8_0", 3000), self.opt("q8_0", "q8_0", 3000, nkvo=True, ram_pt=0)]
+        o[1]["key"] = "q8_0-q8_0+nkvo"
+        r = longctx.plan(o, self.FACTS, {"yarn": "off"}, self.BUD, cfg={"preset_separator": "~"}, model="m")
+        self.assertTrue(all(c["name"].startswith("m~long-256k") for c in r["configs"]))
+
+
 if __name__ == "__main__":
     unittest.main()

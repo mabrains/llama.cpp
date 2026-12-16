@@ -11,7 +11,7 @@ Rules (no numbers here; the knobs are config keys):
 """
 import math
 
-from . import buildopts
+from . import buildopts, kvslope, probe
 
 
 def _extension(facts):
@@ -120,3 +120,116 @@ def kv_options(build_caps, facts, cfg):
         for k, v, notes in base:
             add(k, v, nkvo=True, notes=notes + [NKVO_NOTE])
     return out
+
+
+# --- context plan (node P1a-T05a, plan section 6.8) ------------------------------------------------------------------
+def _states(toggles):
+    """The YaRN toggle states to plan: a value or a list of values out of on/off (default: on)."""
+    y = (toggles or {}).get("yarn", "on")
+    ys = list(y) if isinstance(y, (list, tuple)) else [y]
+    return list(dict.fromkeys("off" if v in ("off", False, 0, None) else "on" for v in ys))
+
+
+def _bound(avail, fixed, per_token):
+    """Tokens that fit in `avail` bytes after `fixed` bytes; None when the option does not grow with the context."""
+    if per_token is None or per_token <= 0:
+        return None if avail >= fixed else -1
+    return int((avail - fixed) // per_token)
+
+
+def option_limits(opt, budgets):
+    """The memory limits of one slope record in tokens: {vram, ram, mem, binding}; None = unbounded."""
+    vram_avail = (budgets.get("vram_bytes") or 0) - (budgets.get("vram_margin_bytes") or 0) - (budgets.get("vram_unaccounted_bytes") or 0)
+    lv = _bound(vram_avail, (opt.get("model_vram") or 0) + (opt.get("compute_vram") or 0) + (opt.get("fixed_vram") or 0),
+                opt.get("vram_per_token"))
+    ram = budgets.get("ram_bytes")
+    lr = None if ram is None else _bound(ram, (opt.get("model_ram") or 0) + (opt.get("compute_ram") or 0) + (opt.get("fixed_ram") or 0),
+                                         opt.get("ram_per_token"))
+    bounds = [(x, n) for x, n in ((lv, "VRAM"), (lr, "RAM budget")) if x is not None]
+    if not bounds:
+        return {"vram": lv, "ram": lr, "mem": None, "binding": None}
+    m, n = min(bounds)
+    return {"vram": lv, "ram": lr, "mem": max(m, 0), "binding": n}
+
+
+def _bits(opt):
+    return ((probe.kv_bits(opt["k"]) or 0) + (probe.kv_bits(opt["v"]) or 0)) / 2.0
+
+
+def _dominates(q, c):
+    """q dominates c: same YaRN state and bias flag (the bias' quality effect is unknown until KLD), q has at least c's
+    context and KV bits and no -nkvo that c lacks, and is strictly better in one of them. Speed is not compared (hold)."""
+    if (q["yarn"], q["bias"]) != (c["yarn"], c["bias"]) or (q["nkvo"] and not c["nkvo"]):
+        return False
+    ge = q["ctx"] >= c["ctx"] and q["kv_bits"] >= c["kv_bits"]
+    gt = q["ctx"] > c["ctx"] or q["kv_bits"] > c["kv_bits"] or (c["nkvo"] and not q["nkvo"])
+    return ge and gt
+
+
+def plan(options, facts, toggles, budgets, cfg=None, model="model"):
+    """The long-context plan: per YaRN toggle state and KV option the largest feasible context, as configurations.
+
+    `options`: the `kv_slopes["options"]` records of stage C (skipped ones are listed, not planned). `facts`: `native_ctx`,
+    `extension` (as `yarn_args`). `toggles`: `yarn` = on / off / a list of both. `budgets`: `vram_bytes` (free VRAM),
+    `vram_margin_bytes`, `vram_unaccounted_bytes` (flow.unaccounted_vram), `ram_bytes` (rambudget `budget_bytes`; None = not
+    limited), `requests` (contexts asked for). `cfg`: yarn_scale_policy/step, ctx_round (tokens, default 1024),
+    preset_separator.
+
+    limit = min(VRAM limit, RAM-budget limit, native or orig_ctx x factor), rounded down to ctx_round. YaRN is never on at or
+    below native: that state then only gives the plain configuration, so no twin is emitted. Configurations are Pareto-reduced
+    with `_dominates` (flow.pareto_merge needs measured speed and cannot be imported here: flow imports this module).
+    Returns {"configs", "dropped", "skipped", "infeasible_requests"}. Each config has `name` (`<model><sep>long-<N>k[-yarn]`,
+    plus `-<option key>` when two would share a name), `ctx`, `yarn`, `flags` (YaRN flags + the option's args), `option`,
+    `limits`, `bound_by`, and `kld_cost` / `retrieval_verdict` (None until P1a-T10 / P1a-T09 fill them). `infeasible_requests`
+    names each request no configuration holds, with the nearest feasible context (the largest one) and what bounds it."""
+    cfg = cfg or {}
+    rnd = int(cfg.get("ctx_round") or 1024)
+    sep = cfg.get("preset_separator", "@")
+    native = int(facts.get("native_ctx") or 0)
+    policy = {"yarn_scale_policy": cfg.get("yarn_scale_policy", "ratio"), "yarn_scale_step": cfg.get("yarn_scale_step", 0.5)}
+    configs, skipped = [], []
+    for st in _states(toggles):
+        policy["yarn"] = st
+        cap = yarn_args(native + 1, facts, policy)["max_ctx"]    # native, or orig_ctx x factor when allowed and stated
+        for o in options:
+            key = o.get("key") or kvslope.option_key(o)
+            if o.get("skipped"):
+                if st == _states(toggles)[0]:
+                    skipped.append({"option": key, "reason": o["skipped"]})
+                continue
+            lim = option_limits(o, budgets)
+            ctx = (cap if lim["mem"] is None else min(cap, lim["mem"])) // rnd * rnd
+            if ctx <= 0:
+                skipped.append({"option": key, "reason": "no context fits (%s)" % lim["binding"], "toggle": st})
+                continue
+            y = yarn_args(ctx, facts, policy)
+            if st == "on" and not y["on"]:
+                continue
+            bound = lim["binding"] if lim["mem"] is not None and lim["mem"] < cap else ("the stated extension" if cap > native else "native context")
+            configs.append({"name": None, "ctx": ctx, "yarn": y["on"], "yarn_scale": y["scale"], "bias": bool(o.get("bias")),
+                            "nkvo": bool(o.get("nkvo")), "kv": "%s/%s" % (o["k"], o["v"]), "kv_bits": _bits(o), "option": key,
+                            "toggle": st, "bound_by": bound,
+                            "flags": list(y["flags"]) + list(o.get("args") or kvslope.option_args(o, "<bias file>")),
+                            "limits": {"vram": lim["vram"], "ram": lim["ram"], "cap": cap},
+                            "kld_cost": None, "retrieval_verdict": None})
+    kept, dropped = [], []
+    for c in configs:
+        dom = next((q for q in configs if q is not c and _dominates(q, c)), None)
+        if dom:
+            dropped.append(dict(c, dropped="dominated", by=dom["option"]))
+        else:
+            kept.append(c)
+    kept.sort(key=lambda c: (c["yarn"], -c["ctx"], c["option"]))
+    for c in kept:
+        base = "%s%slong-%dk%s" % (model, sep, c["ctx"] // 1024, "-yarn" if c["yarn"] else "")
+        same = sum(1 for q in kept if q["yarn"] == c["yarn"] and q["ctx"] // 1024 == c["ctx"] // 1024)
+        c["name"] = base if same == 1 else "%s-%s" % (base, c["option"])
+    best = max(configs, key=lambda c: c["ctx"], default=None)
+    infeasible = []
+    for r in sorted(set(int(x) for x in (budgets.get("requests") or []))):
+        if not any(c["ctx"] >= r for c in configs):
+            infeasible.append({"request": r, "nearest_feasible": best["ctx"] if best else None,
+                               "nearest_option": best["option"] if best else None,
+                               "bound_by": best["bound_by"] if best else "no option fits",
+                               "reason": "no option holds %d tokens" % r})
+    return {"configs": kept, "dropped": dropped, "skipped": skipped, "infeasible_requests": infeasible}

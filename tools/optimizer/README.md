@@ -363,6 +363,19 @@ GPU device's context column, RAM the Host column (where `-nkvo` puts the KV cach
 the kv-bias step has no cached file for the model and build (`kvslope.find_bias` never generates one); a failed dry run is also a
 `skipped` record. Config key `kv_slope_ub` sets the dry runs' `-ub` (default: the build's).
 
+### Context plan (`opt/longctx.py`)
+
+`longctx.plan(options, facts, toggles, budgets, cfg, model)` turns the stage-C `kv_slopes` options into configurations. Per YaRN
+toggle state (`yarn`: on, off or both) and KV option the limit is `min(VRAM limit, RAM-budget limit, native or orig_ctx x factor)`,
+rounded down to `ctx_round` tokens. The VRAM limit is `(free VRAM - margin - unaccounted VRAM - model - compute - fixed) /
+vram_per_token`; the RAM limit does the same with the Host column against the RAM budget (the `-nkvo` case). YaRN is never on at
+or below native, so the on state only emits configurations above it. Each configuration carries `name`
+(`<model><preset_separator>long-<N>k`, `-yarn` appended when on), the flags (YaRN flags + the option's `-ctk/-ctv`, bias, `-nkvo`),
+`bound_by`, and the empty slots `kld_cost` and `retrieval_verdict` that P1a-T10 and P1a-T09 fill. Dominated configurations are
+dropped (same YaRN state and bias flag, at least the context and KV bits, no extra `-nkvo`); speed is not compared while the
+performance hold lasts, and `flow.pareto_merge` cannot be reused here because it needs measured decode speed. A request in
+`budgets["requests"]` that no configuration holds is listed in `infeasible_requests` with the nearest feasible context and its bound.
+
 ## Hugging Face
 
 Official API and resolver URLs only, one request at a time with a minimum gap, cached responses, back-off on HTTP 429
