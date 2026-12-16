@@ -265,11 +265,17 @@ runner passes `pool`, paragraphs of the model's own output), the needles are "Th
 `lengths(min_ctx, planned_ctx, reserve)` gives min_ctx doubled up to the planned context minus the reserve;
 `build_item(tok, task, depth, length)` fits a prompt to at most that many tokens (within one unit) through a tokenizer
 object with `count(text)` (`ServerTokenizer` = the server's `/tokenize`; `WordTokenizer` is the test stub);
-`score(item, answer)` drops reasoning blocks and needs each expected number as a whole number (a wrong needle's value
-fails single and multikey); `verdict(rows)` applies `retrieval_pass` (strict per length). Same seed and config give
+`score(item, answer)` needs each expected number as a whole number (plain, or thousands-grouped `1,234,567`; a wrong needle's
+value fails single and multikey; multivalue ignores extra values). The runner must send thinking off where it can and score
+only `message.content`, never `reasoning_content`; `strip_reasoning` is the safety net (matched blocks, a lone `</think>`,
+Harmony final channel, Gemma `<|channel>thought...<channel|>`; an unclosed block = no answer). The target needle sits at
+`depth` (`needle_fraction` reports it); other needles are spread at seeded depths. `ServerTokenizer` takes `http://host:port`
+or `unix:/path.sock`, raises `TokenizerError` (naming the URL) and needs O(log n) `/tokenize` calls per item (`tokenize_calls`).
+The length budget reserves `retrieval_max_tokens` plus the chat-template overhead (measured via `/apply-template`, else
+`retrieval_template_reserve`, 64); `verdict(rows)` applies `retrieval_pass` (strict per length). Same seed and config give
 byte-identical prompts. Config keys: `retrieval_seed`, `retrieval_depths`, `retrieval_tasks`,
 `retrieval_needle_value_digits`, `retrieval_max_tokens`, `retrieval_multi_n`, `retrieval_pass`, `retrieval_multi_min`,
-`retrieval_budget_s`.
+`retrieval_budget_s`, `retrieval_template_reserve`.
 
 ## User-facing toggles
 

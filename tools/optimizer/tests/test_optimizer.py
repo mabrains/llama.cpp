@@ -2138,27 +2138,118 @@ class TRetrieval(unittest.TestCase):
         self.assertTrue(v[100]["ok"])
         self.assertFalse(v[200]["ok"])
 
-    def test_server_tokenizer(self):
-        class R:
-            def __init__(self, b):
-                self.b = b
+    def test_server_tokenizer_unix_and_errors(self):
+        import http.server
+        import socketserver
+        import threading
 
-            def __enter__(self):
-                return self
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                n = int(self.headers["Content-Length"])
+                body = json.loads(self.rfile.read(n))
+                if self.path == "/tokenize":
+                    out = {"tokens": list(range(len(body["content"].split())))}
+                else:
+                    out = {"prompt": "<s>user x\n"}
+                data = json.dumps(out).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
 
-            def __exit__(self, *a):
-                return False
+            def log_message(self, *a):
+                pass
 
-            def read(self):
-                return self.b
-        seen = []
+        class S(socketserver.UnixStreamServer):
+            def get_request(self):
+                r, _ = super().get_request()
+                return r, ("local", 0)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "t.sock")
+            srv = S(path, H)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                t = retrieval.ServerTokenizer("unix:" + path, timeout=5)
+                self.assertEqual(t.count("a b c"), 3)
+                self.assertEqual(t.template_overhead(), 1)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                th.join()
+            with self.assertRaises(retrieval.TokenizerError) as cm:    # the socket is closed now
+                t.count("a b")
+            self.assertIn(path, str(cm.exception))
+        with self.assertRaises(retrieval.TokenizerError):
+            retrieval.ServerTokenizer("ftp://x")
+        self.assertIsNone(retrieval.ServerTokenizer("unix:" + path).template_overhead())
 
-        def opener(req, timeout):
-            seen.append((req.full_url, json.loads(req.data)))
-            return R(b'{"tokens": [1, 2, 3]}')
-        t = retrieval.ServerTokenizer("http://x:1/", opener=opener)
-        self.assertEqual(t.count("hi"), 3)
-        self.assertEqual(seen[0][0], "http://x:1/tokenize")
+    def test_reasoning_blocks(self):
+        it = {"task": "single", "expected": ["1234567"], "others": []}
+
+        def ok(a):
+            return retrieval.score(it, a)["passed"]
+        self.assertFalse(ok("candidate 1234567 maybe\n</think>\n9999999"))      # lone closer: only the text after it
+        self.assertTrue(ok("wrong 9999999 first\n</think>\n1234567"))
+        self.assertTrue(ok("a <think>x 1</think> b </think> 1234567"))
+        self.assertFalse(ok("<think>1234567"))
+        harmony = "<|channel|>analysis<|message|>maybe 9999999<|end|><|start|>assistant<|channel|>final<|message|>1234567<|return|>"
+        self.assertTrue(ok(harmony))
+        self.assertFalse(ok("<|channel|>analysis<|message|>1234567<|end|>"))
+        self.assertFalse(ok(harmony.replace("1234567", "7654321")))
+        self.assertFalse(ok("<|channel>thought\n1234567<channel|>9999999"))
+        self.assertTrue(ok("<|channel>thought\n9999999<channel|>1234567"))
+        self.assertFalse(ok("<|channel>thought\n1234567"))
+
+    def test_digit_joining(self):
+        it = {"task": "single", "expected": ["1234567"], "others": []}
+
+        def ok(a):
+            return retrieval.score(it, a)["passed"]
+        self.assertTrue(ok("1,234,567"))
+        self.assertTrue(ok("1.234.567."))
+        self.assertTrue(ok("1234567"))
+        self.assertFalse(ok("12.34567"))
+        self.assertFalse(ok("1234,567"))
+        self.assertFalse(ok("1234-567"))
+
+    def test_call_count_is_logarithmic(self):
+        class C:
+            n = 0
+            w = retrieval.WordTokenizer()
+
+            def count(self, t):
+                self.n += 1
+                return self.w.count(t)
+        small, big = C(), C()
+        a = retrieval.build_item(small, "single", 0.5, 2000)
+        b = retrieval.build_item(big, "single", 0.5, 64000)
+        self.assertEqual(a["tokenize_calls"], small.n)
+        self.assertLess(a["tokenize_calls"], 40)
+        self.assertLess(b["tokenize_calls"], 60)
+        self.assertLessEqual(b["tokens"], 64000)
+        self.assertGreater(b["tokens"], 64000 - 60)
+
+    def test_target_fraction_and_spread(self):
+        for task in ("multikey", "multivalue"):
+            for d in (0.1, 0.5, 0.9):
+                it = retrieval.build_item(self.tok, task, d, 3000)
+                self.assertAlmostEqual(it["needle_fraction"], d, delta=0.05)
+        mv = retrieval.build_item(self.tok, "multivalue", 0.5, 3000)
+        pos = sorted(mv["prompt"].index(v) for v in mv["expected"])
+        gaps = [b - a for a, b in zip(pos, pos[1:])]
+        self.assertGreater(min(gaps), 200)           # not adjacent
+
+    def test_template_reserve_and_pass_rule(self):
+        self.assertEqual(retrieval.reserve_for(self.tok), 64 + 64)
+        self.assertEqual(retrieval.lengths(1024, 2048, tok=self.tok), [1024 - 128, 2048 - 128])
+
+        class T:
+            def template_overhead(self):
+                return 10
+        self.assertEqual(retrieval.reserve_for(T(), {"retrieval_max_tokens": 5}), 15)
+        with self.assertRaises(ValueError):
+            retrieval.verdict([], {"retrieval_pass": "lenient"})
 
 
 if __name__ == "__main__":

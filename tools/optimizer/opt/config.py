@@ -116,6 +116,7 @@ DEFAULTS = {
     "retrieval_tasks": ["single", "multikey", "multivalue"],  # RULER-style task names
     "retrieval_needle_value_digits": 7,  # digits of a needle value
     "retrieval_max_tokens": 64,   # answer budget (also the output reserve subtracted from each length)
+    "retrieval_template_reserve": 64,  # tokens the chat template adds, when the tokenizer cannot measure it
     "retrieval_multi_n": 4,       # needles of multikey, values of multivalue
     "retrieval_pass": "strict",   # per length: all single-needle depths pass and >= retrieval_multi_min of the multi items
     "retrieval_multi_min": 0.9,
