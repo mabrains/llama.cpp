@@ -494,6 +494,10 @@ without root:
 
     deploy/run_on_target.sh --work <work> --config <config.json> --target <name>=<model.gguf> [--tune]
 
+Dry run on a machine without a build or models (what P1-T18b does): add `--skip-build --bin-dir <any dir>`,
+`--detect-measure none` (device enumeration only, no benchmark) and `--skip-quiet`. `--skip-build` skips build-options,
+build and verify-build (it has no `--bin-dir`); each skip is printed. Without `--target`, check-load is skipped too.
+
 Steps, in order, each logged to `<work>/deploy/logs/<step>.log`: `detect --measure quick --redact`, `quiet`,
 `build-options`, `build-union` (the build), `verify-build`, `check-load` (only with `--target`), and with `--tune`
 also `tune-run` and `presets`. `--tune` is off by default because it measures speed (the script says so before it

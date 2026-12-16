@@ -57,5 +57,57 @@ class DeployRedaction(unittest.TestCase):
             self.assertIn("redaction incomplete", r.stderr)
 
 
+STUB = """import sys
+args = sys.argv[1:]
+with open(__import__("os").environ["STUB_CALLS"], "a") as f:
+    f.write(" ".join(args) + "\\n")
+if "detect" in args:
+    out = args[args.index("--redact") + 1]
+    open(out, "w").write('{"hostname": "%s"}' % "zz-testhost-77")
+"""
+
+
+class DryRun(unittest.TestCase):
+    def run_script(self, d, extra):
+        stub = os.path.join(d, "stub_optimize.py")
+        with open(stub, "w") as f:
+            f.write(STUB)
+        calls = os.path.join(d, "calls.txt")
+        env = dict(os.environ, RUN_ON_TARGET_OPTIMIZE=stub, STUB_CALLS=calls, REDACT_EXTRA=HOST)
+        r = subprocess.run(["bash", SCRIPT, "--work", os.path.join(d, "w")] + extra, env=env,
+                           capture_output=True, text=True, timeout=120)
+        return r, calls
+
+    def test_dry_run(self):
+        with tempfile.TemporaryDirectory() as d:
+            r, calls = self.run_script(d, ["--skip-build", "--skip-quiet", "--detect-measure", "none",
+                                           "--bin-dir", os.path.join(d, "bin")])
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            with open(calls) as f:
+                lines = f.read().splitlines()
+            self.assertEqual(len(lines), 1, lines)
+            self.assertIn("detect --measure none", lines[0])
+            for word in ("== quiet == skipped", "== build-options == skipped", "== verify-build == skipped",
+                         "== check-load == skipped"):
+                self.assertIn(word, r.stdout)
+            bundles = [n for n in os.listdir(os.path.join(d, "w", "deploy")) if n.endswith(".tar.gz")]
+            self.assertEqual(len(bundles), 1)
+            x = os.path.join(d, "x")
+            os.makedirs(x)
+            subprocess.run(["tar", "xzf", os.path.join(d, "w", "deploy", bundles[0]), "-C", x], check=True)
+            text = ""
+            for root, _dirs, files in os.walk(x):
+                for n in files:
+                    with open(os.path.join(root, n)) as f:
+                        text += f.read()
+            self.assertNotIn(HOST, text)
+
+    def test_skip_build_needs_bin_dir(self):
+        with tempfile.TemporaryDirectory() as d:
+            r, _ = self.run_script(d, ["--skip-build"])
+            self.assertEqual(r.returncode, 2)
+            self.assertIn("requires --bin-dir", r.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
