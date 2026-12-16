@@ -13744,6 +13744,22 @@ struct test_generic_op : public test_case {
                 continue;
             }
 
+            // ARGSORT / TOP_K: random floats can tie inside a row, and backends order ties differently (a flaky index
+            // mismatch); give every element of the backing a distinct value, as test_argsort does
+            if ((op == GGML_OP_ARGSORT || op == GGML_OP_TOP_K) && i == 0 && t->type == GGML_TYPE_F32) {
+                ggml_tensor * b    = t->view_src ? t->view_src : t;
+                const int64_t nels = ggml_nelements(b);
+                if (nels > 0 && nels <= (1 << 24)) {  // integers up to 2^24 are exact in F32
+                    std::vector<float> data(nels);
+                    for (int64_t j = 0; j < nels; j++) {
+                        data[j] = (float) (j - nels / 2);
+                    }
+                    std::shuffle(data.begin(), data.end(), rng);
+                    ggml_backend_tensor_set(b, data.data(), 0, nels * sizeof(float));
+                    continue;
+                }
+            }
+
             // MUL_MAT with GGML_HINT_SRC0_IS_HADAMARD: the CPU runs a fast Walsh-Hadamard transform instead of the
             // matmul, which is only equal to the matmul when src0 is the (scaled) Hadamard matrix (as test_mul_mat_hadamard does)
             if (op == GGML_OP_MUL_MAT && i == 0 && op_params[1] == GGML_HINT_SRC0_IS_HADAMARD &&
