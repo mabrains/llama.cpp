@@ -127,6 +127,9 @@ DEFAULTS = {
     "retrieval_pass": "strict",   # per length: all single-needle depths pass and >= retrieval_multi_min of the multi items
     "retrieval_multi_min": 0.9,
     "retrieval_budget_s": None,   # time budget of the install-time long check (asked per install when null)
+    "retrieval_budget_margin": 0.5,  # long-check: an item starts only if elapsed + estimated time x (1 + this) fits the budget
+    "retrieval_request_timeout_s": 3600,  # long-check: longest wait for one answer
+    "retrieval_ready_s": 900,     # long-check: longest wait for the server to load
     "yarn": "on",                 # YaRN for contexts above native: off keeps it out (a requested context then is infeasible)
     "yarn_scale_policy": "ratio", # ratio: the smallest scale >= ctx/native (step below), capped at the factor; card: the factor
     "yarn_scale_step": 0.5,       # the ratio policy rounds the scale up to a multiple of this

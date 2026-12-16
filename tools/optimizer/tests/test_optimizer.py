@@ -2,6 +2,7 @@
 import io
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -13,7 +14,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from opt import buildopts, capabilities, features, flow, modelsflow, recommend, gguf, kld, kvbias, kvslope, longctx, memory, modelinfo, models, quiet, redact, retrieval, tunetable  # noqa: E402
+from opt import buildopts, capabilities, features, flow, modelsflow, recommend, gguf, kld, kvbias, kvslope, longctx, memory, modelinfo, models, quiet, redact, retrieval, runtune, tunetable  # noqa: E402
 
 
 def _s(b, s):
@@ -3104,6 +3105,171 @@ class THFOffline(unittest.TestCase):
             self.assertEqual(c.exception.code, 2)
             self.assertTrue(seen["offline"])
             self.assertIn("not in the HF cache", err.getvalue())
+
+
+class FakeLlamaServer:
+    """A fake llama-server on a local port: /tokenize (words and punctuation), /v1/chat/completions that answers from the needle
+    sentences in the prompt (mode "ok"), with an empty content and a reasoning text ("think"), or a wrong number ("wrong")."""
+    def __init__(self, mode="ok", tps=2000.0):
+        import http.server
+        import threading
+        outer = self
+        self.mode, self.tps, self.bodies = mode, tps, []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if self.path == "/tokenize":
+                    out, code = {"tokens": list(range(len(re.findall(r"\w+|[^\w\s]", body["content"]))))}, 200
+                elif self.path == "/v1/chat/completions":
+                    outer.bodies.append(body)
+                    out, code = outer.answer(body), 200
+                else:
+                    out, code = {"error": "not found"}, 404
+                data = json.dumps(out).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *a):
+                pass
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def answer(self, body):
+        prompt = body["messages"][0]["content"]
+        m = re.search(r"access code for (\w+ \w+)[?,]", prompt.split("\n\n")[-1])
+        vals = re.findall(r"The access code for %s is (\d+)\." % re.escape(m.group(1)), prompt)
+        text = ", ".join(vals)
+        msg = {"content": text}
+        if self.mode == "think":
+            msg = {"content": "", "reasoning_content": "let me think about " + text}
+        elif self.mode == "wrong":
+            msg = {"content": "1234567"}
+        n = len(re.findall(r"\w+|[^\w\s]", prompt))
+        return {"choices": [{"message": msg, "finish_reason": "stop"}], "timings": {"prompt_n": n, "prompt_per_second": self.tps}}
+
+    # the bench.Server surface stage_l uses
+    def url(self, path):
+        return "http://127.0.0.1:%d%s" % (self.port, path)
+
+    def post(self, path, body, timeout=900):
+        import urllib.request
+        req = urllib.request.Request(self.url(path), data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read())
+
+    def alive(self):
+        return True
+
+    def wait_exit(self, timeout=30):
+        return False
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class TLongCheck(unittest.TestCase):
+    CFG = {"retrieval_depths": [0.1, 0.9], "retrieval_tasks": ["single", "multikey", "multivalue"], "retrieval_request_timeout_s": 30}
+
+    def run_grid(self, mode="ok", **kw):
+        fake = FakeLlamaServer(mode)
+        try:
+            return runtune.stage_l(fake, dict(self.CFG, **kw.pop("cfg", {})), kw.pop("ctx", 1200), 600, **kw), fake
+        finally:
+            fake.close()
+
+    def test_grid_has_a_cell_per_task_length_depth(self):
+        g, fake = self.run_grid()
+        self.assertEqual(g["lengths"], [472, 1072])
+        self.assertEqual(g["n_items"], 2 * 3 * 2)
+        self.assertEqual(len(g["cells"]), 12)
+        self.assertTrue(all(c["pass"] is True for c in g["cells"]), [c for c in g["cells"] if not c["pass"]])
+        self.assertEqual({(c["task"], c["length"], c["depth"]) for c in g["cells"]},
+                         {(t, n, d) for t in ("single", "multikey", "multivalue") for n in (472, 1072) for d in (0.1, 0.9)})
+        for key in ("duration_s", "measured_prefill_tps", "n_items", "budget_margin"):
+            self.assertIn(key, g)
+        self.assertEqual(g["budget_margin"], 0.5)
+        self.assertEqual(g["measured_prefill_tps"], 2000.0)
+        self.assertTrue(g["verdict"][472]["ok"] and g["verdict"][1072]["ok"])
+        self.assertTrue(g["thinking_off_ok"])
+        b = fake.bodies[0]                                   # greedy, thinking off, no prompt cache, small answer budget
+        self.assertEqual((b["temperature"], b["top_k"], b["max_tokens"], b["cache_prompt"]), (0, 1, 64, False))
+        self.assertEqual(b["chat_template_kwargs"], {"enable_thinking": False})
+
+    def test_wrong_answers_fail_the_length(self):
+        g, _ = self.run_grid("wrong")
+        self.assertTrue(all(c["pass"] is False for c in g["cells"]))
+        self.assertFalse(g["verdict"][472]["ok"])
+        self.assertEqual(g["cells"][0]["answer"], "1234567")
+
+    def test_thinking_not_off_is_recorded(self):
+        g, _ = self.run_grid("think")
+        self.assertFalse(g["thinking_off_ok"])
+        self.assertTrue(all(c["pass"] is False and c["reasoning_chars"] > 0 for c in g["cells"]))
+
+    def test_budget_skips_items_instead_of_failing_them(self):
+        # 472-token prompts at 10 tok/s take ~47 s each: with a 60 s budget only the first item fits
+        fake = FakeLlamaServer("ok", tps=10.0)
+        try:
+            g = runtune.stage_l(fake, dict(self.CFG), 1200, 600, budget_s=60)
+        finally:
+            fake.close()
+        ran = [c for c in g["cells"] if c["pass"] is not None]
+        self.assertEqual(len(ran), 1)
+        self.assertEqual(g["n_items"], 12)
+        self.assertTrue(all(c["skipped"] == "budget" for c in g["cells"] if c["pass"] is None))
+        self.assertTrue(g["budget_exhausted"])
+        self.assertIsNone(g["verdict"])                       # an incomplete grid has no verdict
+
+    def test_server_args_with_tools_agent_mcp_or_connect_are_refused(self):
+        for bad in (["--tools", "x"], ["--tools=all"], ["--ui-mcp-proxy"], ["--agent"], ["--mcp-config", "f"], ["--connect=h"]):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                runtune.refuse_server_args(["-c", 4096] + bad)
+        runtune.refuse_server_args(["-c", 4096, "-ctk", "q8_0", "-m", "/models/mcp-tools/x.gguf"])   # values are not options
+        with mock.patch.object(runtune.bench, "Server", side_effect=AssertionError("server started")):
+            with self.assertRaises(ValueError):
+                runtune.run_long_check("/bin", "/m.gguf", ["--tools", "x"], {}, self.CFG, 1200, 600, 1, None, "n", "/nonexistent/o.json")
+
+    def test_run_long_check_writes_the_grid(self):
+        fake = FakeLlamaServer()
+
+        class Srv:
+            def __init__(self, *a, **k):
+                self.vs, self.failure = None, None
+
+            def __enter__(self):
+                return types.SimpleNamespace(url=fake.url, post=fake.post, alive=fake.alive, wait_exit=fake.wait_exit,
+                                             ready=lambda timeout=0: True, vs=None, port=fake.port)
+
+            def __exit__(self, *a):
+                pass
+        try:
+            with tempfile.TemporaryDirectory() as d, mock.patch.object(runtune.bench, "Server", Srv):
+                out = os.path.join(d, "g", "c.json")
+                g = runtune.run_long_check("/bin", "/m.gguf", ["-c", 1200], {}, dict(self.CFG), 1200, 600, 1, None, "m@long-1k", out)
+                with open(out) as f:
+                    saved = json.load(f)
+            self.assertEqual(saved["config"], "m@long-1k")
+            self.assertEqual(len(saved["cells"]), 12)
+            self.assertEqual(saved["args"], ["-c", "1200"])
+            self.assertTrue(g["verdict"])
+        finally:
+            fake.close()
+
+    def test_ubatch_comes_from_verified_points_not_from_speed(self):
+        rec = {"stages": {"C": [{"point": {"ub": 512, "kv": "q8_0", "tg": 99}, "verified": {"ctx": 8192}},
+                                {"point": {"ub": 128, "kv": "q8_0", "tg": 1}, "verified": {"ctx": 8192}},
+                                {"point": {"ub": 256, "kv": "q4_0", "tg": 50}, "verified": {"ctx": 65536}}], "A": []}}
+        self.assertEqual(runtune.long_check_ub(rec, 4096, "q8_0"), (128, {}))
+        self.assertEqual(runtune.long_check_ub(rec, 4096, "q4_0"), (256, {}))
+        self.assertEqual(runtune.long_check_ub({}, 4096, "f16"), (256, {}))
 
 
 if __name__ == "__main__":

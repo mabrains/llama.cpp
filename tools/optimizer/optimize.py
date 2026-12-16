@@ -120,12 +120,21 @@ def main():
                     "the form --run-arg=-x); the values go to llama-server verbatim after the model arguments, in every run; "
                     "--tools, --ui-mcp-proxy, --agent, MCP options and --connect are refused (exit 2)")
     cl.add_argument("--tag", help="name of this check in the results (default: the build directory)")
+    lc = sub.add_parser("long-check", help="stage L: generated retrieval prompts (needle in a haystack) against one llama-server per "
+                        "long-context configuration of the plan; greedy, thinking off, time budget; writes a grid JSON per configuration")
+    lc.add_argument("--bin-dir", help="build bin directory with llama-server (default: the union build)")
+    lc.add_argument("--config-name", action="append", default=[], help="check only this planned configuration (repeatable)")
+    lc.add_argument("--budget-s", type=float, help="time budget of the whole check, seconds (config retrieval_budget_s)")
+    lc.add_argument("--out-dir", help="where the grid JSON files go (default: <work>/longcheck/<model>)")
+    lc.add_argument("--run-arg", action="append", default=[], help="one extra llama-server argument (repeatable; use --run-arg=-x for a value that "
+                    "starts with '-'); --tools, --ui-mcp-proxy, --agent, MCP options and --connect are refused (exit 2)")
+    lc.add_argument("--port", type=int, default=18089)
     sub.add_parser("all", help="the whole flow")
     tr.add_argument("--dry-only", action="store_true", help="only the placement fit and the KV slopes of stage C (llama-fit-params projections): "
                     "no llama-server or llama-bench run; needs --stages C; merges placement, kv_slopes and kv_slopes_dry into an existing record")
     for p in (rt, ht, tr):
         p.add_argument("--bin-dir", help="build bin directory to test (default: the union build)")
-    for p in (bo, tb, tr, pr, rt, rc, vp, ht, vb, sh, cl, kb):
+    for p in (bo, tb, tr, pr, rt, rc, vp, ht, vb, sh, cl, kb, lc):
         p.add_argument("--target", action="append", default=[], help="name=path of a local model (repeatable)")
         p.add_argument("--with-phantoms", action="store_true", help="add the phantom targets of the recommended variants")
     args = ap.parse_args()
@@ -246,6 +255,21 @@ def _run(cmd, s, args, targets):
         except _flow.BuildMissing as e:
             print("check-load: %s" % e, file=sys.stderr)
             sys.exit(2)
+        return
+    if cmd == "long-check":
+        from opt import flow as _flow, runtune
+        try:
+            res = runtune.step_long_check(s, targets, bin_dir=getattr(args, "bin_dir", None), names=set(args.config_name),
+                                          budget_s=args.budget_s, out_dir=args.out_dir, run_args=args.run_arg, port=args.port)
+        except ValueError as e:
+            print("long-check: %s" % e, file=sys.stderr)
+            sys.exit(2)
+        except _flow.BuildMissing as e:
+            print("long-check: %s" % e, file=sys.stderr)
+            sys.exit(2)
+        print(json.dumps(res, indent=1))
+        if any(r.get("failure") or r.get("error") for m in res.values() for r in m.values() if isinstance(r, dict)):
+            sys.exit(1)
         return
     if cmd == "speed-history":
         from opt import speedhist

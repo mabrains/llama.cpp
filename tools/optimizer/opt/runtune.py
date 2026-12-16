@@ -21,7 +21,7 @@ import struct
 import time
 import zlib
 
-from . import bench, memory, probe, quiet
+from . import bench, config, memory, probe, quiet
 from .common import TOOL_DIR, TREE_DIR, log, now_iso, write_json
 from .gguf import GGML_TYPES
 
@@ -476,3 +476,188 @@ def verify_contexts(ctx, rec, points, guarded=None):
                   "slope_mib_per_token": sl["mib_per_token"], "estimated_ctx": est, "native_ctx": native, "verified": v,
                   "tries": tries, "unaccounted_mib": unacc})
     return C
+
+
+# ------------------------------------------------------------------------------------------------ stage L (long check)
+# Stage L sends generated retrieval prompts (opt.retrieval) to one llama-server per long-context configuration and scores
+# the answers. PERFORMANCE HOLD: `measured_prefill_tps` and `duration_s` are run records stored with the result and used
+# only to keep the run inside its time budget. The planner must not use them for tuning, and `long-check` never picks or
+# ranks configurations by speed: every configuration of the plan is checked, in the plan's order.
+def refuse_server_args(args):
+    """Raise ValueError when `args` holds a llama-server option that gives a model tools or reaches out (never passed)."""
+    from . import loadcheck
+    for a in args:
+        a = str(a)
+        why = loadcheck.refused_run_arg(a) if a.startswith("-") else None
+        if why:
+            raise ValueError(why)
+
+
+def _cell(it, **kw):
+    return dict({"id": it["id"], "task": it["task"], "length": it["target_tokens"], "depth": it["depth"], "tokens": it["tokens"],
+                 "needle_fraction": it["needle_fraction"]}, **kw)
+
+
+def stage_l(srv, cfg, ctx, min_ctx, budget_s=None, pool=None, extra=None):
+    """The retrieval grid on a ready server (`srv.post`, `srv.url`, `srv.alive`): per (length, task, depth) one greedy request,
+    thinking off by the request recipe, score of `message.content` only. Lengths: min_ctx doubling up to `ctx` (retrieval.lengths).
+    Budget: an item starts only while elapsed + (its tokens / the last measured prefill rate) x (1 + retrieval_budget_margin)
+    fits `budget_s` (None = no limit); the rest are `skipped`, not failed. Returns the grid dict (see the module comment above
+    for how its speed fields may be used)."""
+    from . import kvbias, retrieval
+    t0 = time.time()
+    margin = float(cfg.get("retrieval_budget_margin", 0.5))
+    timeout = int(cfg.get("retrieval_request_timeout_s", 3600))
+    tok = retrieval.Counter(retrieval.ServerTokenizer(srv.url("")))
+    lens = retrieval.lengths(min_ctx, ctx, cfg=cfg, tok=tok.tok)
+    extra = dict(extra if extra is not None else kvbias.request_extra(cfg), cache_prompt=False)   # every prefill is a full one
+    seed, max_tokens = int(cfg.get("retrieval_seed", 1)), int(cfg.get("retrieval_max_tokens", 64))
+    cells, rate, failure, exhausted = [], None, None, False
+    answered = thinking = 0
+    for n in lens:
+        for task in cfg.get("retrieval_tasks") or retrieval.DEFAULTS["retrieval_tasks"]:
+            for d in cfg.get("retrieval_depths") or retrieval.DEFAULTS["retrieval_depths"]:
+                stub = {"id": "%s-%d-d%g" % (task, n, d), "task": task, "target_tokens": n, "depth": d, "tokens": None,
+                        "needle_fraction": None}
+                if failure:
+                    cells.append(_cell(stub, **{"pass": None, "skipped": failure}))
+                    continue
+                elapsed = time.time() - t0
+                est = n / rate if rate else 0.0
+                if budget_s is not None and (exhausted or elapsed + est * (1 + margin) > budget_s):
+                    exhausted = True
+                    cells.append(_cell(stub, **{"pass": None, "skipped": "budget"}))
+                    continue
+                try:
+                    it = retrieval.build_item(tok, task, d, n, cfg, pool)
+                except (ValueError, retrieval.TokenizerError) as e:
+                    cells.append(_cell(stub, **{"pass": False, "error": "item: %s" % e}))
+                    continue
+                try:
+                    r = _chat(srv, [{"role": "user", "content": it["prompt"]}], max_tokens, extra, "greedy", seed, timeout)
+                except Exception as e:  # noqa: BLE001
+                    cells.append(_cell(it, **{"pass": False, "error": str(e)[:300]}))
+                    if not srv.alive() or srv.wait_exit():
+                        failure = "server died"
+                    continue
+                msg = ((r.get("choices") or [{}])[0].get("message") or {})
+                content = msg.get("content") or ""
+                reasoning = msg.get("reasoning_content") or ""
+                t = r.get("timings") or {}
+                sc = retrieval.score(it, content)
+                answered += 1
+                thinking += 1 if (not content.strip() and reasoning.strip()) else 0
+                if t.get("prompt_per_second"):
+                    rate = float(t["prompt_per_second"])
+                cells.append(_cell(it, **{"pass": sc["passed"], "fraction": sc["fraction"], "found": sc["found"],
+                                          "wrong_needle": sc["wrong_needle"], "answer": content[:200], "reasoning_chars": len(reasoning),
+                                          "finish": (r.get("choices") or [{}])[0].get("finish_reason"), "prompt_n": t.get("prompt_n"),
+                                          "prompt_tps": t.get("prompt_per_second"), "wall_s": round(r.get("_wall_s") or 0, 1)}))
+    ran = [c for c in cells if c["pass"] is not None]
+    done = [c for c in ran if c.get("prompt_tps") and c.get("prompt_n")]
+    longest = max(done, key=lambda c: c["prompt_n"], default=None)
+    rows = [{"task": c["task"], "target_tokens": c["length"], "passed": bool(c["pass"])} for c in ran]
+    return {"cells": cells, "n_items": len(cells), "n_run": len(ran), "duration_s": round(time.time() - t0, 1),
+            "measured_prefill_tps": longest["prompt_tps"] if longest else None, "budget_s": budget_s, "budget_margin": margin,
+            "budget_exhausted": exhausted, "lengths": lens, "ctx": ctx, "min_ctx": min_ctx,
+            "verdict": retrieval.verdict(rows, cfg) if rows and not exhausted and not failure else None,
+            "recipe": {"extra": extra, "sampling": "greedy", "max_tokens": max_tokens, "seed": seed},
+            "thinking_off_ok": not (answered and thinking == answered), "failure": failure}
+
+
+def run_long_check(bin_dir, model, args, env, cfg, ctx, min_ctx, port, logp, name, out_path, budget_s=None, pool=None):
+    """One server for one configuration (the preset's arguments plus YaRN flags), stage L on it, the grid JSON at `out_path`
+    and one store event with the raw (truncated) answers. Never passes tools, agent, MCP or connect options."""
+    from . import store
+    refuse_server_args(args)
+    t0 = time.time()
+    with bench.Server(bin_dir, ["-m", model] + [str(a) for a in args], env=env, port=port, log_path=logp) as srv:
+        if srv.ready(timeout=int(cfg.get("retrieval_ready_s", 900))):
+            grid = stage_l(srv, cfg, ctx, min_ctx, budget_s=budget_s, pool=pool)
+        else:
+            grid = {"cells": [], "n_items": 0, "duration_s": round(time.time() - t0, 1), "measured_prefill_tps": None,
+                    "budget_s": budget_s, "budget_margin": float(cfg.get("retrieval_budget_margin", 0.5)), "verdict": None,
+                    "failure": srv.failure, "log_tail": srv.log_tail(2000), "ctx": ctx, "min_ctx": min_ctx}
+        grid["vram_peak_mib"] = srv.vs.peak() if srv.vs else None
+    grid.update({"config": name, "args": [str(a) for a in args], "env": env, "model": os.path.basename(model), "log_path": logp})
+    write_json(out_path, grid)
+    ok = grid.get("failure") is None and bool(grid["cells"])
+    store.event(None, bin_dir, model, ["-m", model] + [str(a) for a in args], env,
+                {"tool": "llama-server", "test": "long-check", "config": name, "ctx": ctx, "kind": "long_check",
+                 "seed": cfg.get("retrieval_seed"), "sampling": "greedy"},
+                {"grid": out_path, "cells": grid["cells"], "verdict": grid.get("verdict"), "duration_s": grid["duration_s"],
+                 "measured_prefill_tps": grid["measured_prefill_tps"], "n_items": grid["n_items"],
+                 "budget_margin": grid["budget_margin"], "thinking_off_ok": grid.get("thinking_off_ok")},
+                {"vram_peak_mib": grid.get("vram_peak_mib")}, ok=ok, failure=grid.get("failure"), log_path=logp)
+    return grid
+
+
+def long_check_ub(rec, ctx, kv):
+    """The ubatch of a long-check server: a stage-C point of the model's record that verified `ctx` with the KV type (the
+    most room first, then the smaller ubatch), else any point of that KV type, else the smallest stage-A ubatch, else 256.
+    Not a speed pick: the check must not rank by speed."""
+    held = [(p, v) for p, v in ((cc["point"], (cc.get("verified") or {}).get("ctx") or 0) for cc in (rec.get("stages") or {}).get("C", [])
+                                if cc.get("verified")) if p.get("kv") == kv]
+    ok = [(p, v) for p, v in held if v >= ctx] or held
+    if ok:
+        p = sorted(ok, key=lambda x: (-x[1], int(x[0]["ub"])))[0][0]
+        return int(p["ub"]), dict(p.get("env") or {})
+    ubs = [int(p["ub"]) for p in (rec.get("stages") or {}).get("A", []) if not p.get("failure") and p.get("ub")]
+    return (min(ubs) if ubs else 256), {}
+
+
+def long_check_args(s, t, rec, c, bin_dir, threads):
+    """(llama-server arguments, env, skip reason) of one planned configuration."""
+    from . import kvslope
+    from .flow import server_placement
+    flags = [str(x) for x in c["flags"]]
+    if "<bias file>" in flags:
+        bias = kvslope.find_bias(s.work, bin_dir, t["path"])
+        if not bias:
+            return None, None, "needs a KV bias that kv-bias has not made for this build"
+        flags = [bias if x == "<bias file>" else x for x in flags]
+    kv = c["kv"].split("/")[0]
+    ub, env = long_check_ub(rec, c["ctx"], kv)
+    ngl = (rec.get("placement") or {}).get("args") or ["-ngl", "999"]
+    args = server_placement(ngl) + ["-fa", "on", "-t", threads, "-ub", ub, "-b", max(ub, 2048)] + flags + [
+        "-c", c["ctx"], "-np", 1, "--no-webui", "--fit", "off"]
+    return [str(a) for a in args], env, None
+
+
+def step_long_check(s, targets, bin_dir=None, names=None, budget_s=None, out_dir=None, run_args=(), port=18089):
+    """optimize.py long-check: for each target, the long-context plan (flow.context_plan) and stage L on each configuration
+    in the plan's order (`names` limits it to those configurations). `budget_s` (else config retrieval_budget_s) covers the
+    whole step. Returns {target: {config name: grid summary or {"skipped": reason}}}. A real run needs the GPU lock."""
+    from . import flow, modelsflow
+    from .common import read_json
+    bin_dir = bin_dir or s.cfg.get("check_bin_dir") or modelsflow._bin(s)
+    refuse_server_args(run_args)
+    budget_s = budget_s if budget_s is not None else s.cfg.get("retrieval_budget_s")
+    prof = s.profile() or {}
+    th = probe.threads_rule(prof)[0] if prof else os.cpu_count()
+    t0 = time.time()
+    out = {}
+    for t in targets:
+        rec = read_json((s.state.get("runtune") or {}).get(t["name"], "")) or \
+            read_json(os.path.join(s.work, "runtune", t["name"], "runtune.json")) or {}
+        plan = flow.context_plan(s, t["name"], t["facts"], rec, path=t["path"])
+        res = out.setdefault(t["name"], {})
+        if plan.get("error"):
+            res["plan"] = {"error": plan["error"]}
+            continue
+        mc = config.min_ctx(s.cfg, t["name"])
+        for c in plan["configs"]:
+            if names and c["name"] not in names:
+                continue
+            args, env, why = long_check_args(s, t, rec, c, bin_dir, rec.get("threads") or th)
+            if why:
+                res[c["name"]] = {"skipped": why}
+                continue
+            left = None if budget_s is None else max(0.0, budget_s - (time.time() - t0))
+            safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", c["name"])
+            od = out_dir or os.path.join(s.work, "longcheck", t["name"])
+            g = run_long_check(bin_dir, t["path"], list(args) + [str(a) for a in run_args], env, s.cfg, c["ctx"], mc, port,
+                               os.path.join(s.work, "logs", "longcheck", "%s_%s.log" % (t["name"], safe)), c["name"],
+                               os.path.join(od, safe + ".json"), budget_s=left)
+            res[c["name"]] = {k: g.get(k) for k in ("verdict", "n_items", "duration_s", "measured_prefill_tps", "failure", "thinking_off_ok")}
+    return out
