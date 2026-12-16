@@ -13507,6 +13507,8 @@ struct test_generic_op : public test_case {
     const std::vector<input_tensor> sources;
     const std::string name;
 
+    ggml_tensor * out_tensor = nullptr;
+
     std::string vars() override {
         if (name.empty()) {
             return VARS_TO_STR4(type, ne, op_params, sources);
@@ -13591,6 +13593,7 @@ struct test_generic_op : public test_case {
 
         memcpy(out->op_params, op_params.data(), GGML_MAX_OP_PARAMS);
         ggml_set_name(out, "out");
+        out_tensor = out;
 
         return out;
     }
@@ -13631,6 +13634,46 @@ struct test_generic_op : public test_case {
             return 2e-2;
         }
         return test_case::max_nmse_err(backend);
+    }
+
+    // TOP_K: the order of the k indices in a row is not specified (CUDA uses cub::DeviceTopK for one or two rows), so
+    // compare the source values each row selects as a set, as test_top_k does; a tie may select either index
+    double err(const float * a, const float * b, size_t n) override {
+        if (op != GGML_OP_TOP_K || out_tensor == nullptr || n != (size_t) ggml_nelements(out_tensor) ||
+            memcmp(a, b, n * sizeof(float)) == 0) {
+            return test_case::err(a, b, n);
+        }
+        const ggml_tensor *      src  = out_tensor->src[0];
+        const std::vector<float> vals = tensor_to_float(src);
+        const int64_t            cols = src->ne[0];
+        const int64_t            k    = out_tensor->ne[0];
+        double                   diff = 0.0;
+        std::vector<float>       va(k), vb(k);
+        std::vector<int64_t>     ia(k), ib(k);
+        for (int64_t r = 0; (r + 1) * k <= (int64_t) n; r++) {
+            for (int64_t c = 0; c < k; c++) {
+                ia[c] = (int64_t) a[r * k + c];
+                ib[c] = (int64_t) b[r * k + c];
+                if (ia[c] != a[r * k + c] || ia[c] < 0 || ia[c] >= cols || ib[c] != b[r * k + c] || ib[c] < 0 ||
+                    ib[c] >= cols) {
+                    return INFINITY;  // not a valid index
+                }
+                va[c] = vals[r * cols + ia[c]];
+                vb[c] = vals[r * cols + ib[c]];
+            }
+            std::sort(ia.begin(), ia.end());
+            std::sort(ib.begin(), ib.end());
+            if (std::adjacent_find(ia.begin(), ia.end()) != ia.end() ||
+                std::adjacent_find(ib.begin(), ib.end()) != ib.end()) {
+                diff += 1;  // an index selected twice
+            }
+            std::sort(va.begin(), va.end());
+            std::sort(vb.begin(), vb.end());
+            for (int64_t c = 0; c < k; c++) {
+                diff += va[c] != vb[c];
+            }
+        }
+        return diff;
     }
 
     void initialize_tensors(ggml_context * ctx) override {
