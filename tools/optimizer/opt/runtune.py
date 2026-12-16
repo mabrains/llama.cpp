@@ -56,8 +56,11 @@ def relevant_switches(facts, switches):
     return out
 
 
-def ub_ladder(bin_dir, lowest=64):
-    ub = int(probe.bench_default(bin_dir, "-ub"))
+def ub_ladder(bin_dir, lowest=64, default=None):
+    d = probe.bench_default(bin_dir, "-ub")
+    if d is None:
+        log("ub_ladder: %s has no readable -ub default; starting at %s" % (bin_dir, default or 512))
+    ub = int(d) if d is not None else int(default or 512)
     out = []
     while ub >= lowest:
         out.append(ub)
@@ -105,7 +108,7 @@ def tune_model(ctx):
     # ---- stage A
     A = []
     for kv in ctx["kv_types"]:
-        for ub in ub_ladder(bin_dir, cfg.get("ub_lowest") or 64):
+        for ub in ub_ladder(bin_dir, cfg.get("ub_lowest") or 64, cfg.get("kv_slope_ub")):
             r = guarded(run_bench, bin_dir, path, base_args(th, ub, kv, ngl), {}, wd, "A_ub%d_%s" % (ub, kv), reps=2, prompt=P, gen=G)
             proj, _ = projection(bin_dir, path, ub, kv, ngl, P + G)
             if proj and r["vram_peak_mib"] is not None and r["vram_baseline_mib"] is not None and not r["failure"]:
@@ -182,7 +185,7 @@ def tune_model(ctx):
         rec["scratch_switch"] = {"env": lo["env"], "saving_mib": gain, "noise_mib": noise_mib}
         if gain > noise_mib:
             for kv in ctx["kv_types"]:
-                for ub in ub_ladder(bin_dir, cfg.get("ub_lowest") or 64):
+                for ub in ub_ladder(bin_dir, cfg.get("ub_lowest") or 64, cfg.get("kv_slope_ub")):
                     if kv == best["kv"] and ub == best["ub"]:
                         continue
                     r = guarded(run_bench, bin_dir, path, base_args(th, ub, kv, ngl), lo["env"], wd,

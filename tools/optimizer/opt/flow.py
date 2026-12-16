@@ -16,6 +16,22 @@ def chosen_bin(s):
     return b.get("bin_dir")
 
 
+class BuildMissing(Exception):
+    """The build directory a step needs is gone (or lacks the tools); the message is the user-facing text."""
+
+
+def require_bin(bin_dir, tools=("llama-fit-params", "llama-bench")):
+    """bin_dir when it is a directory holding the tools, else BuildMissing (optimize.py prints it and exits 2)."""
+    if not bin_dir or not os.path.isdir(bin_dir) or not all(os.path.exists(os.path.join(bin_dir, x)) for x in tools):
+        raise BuildMissing("build dir %s is missing: re-run build-union or pass --bin-dir" % (bin_dir or "(none recorded)"))
+    return bin_dir
+
+
+def tune_bin(s, tools=("llama-fit-params", "llama-bench")):
+    """The build tune-run uses: --bin-dir (config check_bin_dir) else the session's, checked."""
+    return require_bin(s.cfg.get("check_bin_dir") or chosen_bin(s), tools)
+
+
 def model_extras(path, facts):
     """Projectors and drafters next to a local model file (same directory or a sibling directory named after it)."""
     d = os.path.dirname(path)
@@ -261,9 +277,35 @@ def kv_slopes(s, bin_dir, caps, t, f, ngl):
             "options": kvslope.run(bin_dir, t["path"], base, opts, s.work, s.cfg["slope_ctx_points"])}
 
 
+def step_tune_run_dry(s, targets, stages=("C",)):
+    """tune-run --dry-only: the placement fit and the KV slopes (llama-fit-params projections) per target, no timed run
+    and no llama-server or llama-bench. Merges only placement, kv_slopes and kv_slopes_dry into an existing record."""
+    if tuple(stages) != ("C",):
+        raise ValueError("--dry-only runs the dry part of stage C only: use --stages C (got %s)" % ",".join(stages))
+    prof = s.profile()
+    bin_dir = tune_bin(s, ("llama-fit-params",))
+    caps = capabilities.server_caps(bin_dir)
+    out = s.state.setdefault("runtune", {})
+    fit_ctx = s.cfg["bench_prompt"] + s.cfg["bench_gen"]
+    for t in targets:
+        f = t["facts"]
+        ngl, fit_rec = tune_placement(s, bin_dir, t["path"], f, prof, fit_ctx)
+        slopes = kv_slopes(s, bin_dir, caps, t, f, ngl)
+        p = os.path.join(s.work, "runtune", t["name"], "runtune.json")
+        rec = read_json(p) or {"name": t["name"], "path": t["path"], "stages": {}}
+        rec["placement"] = {"args": ngl, "fit": fit_rec}
+        rec["kv_slopes"] = slopes
+        rec["kv_slopes_dry"] = True
+        write_json(p, rec)
+        out[t["name"]] = p
+        log("tune-run --dry-only %s: placement %s, %d KV options" % (t["name"], " ".join(ngl), len(slopes["options"])))
+        s.save()
+    return out
+
+
 def step_tune_run(s, targets, stages=("A", "S", "C", "D", "V", "R", "K")):
     prof = s.profile()
-    bin_dir = chosen_bin(s)
+    bin_dir = tune_bin(s)
     caps = capabilities.server_caps(bin_dir)
     fa = buildopts.fa_head_dims(TREE_DIR)
     out = s.state.setdefault("runtune", {})

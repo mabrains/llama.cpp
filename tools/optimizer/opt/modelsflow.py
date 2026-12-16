@@ -500,7 +500,7 @@ def fit_row(s, an, repo, rev, g, h, f, mach, cal, dry_run=True):
     unacc_used = 0
     ub_default = int(probe.bench_default(bin_dir, "-ub") or 0)
     from .runtune import ub_ladder
-    ubs = ub_ladder(bin_dir, s.cfg.get("ub_lowest") or 64)
+    ubs = ub_ladder(bin_dir, s.cfg.get("ub_lowest") or 64, s.cfg.get("kv_slope_ub"))
     for kv in ("f16", "q8_0", "q4_0"):
         sl = memory.context_slope(bin_dir, sp, ["-ngl", "999", "-fa", "on", "-ctk", kv, "-ctv", kv], *s.cfg["slope_ctx_points"])
         if not sl:

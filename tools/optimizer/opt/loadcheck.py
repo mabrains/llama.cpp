@@ -351,7 +351,8 @@ def step_check_load(s, targets, env=None, tag=None, run_args=None):
             raise ValueError(why)
     from . import store
     from .flow import chosen_bin
-    bin_dir = s.cfg.get("check_bin_dir") or chosen_bin(s)
+    from .flow import require_bin
+    bin_dir = require_bin(s.cfg.get("check_bin_dir") or chosen_bin(s), ("llama-server",))
     caps = capabilities.server_caps(bin_dir)
     prof = s.profile() or {}
     lp, lpath = load_prompts(s.cfg)

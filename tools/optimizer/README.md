@@ -424,6 +424,11 @@ only when `k-v` is in FA_QUANTS, KV4+bias (`q4_0` with `--kv-mean-center FNAME` 
 twin of each non-bias option (config key `kv_nkvo`; its note says the placement depends on flash attention). Coverage is
 `compiled` when the build has the FA pair (or does not say) and `needs build coverage` otherwise.
 
+`tune-run --dry-only --stages C` runs only the dry part of stage C (the placement fit and `kv_slopes`, llama-fit-params projections): no
+llama-server or llama-bench run. It merges `placement`, `kv_slopes` and `kv_slopes_dry: true` into an existing record and leaves its
+measured stages alone; other stages are refused (exit 2). `--bin-dir` points tune-run at a build (default: the session's union build);
+a missing build directory exits 2 with "build dir <path> is missing: re-run build-union or pass --bin-dir".
+
 Stage C of `tune-run` also runs `opt/kvslope.py`: two `llama-fit-params --fit-print on` dry runs per KV option at the two
 `slope_ctx_points` (the option's `-ctk/-ctv`, `--kv-mean-center <cached bias>` for KV4+bias, `-nkvo`), on the stage-A placement.
 The result is `kv_slopes` in `runtune.json`: `{ctx_points, base_args, options: [...]}`, one record per option with `key`

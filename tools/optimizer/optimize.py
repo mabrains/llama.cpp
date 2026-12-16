@@ -118,7 +118,9 @@ def main():
                     "--tools, --ui-mcp-proxy, --agent, MCP options and --connect are refused (exit 2)")
     cl.add_argument("--tag", help="name of this check in the results (default: the build directory)")
     sub.add_parser("all", help="the whole flow")
-    for p in (rt, ht):
+    tr.add_argument("--dry-only", action="store_true", help="only the placement fit and the KV slopes of stage C (llama-fit-params projections): "
+                    "no llama-server or llama-bench run; needs --stages C; merges placement, kv_slopes and kv_slopes_dry into an existing record")
+    for p in (rt, ht, tr):
         p.add_argument("--bin-dir", help="build bin directory to test (default: the union build)")
     for p in (bo, tb, tr, pr, rt, rc, vp, ht, vb, sh, cl, kb):
         p.add_argument("--target", action="append", default=[], help="name=path of a local model (repeatable)")
@@ -235,7 +237,12 @@ def _run(cmd, s, args, targets):
         if bad:
             print("check-load: " + bad[0], file=sys.stderr)
             sys.exit(2)
-        loadcheck.step_check_load(s, targets, env=env, tag=args.tag, run_args=args.run_arg)
+        from opt import flow as _flow
+        try:
+            loadcheck.step_check_load(s, targets, env=env, tag=args.tag, run_args=args.run_arg)
+        except _flow.BuildMissing as e:
+            print("check-load: %s" % e, file=sys.stderr)
+            sys.exit(2)
         return
     if cmd == "speed-history":
         from opt import speedhist
@@ -299,7 +306,18 @@ def _run(cmd, s, args, targets):
         return
     from opt import flow
     if cmd == "tune-run":
-        flow.step_tune_run(s, targets, tuple(x.strip() for x in args.stages.split(",") if x.strip()))
+        stages = tuple(x.strip() for x in args.stages.split(",") if x.strip())
+        try:
+            if args.dry_only:
+                flow.step_tune_run_dry(s, targets, stages)
+            else:
+                flow.step_tune_run(s, targets, stages)
+        except flow.BuildMissing as e:
+            print("tune-run: %s" % e, file=sys.stderr)
+            sys.exit(2)
+        except ValueError as e:
+            print("tune-run: %s" % e, file=sys.stderr)
+            sys.exit(2)
     elif cmd == "presets":
         flow.step_presets(s, targets)
     elif cmd == "router-test":

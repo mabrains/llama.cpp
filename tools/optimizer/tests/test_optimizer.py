@@ -2247,6 +2247,79 @@ class TKvSlopes(unittest.TestCase):
                 self.assertEqual(kvslope.find_bias(w, "/b", m), os.path.join(d, kvbias.BIAS_NAME))
 
 
+class TTuneRunDry(unittest.TestCase):
+    """tune-run --dry-only (placement + KV slopes, no timed runs) and the missing-build-dir handling."""
+
+    def _bin(self, w):
+        b = os.path.join(w, "bin")
+        os.makedirs(b, exist_ok=True)
+        for n in ("llama-fit-params", "llama-bench", "llama-server"):
+            open(os.path.join(b, n), "w").close()
+        return b
+
+    def _session(self, w, b):
+        s = types.SimpleNamespace(work=w, cfg={"bench_prompt": 512, "bench_gen": 128, "check_bin_dir": b}, state={},
+                                  profile=lambda: {}, save=lambda: None)
+        return s
+
+    def _run(self, s, stages=("C",)):
+        t = {"name": "m", "path": "/m.gguf", "facts": {"n_layer": 4}}
+        boom = mock.Mock(side_effect=AssertionError("timed run"))
+        with mock.patch.object(flow.capabilities, "server_caps", lambda b: {}), \
+                mock.patch.object(flow, "tune_placement", mock.Mock(return_value=(["-ngl", "99"], {"split": False}))) as tp, \
+                mock.patch.object(flow, "kv_slopes", mock.Mock(return_value={"options": [{"key": "f16-f16"}]})) as ks, \
+                mock.patch.object(flow.runtune, "tune_model", boom), mock.patch.object(flow.runtune, "verify_contexts", boom), \
+                mock.patch.object(flow, "server_stages", boom):
+            flow.step_tune_run_dry(s, [t], stages)
+        return tp, ks
+
+    def test_dry_only_runs_fit_and_slopes_only(self):
+        with tempfile.TemporaryDirectory() as w:
+            tp, ks = self._run(self._session(w, self._bin(w)))
+            self.assertEqual((tp.call_count, ks.call_count), (1, 1))
+            rec = json.load(open(os.path.join(w, "runtune", "m", "runtune.json")))
+            self.assertTrue(rec["kv_slopes_dry"])
+            self.assertEqual(rec["placement"]["args"], ["-ngl", "99"])
+            self.assertEqual(rec["kv_slopes"]["options"][0]["key"], "f16-f16")
+
+    def test_dry_only_keeps_measured_stages(self):
+        with tempfile.TemporaryDirectory() as w:
+            p = os.path.join(w, "runtune", "m", "runtune.json")
+            os.makedirs(os.path.dirname(p))
+            json.dump({"stages": {"A": [{"tg": 30.0}]}, "server": {"D": {}}, "placement": {"args": ["-ngl", "1"]}}, open(p, "w"))
+            self._run(self._session(w, self._bin(w)))
+            rec = json.load(open(p))
+            self.assertEqual(rec["stages"]["A"], [{"tg": 30.0}])
+            self.assertIn("server", rec)
+            self.assertEqual(rec["placement"]["args"], ["-ngl", "99"])
+
+    def test_dry_only_refuses_other_stages(self):
+        with tempfile.TemporaryDirectory() as w:
+            for st in (("A", "C"), ("A",), ("C", "D")):
+                with self.assertRaisesRegex(ValueError, "--stages C"):
+                    self._run(self._session(w, self._bin(w)), st)
+
+    def test_missing_build_dir_message(self):
+        with tempfile.TemporaryDirectory() as w:
+            gone = os.path.join(w, "gone", "bin")
+            with self.assertRaises(flow.BuildMissing) as c:
+                flow.tune_bin(self._session(w, gone))
+            self.assertEqual(str(c.exception), "build dir %s is missing: re-run build-union or pass --bin-dir" % gone)
+            b = self._bin(w)
+            os.remove(os.path.join(b, "llama-bench"))
+            with self.assertRaises(flow.BuildMissing):
+                flow.tune_bin(self._session(w, b))
+            self.assertEqual(flow.tune_bin(self._session(w, b), ("llama-fit-params",)), b)
+
+    def test_ub_ladder_falls_back(self):
+        from opt import runtune
+        with mock.patch.object(runtune.probe, "bench_default", lambda b, f: None):
+            self.assertEqual(runtune.ub_ladder("/gone", 64), [512, 256, 128, 64])
+            self.assertEqual(runtune.ub_ladder("/gone", 64, 256), [256, 128, 64])
+        with mock.patch.object(runtune.probe, "bench_default", lambda b, f: "1024"):
+            self.assertEqual(runtune.ub_ladder("/b", 256, 512), [1024, 512, 256])
+
+
 class TLongctx(unittest.TestCase):
     """YaRN arguments for a requested context (plan 6.3)."""
     POL = {"yarn": "on", "yarn_scale_policy": "ratio", "yarn_scale_step": 0.5}
