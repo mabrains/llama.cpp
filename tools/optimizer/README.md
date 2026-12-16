@@ -185,6 +185,64 @@ rate. The profile records the limits under `memory.cgroup_memory_limits`.
 8. **router-test** starts one `llama-server --models-preset ... --models-max 1` and alternates requests between
    models, comparing each model's speed after a swap with its tuned value.
 
+### Follow-up steps
+
+The subcommands of `optimize.py` that the numbered steps above do not cover. The summary after each name is the
+`--help` text. Steps marked **(performance measurement)** time tokens per second and are held while performance
+testing is on hold; the others check correctness, load models or write files.
+
+- `quiet`: show the quiet-machine check and exit (see *Quiet machine*). Example: `optimize.py --work-dir <work> quiet`.
+- `ram-budget`: free RAM read on a quiet machine, minus what you leave for other apps (see *RAM budget*).
+  Example: `optimize.py --work-dir <work> ram-budget`.
+- `store-import`: backfill the measurement store from earlier logs and result files (see *Measurement store*).
+  Example: `optimize.py --work-dir <work> store-import --logs <logs-dir> --results`.
+- `store-export`: flatten the measurement store to CSV. Example: `optimize.py --work-dir <work> store-export --csv <out.csv>`.
+- `store-counts`: record counts of the store by kind, model, build and source. Example:
+  `optimize.py --work-dir <work> store-counts`.
+- `speed-history` **(performance measurement)**: measure every target on the given builds with one fixed protocol and
+  append to a CSV (see *Measurement store and speed history*). Example:
+  `optimize.py --work-dir <work> speed-history --build <bin> --csv <speeds.csv>`.
+- `check-load`: does every model load and answer, every drafter accept drafts, every projector answer an image (see
+  *Measurement store and speed history*). Example: `optimize.py --work-dir <work> check-load --bin-dir <bin>`.
+- `build-union`: Output 1, one build for all targets (coverage options, measured speed options and the switch
+  table). Example: `optimize.py --work-dir <work> build-union`.
+- `rebuild-table`: incremental rebuild of the union build after the switch table changed. Example:
+  `optimize.py --work-dir <work> rebuild-table`.
+- `cleanup-builds`: delete the build directories of the variants that lost; their measurements are kept. Deleting
+  build folders needs the user's approval first. Example: `optimize.py --work-dir <work> cleanup-builds`.
+- `decide`: recompute the build-option decision from the saved measurements. Example: `optimize.py --work-dir <work> decide`.
+- `phantoms`: write the phantom files of the recommended variants that are not downloaded (each costs the model's
+  size, on local disk). Example: `optimize.py --work-dir <work> phantoms --dir <phantom-dir>`.
+- `probe-compute` **(performance measurement)**: processing speed of llama.cpp's kernels per weight type and backend
+  (`test-backend-ops` perf). Example: `optimize.py --work-dir <work> probe-compute --variants <base>:<quant>`.
+- `sweep` **(performance measurement)**: tokens per second per variant, KV type and context on synthetic models (random
+  weights, no download); see *Measured speed without the weights*. Example:
+  `optimize.py --work-dir <work> sweep --variants <base>:<quant> --kv q8_0 --ctx 32768`.
+- `kv-bias`: calibrate the per-channel K mean (`llama-kv-mean-center`) from the model's own answers; cached per model and
+  build (see *The quality axis*). Example: `optimize.py --work-dir <work> kv-bias --target <name>=<model.gguf>`.
+- `kld`: KL divergence of a run option against a reference run (`llama-perplexity`), with the noise floor (see
+  *The quality axis*). Example: `optimize.py --work-dir <work> kld --model <model.gguf> --bin-dir <bin> --out <out.json>`.
+- `tune-run` **(performance measurement)**: measure run configurations per target model (step 6). Example:
+  `optimize.py --work-dir <work> tune-run --target <name>=<model.gguf>`.
+- `tune-build` **(performance measurement)**: measure the variants on the targets and choose the build (step 5). Example:
+  `optimize.py --work-dir <work> tune-build --target <name>=<model.gguf>`.
+- `measure-variants` **(performance measurement, phantoms)**: measure chosen variants that are not downloaded (see
+  *models*). Example: `optimize.py --work-dir <work> measure-variants --variants <base>:<quant>`.
+- `presets`: questionnaire, preset INI, model tune table and request recipes (step 7). Example:
+  `optimize.py --work-dir <work> presets --target <name>=<model.gguf>`.
+- `router-test`: one `llama-server` in router mode, swapping models (step 8). Example:
+  `optimize.py --work-dir <work> router-test`.
+- `recommend`: joint recommendation per base model (variant, build and presets); `--with-phantoms` adds the phantom
+  targets of the recommended variants. Example: `optimize.py --work-dir <work> recommend --target <name>=<model.gguf>`.
+- `validate-phantom` **(performance measurement)**: phantom versus real speed on downloaded models. Example:
+  `optimize.py --work-dir <work> validate-phantom --target <name>=<model.gguf>`.
+- `verify-build`: correctness gate: the upstream op tests for the targets' ops on a build. Options `--variant`,
+  `--target` and `--with-phantoms`. Example: `optimize.py --work-dir <work> verify-build --target <name>=<model.gguf>`.
+- `hook-test`: check that the union build's model-keyed hook picks each model's entry (see *Layer B*). Example:
+  `optimize.py --work-dir <work> hook-test --bin-dir <bin>`.
+- `report`: render the outputs as markdown (`report.md` in the work directory). Example: `optimize.py --work-dir <work> report`.
+- `all`: the whole flow. Example: `optimize.py --work-dir <work> --batch --config <config.json> all`.
+
 ### Mixed FA K-V pairs and the refusal of uncompiled pairs
 
 `GGML_CUDA_FA_QUANTS` is built from the pairs the approved run profiles use (the `server_point` K/V types of each
@@ -320,6 +378,17 @@ Run-time switches of an ON build (environment variables, also settable per route
 |---|---|
 | `LLAMA_EXT_MODEL_TUNE=0` | every extension of this tree off: no table lookup, upstream loaders and graphs |
 | `LLAMA_EXT_TUNE_TABLE=0` | only the table lookup off (the optimizer sets it for its own measurements, so a run uses exactly the settings it records) |
+
+Build-time switches of this tree:
+
+| Switch | Kind | Effect |
+|---|---|---|
+| `LLAMA_EXT_MODEL_TUNE` (CMake option, default OFF; env `0` turns it off at run time) | include switch, then run-time | compiles the model-keyed hook; OFF is upstream (`check_ext_off.py`) |
+| `LLAMA_EXT_MODEL_TUNE_TABLE` (CMake, a file path) | include switch | the generated table the hook is compiled with; the committed stub is empty |
+| `LLAMA_EXT_DFLASH_GATED` | **removed** | not a live switch: the 2026-12-13 upstream sync dropped it, and Spark DSpark runs upstream's own loader |
+
+The other `LLAMA_EXT_*` switches are not on the `build-optimizer` branch: `LLAMA_EXT_SERVER_DISK_STORE` (disk-backed
+prompt store) and `LLAMA_EXT_SPEC_POLICY` (draft policy) live on unmerged worktree branches of the fork.
 
 Gated DFlash drafters (Spark2.5 DSpark: a per-head attention output gate and `fc_norm`) load through upstream's
 own dflash loader since upstream #34316; the earlier `LLAMA_EXT_DFLASH_GATED` switch is gone.
