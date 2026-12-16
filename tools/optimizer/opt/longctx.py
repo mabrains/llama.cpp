@@ -180,7 +180,8 @@ def plan(options, facts, toggles, budgets, cfg=None, model="model"):
     with `_dominates` (flow.pareto_merge needs measured speed and cannot be imported here: flow imports this module).
     Returns {"configs", "dropped", "skipped", "infeasible_requests"}. Each config has `name` (`<model><sep>long-<N>k[-yarn]`,
     plus `-<option key>` when two would share a name), `ctx`, `yarn`, `flags` (YaRN flags + the option's args), `option`,
-    `limits`, `bound_by`, and `kld_cost` / `retrieval_verdict` (None until P1a-T10 / P1a-T09 fill them). `infeasible_requests`
+    `limits`, `bound_by`, `coverage` (the option's build coverage), `kv_bytes` (KV cache bytes at `ctx`: slopes only,
+    not the fixed parts) and `kld_cost` / `retrieval_verdict` (None until P1a-T10 / P1a-T09 fill them). `infeasible_requests`
     names each request no configuration holds, with the nearest feasible context (the largest one) and what bounds it."""
     cfg = cfg or {}
     rnd = int(cfg.get("ctx_round") or 1024)
@@ -208,7 +209,8 @@ def plan(options, facts, toggles, budgets, cfg=None, model="model"):
             bound = lim["binding"] if lim["mem"] is not None and lim["mem"] < cap else ("the stated extension" if cap > native else "native context")
             configs.append({"name": None, "ctx": ctx, "yarn": y["on"], "yarn_scale": y["scale"], "bias": bool(o.get("bias")),
                             "nkvo": bool(o.get("nkvo")), "kv": "%s/%s" % (o["k"], o["v"]), "kv_bits": _bits(o), "option": key,
-                            "toggle": st, "bound_by": bound,
+                            "toggle": st, "bound_by": bound, "coverage": o.get("coverage"),
+                            "kv_bytes": int(((o.get("vram_per_token") or 0) + (o.get("ram_per_token") or 0)) * ctx),
                             "flags": list(y["flags"]) + list(o.get("args") or kvslope.option_args(o, "<bias file>")),
                             "limits": {"vram": lim["vram"], "ram": lim["ram"], "cap": cap},
                             "kld_cost": None, "retrieval_verdict": None})

@@ -540,6 +540,7 @@ def fit_row(s, an, repo, rev, g, h, f, mach, cal, dry_run=True):
                     "model_mib_gpu": sl["model_mib"], "mib_per_token": round(sl["mib_per_token"], 5),
                     "compute_mib": compute_by_ub.get(best_ub, sl["compute_mib"]), "compute_mib_by_ub": {str(u): compute_by_ub[u] for u in sorted(compute_by_ub, reverse=True)},
                     "unaccounted_mib_used": unacc, "unaccounted_source": unacc_src}
+    ctx_plan = None
     # a run tuning of this very file (its phantom, or the real file) has verified context limits: those win
     for name_, path_ in (s.state.get("runtune") or {}).items():
         rt = read_json(path_) or {}
@@ -559,6 +560,9 @@ def fit_row(s, an, repo, rev, g, h, f, mach, cal, dry_run=True):
                     r["computed_ub"] = r.get("ub")
                     r["vram_only_ctx"] = r["verified_ctx"]
                     r["ub"] = r.get("verified_ub", r.get("ub"))
+            if same_local and rt.get("kv_slopes"):
+                from . import flow
+                ctx_plan = flow.context_plan(s, name_, f, rt)
     min_ctx = config.min_ctx(s.cfg, (s.state.get("_base_of") or {}).get(repo))
     fits_vram = any(r and r["vram_only_ctx"] >= min_ctx for r in rows.values())
     tier = "vram" if fits_vram else "vram+ram"
@@ -687,7 +691,7 @@ def fit_row(s, an, repo, rev, g, h, f, mach, cal, dry_run=True):
         today = sp_rows.get("mmap_random_today", {}).get("decode_tps_with_gpu_ram_part")
         if today:
             speed["decode_tps_short"] = today
-    return {"tier": tier, "ctx_by_kv": rows, "speed": speed, "sparse_file": sp, "moe_offload": moe,
+    return {"tier": tier, "ctx_by_kv": rows, "context_plan": ctx_plan, "speed": speed, "sparse_file": sp, "moe_offload": moe,
             "memory_source": "llama-fit-params dry run on sparse header-only files"}
 
 

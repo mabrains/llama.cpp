@@ -6,7 +6,7 @@ import statistics
 import time
 
 from . import bench, buildopts, capabilities, config, features, gguf, kvslope, longctx, modelinfo, phantom, probe, quiet, runtune, tunetable
-from .common import TREE_DIR, log, now_iso, read_json, write_json
+from .common import MIB, TREE_DIR, log, now_iso, read_json, write_json
 
 
 # ------------------------------------------------------------------------------------------------ helpers
@@ -275,6 +275,71 @@ def kv_slopes(s, bin_dir, caps, t, f, ngl):
     base = list(ngl) + ["-fa", "on", "-ub", s.cfg.get("kv_slope_ub") or probe.bench_default(bin_dir, "-ub") or 512]
     return {"ctx_points": list(s.cfg["slope_ctx_points"]), "base_args": [str(a) for a in base],
             "options": kvslope.run(bin_dir, t["path"], base, opts, s.work, s.cfg["slope_ctx_points"])}
+
+
+def _short_reason(why):
+    """One line of a skipped option's reason (a failed dry run carries the whole stderr)."""
+    why = str(why or "")
+    if why.startswith("dry run failed"):
+        pats = (r"failed to create llama_context[^\n]*", r"[^\n]*out of memory[^\n]*", r"[^\n]*error[^\n]*")
+        m = next((m for m in (re.search(pat, why) for pat in pats) if m), None)
+        return "dry run failed: " + (m.group(0).strip() if m else "see the record")[:160]
+    return why.split("\n", 1)[0][:200]
+
+
+def context_plan(s, name, facts, rec, extension=None, prof=None):
+    """The long-context plan (opt.longctx.plan) of one model from the KV slopes of its run-tuning record (stage C, also the
+    dry-only ones), against this machine's budgets: free VRAM, the unaccounted VRAM and the RAM budget when measured.
+    Returns {"model", "dry", "budgets", "configs", "dropped", "skipped" (each with a one-line reason), "infeasible_requests",
+    "max_ctx", "max_option"} or {"model", "error"} when the record has no slopes."""
+    slopes = (rec or {}).get("kv_slopes") or {}
+    if not slopes.get("options"):
+        return {"model": name, "error": "no KV slopes in the run-tuning record (run tune-run --stages C --dry-only first)"}
+    prof = prof or s.profile() or {}
+    gpu = next((g for g in prof.get("gpus", []) if g.get("vendor") == "NVIDIA"), {})
+    free = (gpu.get("measured") or {}).get("vram_free_mib_with_context") or 0
+    cap = (s.state.get("caps") or {}).get("vram_mib") or free
+    vram = int(min(free, cap) * MIB)
+    un, un_src = unaccounted_vram(s, facts.get("arch"))
+    ram = (s.state.get("ram_budget") or {}).get("budget_bytes")
+    req = [config.min_ctx(s.cfg, name)]
+    bud = {"vram_bytes": vram, "vram_margin_bytes": int(vram * (s.cfg.get("vram_margin_frac") or 0)),
+           "vram_unaccounted_bytes": int(un * MIB), "ram_bytes": ram, "requests": req}
+    fx = dict(facts, extension=extension or facts.get("extension"))
+    res = longctx.plan(slopes["options"], fx, {"yarn": ["off", s.cfg.get("yarn", "on")] if s.cfg.get("yarn", "on") not in ("off", False, 0, None) else "off"},
+                       bud, cfg=s.cfg, model=name)
+    skipped = [dict(x, reason=_short_reason(x["reason"])) for x in res["skipped"]]
+    best = max(res["configs"] + res["dropped"], key=lambda c: (c["ctx"], c["kv_bits"]), default=None)
+    return dict(res, model=name, dry=bool(rec.get("kv_slopes_dry")), skipped=skipped,
+                budgets=dict(bud, unaccounted_source=un_src, ram_budget_measured=ram is not None),
+                max_ctx=best["ctx"] if best else 0, max_option=best["option"] if best else None,
+                max_kv_bytes=best["kv_bytes"] if best else 0)
+
+
+def step_context_plan(s, targets, out_path):
+    """recommend --dry: the context plan of every target that has KV slopes in `<work>/runtune/<name>/runtune.json`; no model
+    is loaded. Writes `out_path` with the top-level max_planned_ctx, kv_bytes_at_max_planned_ctx and ram_budget_bytes."""
+    prof = s.profile() or {}
+    models, best = {}, None
+    for t in targets:
+        rec = read_json(os.path.join(s.work, "runtune", t["name"], "runtune.json"))
+        p = context_plan(s, t["name"], t["facts"], rec, t.get("extension"), prof)
+        models[t["name"]] = p
+        if p.get("max_ctx") and (best is None or p["max_ctx"] > best[1]["max_ctx"]):
+            best = (t["name"], p)
+        if p.get("error"):
+            log("context plan %s: %s" % (t["name"], p["error"]))
+        else:
+            log("context plan %s: %d configurations, largest %d tokens (%s), %d options out" % (
+                t["name"], len(p["configs"]), p["max_ctx"], p["max_option"], len(p["skipped"])))
+    out = {"at": now_iso(), "kind": "estimated (dry-run KV slopes and this machine's budgets; nothing loaded or timed)",
+           "max_planned_ctx": int(best[1]["max_ctx"]) if best else 0,
+           "kv_bytes_at_max_planned_ctx": int(best[1]["max_kv_bytes"]) if best else 0,
+           "max_planned_model": best[0] if best else None, "max_planned_option": best[1]["max_option"] if best else None,
+           "ram_budget_bytes": int((s.state.get("ram_budget") or {}).get("budget_bytes") or 0), "models": models}
+    write_json(out_path, out)
+    log("context plan: largest %d tokens (%s), written to %s" % (out["max_planned_ctx"], out["max_planned_model"], out_path))
+    return out
 
 
 def step_tune_run_dry(s, targets, stages=("C",)):
@@ -1289,9 +1354,11 @@ def step_models(s, entries):
     return modelsflow.analyse(s, entries)
 
 
-def step_recommend(s):
+def step_recommend(s, dry=False, targets=None, plan_out=None):
     from . import recommend
-    return recommend.run(s)
+    if dry:
+        return step_context_plan(s, targets or [], plan_out or os.path.join(s.work, "context_plan.json"))
+    return recommend.run(s, targets=targets)
 
 
 def step_all(s):

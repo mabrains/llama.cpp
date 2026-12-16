@@ -105,6 +105,9 @@ def main():
     pr = sub.add_parser("presets", help="questionnaire, preset INI, model tune table, request recipes")
     rt = sub.add_parser("router-test", help="one llama-server in router mode, swapping models")
     rc = sub.add_parser("recommend", help="joint recommendation per base model (variant + build + presets)")
+    rc.add_argument("--dry", action="store_true", help="only the long-context plan per target from the KV slopes of its run-tuning record "
+                    "(tune-run --stages C --dry-only); nothing is loaded; writes --plan-out")
+    rc.add_argument("--plan-out", help="where --dry writes the plan JSON (default: <work>/context_plan.json)")
     vp = sub.add_parser("validate-phantom", help="phantom vs real speed on downloaded models")
     ht = sub.add_parser("hook-test", help="check that the union build's model-keyed hook picks each model's entry")
     vb = sub.add_parser("verify-build", help="correctness gate: upstream op tests for the targets' ops on a build")
@@ -325,7 +328,7 @@ def _run(cmd, s, args, targets):
     elif cmd == "router-test":
         flow.step_router_test(s, targets)
     elif cmd == "recommend":
-        flow.step_recommend(s)
+        flow.step_recommend(s, dry=args.dry, targets=targets, plan_out=args.plan_out)
     elif cmd == "hook-test":
         flow.step_hook_test(s, targets)
     elif cmd == "validate-phantom":

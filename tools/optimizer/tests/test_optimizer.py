@@ -2781,6 +2781,80 @@ class TLongctxPlan(unittest.TestCase):
         self.assertTrue(all(c["name"].startswith("m~long-256k") for c in r["configs"]))
 
 
+class TContextPlanIntegration(unittest.TestCase):
+    """flow.context_plan / step_context_plan (recommend --dry) and the plan fields (P1a-T05b). Invented slopes; no model is loaded."""
+    GIB = 1 << 30
+    FACTS = {"native_ctx": 262144, "arch": "x", "rope_scaling": {"type": "yarn", "factor": 4.0, "original_context_length": 262144}}
+    PROF = {"gpus": [{"vendor": "NVIDIA", "measured": {"vram_free_mib_with_context": 8192}}]}
+
+    def _s(self, w, ram=None):
+        st = {"ram_budget": {"budget_bytes": ram}} if ram else {}
+        return types.SimpleNamespace(work=w, cfg={"vram_margin_frac": 0.02, "min_ctx": 16384, "yarn": "on", "yarn_scale_policy": "ratio",
+                                                  "yarn_scale_step": 0.5, "ctx_round": 1024, "preset_separator": "@"},
+                                     state=st, profile=lambda: self.PROF, save=lambda: None)
+
+    @staticmethod
+    def _rec(extra=(), dry=True):
+        o = TLongctxPlan.opt
+        opts = [o("q8_0", "q8_0", 3000), o("q4_0", "q4_0", 1500, coverage="needs build coverage"),
+                {"key": "f8_e4m3-f8_e4m3", "k": "f8_e4m3", "v": "f8_e4m3", "bias": False, "nkvo": False,
+                 "skipped": "dry run failed: Inappropriate ioctl\nterminate called\n  what():  failed to create llama_context from model\n"},
+                {"key": "q4_0-q4_0+bias", "k": "q4_0", "v": "q4_0", "bias": True, "nkvo": False,
+                 "skipped": "no KV bias file cached for this model and build (run the kv-bias step first)"}] + list(extra)
+        return {"kv_slopes": {"options": opts}, "kv_slopes_dry": dry}
+
+    def test_plan_lists_skipped_options_with_one_line_reasons(self):
+        with tempfile.TemporaryDirectory() as w:
+            p = flow.context_plan(self._s(w), "m", self.FACTS, self._rec())
+        self.assertTrue(p["dry"])
+        why = {x["option"]: x["reason"] for x in p["skipped"]}
+        self.assertEqual(why["f8_e4m3-f8_e4m3"], "dry run failed: failed to create llama_context from model")
+        self.assertIn("kv-bias step", why["q4_0-q4_0+bias"])
+        self.assertTrue(all("\n" not in r for r in why.values()))
+        self.assertGreater(p["max_ctx"], 262144)
+        self.assertEqual(p["max_option"], "q4_0-q4_0")
+        c = next(c for c in p["configs"] if c["option"] == "q4_0-q4_0" and c["yarn"])
+        self.assertEqual((c["coverage"], c["kv_bytes"]), ("needs build coverage", 1500 * c["ctx"]))
+
+    def test_no_slopes_is_an_error_record_not_a_crash(self):
+        with tempfile.TemporaryDirectory() as w:
+            p = flow.context_plan(self._s(w), "m", self.FACTS, {"stages": {}})
+        self.assertIn("no KV slopes", p["error"])
+
+    def test_dry_dump_fields(self):
+        with tempfile.TemporaryDirectory() as w:
+            for n, rec in (("a", self._rec()), ("b", {"stages": {}})):
+                os.makedirs(os.path.join(w, "runtune", n))
+                json.dump(rec, open(os.path.join(w, "runtune", n, "runtune.json"), "w"))
+            ts = [{"name": n, "path": "/%s.gguf" % n, "facts": self.FACTS} for n in ("a", "b", "c")]
+            out = flow.step_recommend(self._s(w, ram=3 * self.GIB), dry=True, targets=ts, plan_out=os.path.join(w, "plan.json"))
+            on_disk = json.load(open(os.path.join(w, "plan.json")))
+        self.assertEqual(on_disk["max_planned_ctx"], out["max_planned_ctx"])
+        self.assertIsInstance(on_disk["kv_bytes_at_max_planned_ctx"], int)
+        self.assertEqual(on_disk["kv_bytes_at_max_planned_ctx"], 1500 * on_disk["max_planned_ctx"])
+        self.assertEqual(on_disk["ram_budget_bytes"], 3 * self.GIB)
+        self.assertEqual(on_disk["max_planned_model"], "a")
+        self.assertIn("error", on_disk["models"]["b"])
+        self.assertIn("error", on_disk["models"]["c"])            # no record at all
+
+    def test_ram_budget_zero_when_not_measured(self):
+        with tempfile.TemporaryDirectory() as w:
+            os.makedirs(os.path.join(w, "runtune", "a"))
+            json.dump(self._rec(), open(os.path.join(w, "runtune", "a", "runtune.json"), "w"))
+            out = flow.step_recommend(self._s(w), dry=True, targets=[{"name": "a", "path": "/a", "facts": self.FACTS}],
+                                      plan_out=os.path.join(w, "plan.json"))
+        self.assertEqual(out["ram_budget_bytes"], 0)
+        self.assertFalse(out["models"]["a"]["budgets"]["ram_budget_measured"])
+
+    def test_nothing_fits_gives_zero_not_a_crash(self):
+        with tempfile.TemporaryDirectory() as w:
+            s = self._s(w)
+            s.profile = lambda: {"gpus": []}
+            p = flow.context_plan(s, "m", self.FACTS, self._rec())
+        self.assertEqual((p["max_ctx"], p["configs"]), (0, []))
+        self.assertTrue(p["infeasible_requests"])
+
+
 class THFOffline(unittest.TestCase):
     """hf_offline: the cache is the only source; nothing opens a URL (no network in these tests)."""
 
