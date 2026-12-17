@@ -29,8 +29,8 @@ registry or allow-list, a build that is foreign or lacks CUDA archs, a build tha
 Files that need another compiler: a source under a SYCL folder (ggml/src/ggml-sycl/) cannot be preprocessed by gcc
 (no sycl/sycl.hpp). Unless --sycl-pass is given, such a file is not preprocessed: it is reported as NEEDS SYCL PASS and
 fails the run (UNCHECKED), unless every --sycl-log FILE (repeatable; give at least two: an icpx host pass and an icpx
-device pass) is a log of a check_ext_off run with --sycl-pass, the same base, 0 differ, and a RESULT line for that file
-whose blob (git hash of the file's current text) is the file's blob now. So a stale log, or a file edited after the
+device pass) is a complete log of a check_ext_off run with --sycl-pass, the same base, and an ok RESULT line for that
+file whose blob (git hash of the file's current text) is the file's blob now. So a stale log, or a file edited after the
 pass, is refused. Every run prints '#HEAD', '#BASE' and, per file, '#RESULT path status blob' lines for this.
 Run the SYCL pass with --sycl-pass --cxx <icpx wrapper> --cc icx on a configure-only OFF build of the SYCL tree.
 
@@ -402,11 +402,9 @@ def main():
             bad = []
             if len(sycl_logs) < 2:
                 bad.append("need at least two --sycl-log (icpx host and device pass), got %d" % len(sycl_logs))
-            for lp, lbase, lok, ldiff in sycl_logs:
+            for lp, lbase, lok, _ in sycl_logs:
                 if lbase != base_sha:
                     bad.append("%s: other base %s" % (os.path.basename(lp), lbase[:9]))
-                elif ldiff:
-                    bad.append("%s: %d differ" % (os.path.basename(lp), ldiff))
                 elif lok.get(f) != blob:
                     bad.append("%s: %s" % (os.path.basename(lp), "file not covered" if f not in lok else "file changed since"))
             if bad:

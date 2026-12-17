@@ -1373,8 +1373,8 @@ class TCheckExtOff(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         good = out
         self.write(build, "other.log", good.replace("#BASE ", "#BASE 0000"))
-        self.write(build, "differ.log", good.replace("0 differ", "1 differ"))
-        for name, msg in (("other.log", "other base"), ("differ.log", "1 differ")):
+        self.write(build, "differ.log", good.replace("s.cpp ok", "s.cpp differ"))
+        for name, msg in (("other.log", "other base"), ("differ.log", "file not covered")):
             lp = os.path.join(build, name)
             rc, out = self.invoke(root, build, "--sycl-log", lp, "--sycl-log", lp)
             self.assertEqual(rc, 1, out)
