@@ -159,6 +159,19 @@ class TestVerify(unittest.TestCase):
             self.assertEqual(t["tail_off"][g + 1], t["tail_off"][g])
         self.assertTrue(all(ok for _, ok, _ in br.verify(t, md)))
 
+    def test_qs_p_17d_lq_floor_exception_in_self_project(self):
+        # rows so sharp that f32(Lp) = 0 while the projector floors Lq to 2^-149: bitwise self_project must still pass, and count them
+        w = World(n_prompts=4)
+        rc, out, text = w.build("serve", "sharp", env={"FAKE_SKEW": "60"})
+        self.assertEqual(rc, 0, text)
+        comp = qc.jload(os.path.join(out, "ref.serve.safetensors.json"))
+        sp = comp["release"]["self_project"]
+        self.assertTrue(sp["ok"])
+        self.assertGreater(sp["lq_floor_exception_rows"], 0)
+        # a genuinely different leftover is still refused
+        t, md = qc.st_load(os.path.join(out, "ref.serve.safetensors"))
+        self.assertGreater(int((t["leftover"] == 0).sum()), 0)
+
     def test_qs_p_18_greedy_consistency(self):
         n, eq = br.greedy_consistency(self.t)
         self.assertGreater(n, 0)

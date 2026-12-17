@@ -153,8 +153,9 @@ def main():
                     drows.append((si, pos, x))
                     continue
                 lp, top1 = qc.log_softmax(x)
-                Lq = float(np.float32(qc.tail_mass(lp, head)))
-                if Lq == 0.0:
+                Lq_d = qc.tail_mass(lp, head)
+                Lq = float(np.float32(Lq_d))
+                if Lq == 0.0 and Lq_d > 0.0:         # the C++ floors only when the double sum is > 0
                     Lq = 2.0 ** -149
                 at = np.concatenate([head, tail]).astype(np.int64)
                 prows.append((Lq, float(np.float32(lp[toks[pos + 1]])), top1, lp[at].astype(np.float32)))

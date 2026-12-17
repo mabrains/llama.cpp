@@ -146,6 +146,36 @@ class TestPerRow(unittest.TestCase):
             score.paired(dA, pA, other, pB, mask, 10, 0)
 
 
+class TestReviewFixes(unittest.TestCase):
+    def test_qs_p_30b_paired_empty_mask_is_nan(self):
+        rng = np.random.default_rng(3)
+        dA = synthetic_rows(6, 4, rng)
+        pA = score.per_row(dA)
+        pp = score.paired(dA, pA, dA, pA, np.zeros(len(pA["kld"]), bool), 50, 0)
+        for name in ("KLD", "top1", "kld_bucket"):
+            self.assertTrue(all(math.isnan(v) for v in pp[name].values()))
+
+    def test_qs_p_32b_lp_tolerance_has_an_ulp_part(self):
+        x = -(40.0 + 1.5e-6)                         # f32 spacing at 40 is 3.8e-6: the stored value is off by 1.5e-6
+        stored = np.float32(x)
+        self.assertGreater(abs(float(stored) - x), 1e-6)
+        self.assertLessEqual(abs(float(stored) - x), float(score._lp_tol(stored)))
+        self.assertAlmostEqual(float(score._lp_tol(np.float32(-1.0))), 1e-6 + 0.5 * 2.0 ** -23 * 1.0, places=12)
+        self.assertGreater(abs(float(stored) - (x - 3e-6)), float(score._lp_tol(stored)))
+
+    def test_qs_p_34d_expect_identical_takes_the_reference_tune_setting(self):
+        w = World(n_prompts=4)
+        rc, out, text = w.build("serve", "ref_n6")
+        self.assertEqual(rc, 0, text)
+        ref = os.path.join(out, "ref.serve.safetensors")
+        so = os.path.join(w.dir, "s_n6")
+        args = w.session_args(ref, so, candidates=[("a", REF_ARGS), ("b", REF_ARGS)], allow_unreleased=True, expect_identical=["a"],
+                              candidate_envs={"b": {"X_Y": "1"}})
+        plan = {p["name"]: p for p in score.plan_session(ref, args)}
+        self.assertEqual(plan["a"]["env"].get("LLAMA_EXT_MODEL_TUNE"), "0")
+        self.assertNotIn("LLAMA_EXT_MODEL_TUNE", plan["b"]["env"])
+
+
 def make_session(noise=(), cands=(), same_proj=True, deterministic=True, released=True, expect=(), cfg=None, control_out="c"):
     runs = [{"name": "control_start", "role": "control_start", "ok": True, "out_sha256": control_out,
              "projector_sha256": "P" if same_proj else "Q"}]

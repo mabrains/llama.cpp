@@ -470,16 +470,21 @@ def _self_project(a, cfg, tensors, md, env, base, common, out, mode):
     ks, ms = qc.request_shape(req_d)
     o = qc.read_qspj(pj, ks, ms)
     co, ro, to = tensors["conv_off"], tensors["row_off"], tensors["tail_off"]
-    diff, i = 0, 0
+    diff, i, floored = 0, 0, 0
+    tiny = np.float32(2.0 ** -149).tobytes()
     for s in req_d["seqs"]:
         for pos, head, tail in s["rows"]:
             g = int(co[s["conv_index"]]) + pos
             exp_lp = np.concatenate([tensors["topk_lp"][ro[g]:ro[g + 1]], tensors["tail_lp"][to[g]:to[g + 1]]]).astype("<f4")
-            same = (np.array_equal(o["lp"][i].view("<u4"), exp_lp.view("<u4")) and o["leftover"][i].tobytes() == tensors["leftover"][g].tobytes()
+            lo, sl = o["leftover"][i].tobytes(), tensors["leftover"][g].tobytes()
+            # the projector floors its leftover to 2^-149 while the reference stores f32(Lp) = 0 (spec release check 3, exception)
+            fl = bool(tensors["leftover"][g] == 0 and lo == tiny)
+            same = (np.array_equal(o["lp"][i].view("<u4"), exp_lp.view("<u4")) and (lo == sl or fl)
                     and o["target_lp"][i].tobytes() == tensors["target_lp"][g].tobytes() and int(o["top1"][i]) == int(head[0]))
             diff += not same
+            floored += bool(same and fl)
             i += 1
-    return {"ok": diff == 0, "rows": i, "mismatched_rows": diff, "bitwise": True}
+    return {"ok": diff == 0, "rows": i, "mismatched_rows": diff, "bitwise": True, "lq_floor_exception_rows": floored}
 
 
 # ---------------------------------------------------------------------------------------------------- bias-check

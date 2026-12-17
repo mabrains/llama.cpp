@@ -222,6 +222,12 @@ def summarize(d, pr, mask, B, seed=0):
     return stats, info
 
 
+def _lp_tol(stored):
+    """Tolerance for a stored f32 log-prob against the double: 1e-6 plus half an f32 ulp of the value (N1)."""
+    a = np.abs(np.asarray(stored, dtype=np.float32))
+    return 1e-6 + 0.5 * np.spacing(a).astype(np.float64)
+
+
 def paired(dA, pA, dB, pB, mask, B, seed=0):
     """A, B and A - B on the same rows with the paired and the unpaired SE."""
     for key in ("conv", "k", "m", "role"):
@@ -229,7 +235,10 @@ def paired(dA, pA, dB, pB, mask, B, seed=0):
             raise SessionError("paired: A and B are not on the same rows (%s differs)" % key)
     mask = np.asarray(mask, bool)
     c, nk = _kept(dA["conv"], dA["n_convs"], mask)
-    idx = _boot_idx(nk, B, seed) if nk else None
+    if not nk:
+        nan = {"A": math.nan, "A_se": math.nan, "B": math.nan, "B_se": math.nan, "diff": math.nan, "paired_se": math.nan, "unpaired_se": math.nan}
+        return {name: dict(nan) for name in ("KLD", "top1", "kld_bucket")}
+    idx = _boot_idx(nk, B, seed)
     res = {}
     with np.errstate(all="ignore"):
         cnt = np.bincount(c, minlength=nk).astype(float)
@@ -442,10 +451,10 @@ def bias(ref, req, dump_ref, dump_cand, cfg=None, caps=(64, 256, 1024, 4096)):
         tail2 = qc.tail_sample(lp_p, h2, Lp2, m_, seed, c, pos) if np.float32(Lp2) > 0 else np.zeros(0, np.int32)
         sid, slp = tensors["topk_ids"][a:b], tensors["topk_lp"][a:b]
         same_ids = len(sid) == len(h2) and (np.array_equal(sid, h2) or np.array_equal(np.sort(sid), np.sort(h2)))   # a tie only reorders
-        ok = bool(same_ids and np.max(np.abs(lp_p[sid] - slp.astype(np.float64))) <= 1e-6
+        ok = bool(same_ids and np.all(np.abs(lp_p[sid] - slp.astype(np.float64)) <= _lp_tol(slp))
                   and abs(Lp2 - float(tensors["leftover"][g])) <= 1e-5 * max(Lp2, 1e-30) + 1e-30
                   and int(top_p) == int(sid[0])
-                  and abs(lp_p[tokens_at(tensors, g + 1)] - float(tensors["target_lp"][g])) <= 1e-6)
+                  and abs(lp_p[tokens_at(tensors, g + 1)] - float(tensors["target_lp"][g])) <= float(_lp_tol(tensors["target_lp"][g])))
         if ok and not np.array_equal(tail2, tensors["tail_ids"][t0:t1]):
             near = qc.tail_boundary_hits(lp_p, h2, Lp2, m_, seed, c, pos)
             ok = near > 0
@@ -636,8 +645,11 @@ def plan_session(ref, args):
             raise SessionError("candidate %s: -m differs from the session's model" % nm)
         a = qc.set_arg(a, "-c", n_ctx)
         a = [t for t in a]
+        cand_env = dict(args.get("candidate_envs", {}).get(nm, {}))
+        if nm in args.get("expect_identical", []) and "LLAMA_EXT_MODEL_TUNE" in base_env:
+            cand_env.setdefault("LLAMA_EXT_MODEL_TUNE", base_env["LLAMA_EXT_MODEL_TUNE"])   # N6: same tune setting as the reference
         plan.append({"name": nm, "role": "candidate", "bin": args.get("candidate_bins", {}).get(nm, args["projector"]),
-                     "args": a, "env": dict(args.get("candidate_envs", {}).get(nm, {}))})
+                     "args": a, "env": cand_env})
     plan.append({"name": "control_end", "role": "control_end", "bin": cbin, "args": control, "env": dict(base_env)})
     for p in plan:
         if p["role"] != "control_end":

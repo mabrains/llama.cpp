@@ -39,3 +39,14 @@ fp32 logits, log-softmax in double. The head is the shortest descending prefix w
 The leftover bucket is summed directly outside the head (never 1 - sum(head)). Eight seeded tail samples (splitmix64) per row
 make the bucket estimator unbiased. The formats and the gates are in `docs/plans/contracts/P5-T15_quality_suite_spec.md` and
 `P5-T16.md` of the project's planning documents.
+
+## Notes (P5-T18 review)
+
+- `lq_zero_rows` in the `project` sidecar counts every row whose f32 leftover is 0, including rows whose reference `Lp` is 0 too. Read it as an
+  upper bound; the scorer does not use it.
+- `self_project` accepts a stored leftover of 0 against a projected 2^-149 (the projector's floor) and reports the count as
+  `lq_floor_exception_rows`.
+- The bias check compares stored f32 log-probs with the double ones within `1e-6 + 0.5 ulp_f32(|lp|)`.
+- A session gives the controls the reference's recorded environment (it holds `LLAMA_EXT_MODEL_TUNE=0`). A candidate named in
+  `--expect-identical` also gets the reference's `LLAMA_EXT_MODEL_TUNE` unless its own `--candidate-env` sets it; other candidates run with
+  only their own `--candidate-env`.
