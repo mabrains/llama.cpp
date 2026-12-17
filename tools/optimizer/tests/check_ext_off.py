@@ -26,11 +26,24 @@ The run ends with a summary line. Exit codes: 0 every file identical (or new and
 1 a file differs, or a changed file is unchecked; 2 usage errors and refusals (unknown base, unreadable or incomplete
 registry or allow-list, a build that is foreign or lacks CUDA archs, a build that defines a checked option).
 
+Files that need another compiler: a source under a SYCL folder (ggml/src/ggml-sycl/) cannot be preprocessed by gcc
+(no sycl/sycl.hpp). Unless --sycl-pass is given, such a file is not preprocessed: it is reported as NEEDS SYCL PASS and
+fails the run (UNCHECKED), unless every --sycl-log FILE (repeatable; give at least two: an icpx host pass and an icpx
+device pass) is a log of a check_ext_off run with --sycl-pass, the same base, 0 differ, and a RESULT line for that file
+whose blob (git hash of the file's current text) is the file's blob now. So a stale log, or a file edited after the
+pass, is refused. Every run prints '#HEAD', '#BASE' and, per file, '#RESULT path status blob' lines for this.
+Run the SYCL pass with --sycl-pass --cxx <icpx wrapper> --cc icx on a configure-only OFF build of the SYCL tree.
+
+Allow-listed files that mention an option: a file on the allow-list (earlier unconditional changes) that now also
+mentions a checked option is compared OFF against its "pre-option" text, not against the base: the text at the newest
+commit in base..HEAD after which the file did not mention any checked option yet (the base text when there is none).
+The commit used is printed. So the allow-listed changes are not reported as a difference, but anything the option added is.
+
 A file matches when it mentions an option name, or a longer name that starts with it (NAME_TABLE for NAME).
 
   python3 -I tools/optimizer/tests/check_ext_off.py [--base HEAD] [--build-dir build] [--cxx g++] [--cc gcc]
                                                     [--nvcc-include DIR] [--options FILE] [--option NAME ...]
-                                                    [--unconditional FILE] --scratch DIR
+                                                    [--unconditional FILE] [--sycl-pass] [--sycl-log FILE ...] --scratch DIR
 Writes temporary copies into --scratch (default: a directory under the system temp dir is NOT used; pass one).
 """
 import argparse
@@ -49,6 +62,7 @@ SOURCE_PATHSPECS = ["*.cpp", "*.h", "*.hpp", "*.c", "*.cu", "*.cuh"]
 SOURCE_SUFFIXES = (".cpp", ".h", ".hpp", ".c", ".cu", ".cuh")
 CMAKE_PATHSPECS = ["*CMakeLists.txt", "*.cmake"]
 CMAKE_SUFFIXES = ("CMakeLists.txt", ".cmake")
+SYCL_PREFIXES = ("ggml/src/ggml-sycl/",)
 DEFAULT_NVCC_INCLUDE = "/usr/local/cuda/include" if os.path.isdir("/usr/local/cuda/include") else None
 NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -234,6 +248,50 @@ def read_allow_list(path):
     return allow
 
 
+def blob_of(text):
+    """Git blob hash of a text (what git hash-object prints for a file with that content)."""
+    p = subprocess.run(["git", "hash-object", "--stdin"], input=text.encode("utf-8", "surrogateescape"),
+                       capture_output=True, cwd=TREE)
+    return p.stdout.decode().strip()
+
+
+def is_sycl(f):
+    return f.startswith(SYCL_PREFIXES)
+
+
+def read_sycl_log(path):
+    """(base sha, {file: blob} of RESULT ok lines, number of differ) from a check_ext_off log; ValueError if unusable."""
+    base, ok, differ = None, {}, None
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for ln in fh:
+            ln = ln.rstrip("\n")
+            if ln.startswith("#BASE "):
+                base = ln.split()[1]
+            elif ln.startswith("#RESULT "):
+                parts = ln.split()
+                if len(parts) == 4 and parts[2] == "ok":
+                    ok[parts[1]] = parts[3]
+            else:
+                m = re.match(r"checked \d+ files for \d+ options: .* (\d+) differ", ln)
+                if m:
+                    differ = int(m.group(1))
+    if base is None or differ is None:
+        raise ValueError("%s: not a complete check_ext_off log (no #BASE line or no summary line)" % path)
+    return base, ok, differ
+
+
+def pre_option_text(base, f, pattern):
+    """(text or None, label): f's text at the newest commit in base..HEAD after which it mentions no option; else the
+    base text (None when f is new since base)."""
+    revs = sh(["git", "log", "--format=%H", "%s..HEAD" % base, "--", f]).stdout.split()
+    for r in revs:
+        t = sh(["git", "show", "%s:%s" % (r, f)])
+        if t.returncode == 0 and not re.search(pattern, t.stdout):
+            return t.stdout, "commit %s" % r[:9]
+    t = sh(["git", "show", "%s:%s" % (base, f)])
+    return (t.stdout if t.returncode == 0 else None), "base"
+
+
 def untracked(suffixes):
     """Untracked files (not ignored) whose path ends with one of the suffixes."""
     out = sh(["git", "status", "--porcelain", "--untracked-files=all"]).stdout.splitlines()
@@ -272,6 +330,11 @@ def main():
     ap.add_argument("--unconditional", default=UNCONDITIONAL, metavar="FILE",
                     help="allow-list of changed source files that mention no option: 'path  # reason' per line "
                          "(default: ext_unconditional.txt next to this script)")
+    ap.add_argument("--sycl-pass", action="store_true",
+                    help="this run's compilers can preprocess SYCL sources (icpx): check them here instead of "
+                         "requiring --sycl-log")
+    ap.add_argument("--sycl-log", action="append", default=[], metavar="FILE",
+                    help="log of a --sycl-pass run (repeatable; at least two: host and device pass) covering the SYCL files")
     ap.add_argument("--scratch", required=True, help="directory for temporary copies (outside the tree)")
     a = ap.parse_args()
 
@@ -296,6 +359,15 @@ def main():
     if sh(["git", "rev-parse", "--verify", "-q", a.base + "^{commit}"]).returncode != 0:
         ap.error("unknown base revision: %s" % a.base)
 
+    base_sha = sh(["git", "rev-parse", a.base + "^{commit}"]).stdout.strip()
+    print("#HEAD %s" % sh(["git", "rev-parse", "HEAD"]).stdout.strip())
+    print("#BASE %s" % base_sha)
+    sycl_logs = []
+    for lp in a.sycl_log:
+        try:
+            sycl_logs.append((lp,) + read_sycl_log(lp))
+        except (OSError, ValueError) as e:
+            ap.error("cannot use --sycl-log: %s" % e)
     # \b at the start only: a file that mentions just NAME_SUFFIX (a longer name) is found as well
     pattern = r"\b(" + "|".join(re.escape(o) for o in options) + r")"
     a.scratch = os.path.abspath(a.scratch)
@@ -321,9 +393,36 @@ def main():
             refuse("CUDA files are checked but %s has no CMAKE_CUDA_ARCHITECTURES (no CMakeCache.txt?): the device code "
                    "would not be checked (pass --no-arch-pass to accept that)" % bd)
     counts = {"identical": 0, "empty": 0, "differ": 0}
+    unchecked = 0
     for idx, f in enumerate(files):
-        base = sh(["git", "show", "%s:%s" % (a.base, f)])
         mod_path = os.path.join(TREE, f)
+        if is_sycl(f) and not a.sycl_pass:
+            with open(mod_path, encoding="utf-8", errors="surrogateescape") as fh:
+                blob = blob_of(fh.read())
+            bad = []
+            if len(sycl_logs) < 2:
+                bad.append("need at least two --sycl-log (icpx host and device pass), got %d" % len(sycl_logs))
+            for lp, lbase, lok, ldiff in sycl_logs:
+                if lbase != base_sha:
+                    bad.append("%s: other base %s" % (os.path.basename(lp), lbase[:9]))
+                elif ldiff:
+                    bad.append("%s: %d differ" % (os.path.basename(lp), ldiff))
+                elif lok.get(f) != blob:
+                    bad.append("%s: %s" % (os.path.basename(lp), "file not covered" if f not in lok else "file changed since"))
+            if bad:
+                print("%-40s NEEDS SYCL PASS (not preprocessable by %s): %s" % (f, a.cxx, "; ".join(bad)))
+                unchecked += 1
+            else:
+                print("%-40s identical/new-and-empty with the switch OFF in %d SYCL passes (blob %s)"
+                      % (f, len(sycl_logs), blob[:9]))
+                counts["identical"] += 1
+            continue
+        if f in allow:
+            btext, blabel = pre_option_text(a.base, f, pattern)
+            print("%-40s allow-listed file now mentions an option: compared with its pre-option text (%s)" % (f, blabel))
+            base = subprocess.CompletedProcess([], 0 if btext is not None else 1, btext or "")
+        else:
+            base = sh(["git", "show", "%s:%s" % (a.base, f)])
         incs = inc + ["-I" + os.path.join(TREE, os.path.dirname(f))]
         entry, note = find_entry(commands, mod_path)
         # Both texts are preprocessed as copies in folders that also hold links to the file's siblings, so quote includes
@@ -372,6 +471,7 @@ def main():
         if status is None and old_copy is not None and total == 0 and base.stdout != new_text:
             status = "DIFFERS (0 lines in both versions but the text changed: not checkable standalone, e.g. a header whose " \
                      "code is under a macro its includers define)"
+        print("#RESULT %s %s %s" % (f, "ok" if status is None else "differ", blob_of(new_text)))
         if status is None and old_copy is None:
             print("%-40s new file: compiles to nothing with the switch OFF [%s]" % (f, note))
             counts["empty"] += 1
@@ -393,7 +493,6 @@ def main():
     # Unconditional changes (S5): a changed source file that mentions no option is not preprocessed at all, so it must
     # be on the allow-list with a reason, or the run fails. A guard removed entirely shows up here too.
     changed = changed_sources(a.base)
-    unchecked = 0
     allowed = 0
     for f in changed:
         if f in files:
@@ -411,6 +510,8 @@ def main():
     print("unconditional changes since %s: %d allow-listed, %d UNCHECKED" % (a.base, allowed, unchecked))
     print("checked %d files for %d options: %d identical, %d new-and-empty, %d differ"
           % (len(files), len(options), counts["identical"], counts["empty"], counts["differ"]))
+    if unchecked:
+        print("%d file(s) UNCHECKED (see NEEDS SYCL PASS / UNCHECKED above)" % unchecked)
     sys.exit(1 if counts["differ"] or unchecked else 0)
 
 

@@ -1339,6 +1339,71 @@ class TCheckExtOff(unittest.TestCase):
         self.assertRegex(out, r"(?m)^a\.cpp\s+UNCHECKED")
         self.assertEqual(rc, 1, out)
 
+    SYCL_REL = "ggml/src/ggml-sycl/s.cpp"
+    SYCL_TEXT = "#ifdef FAKE_EXT_X\nint s_fn(void) { return 1; }\n#endif\n"
+
+    def test_sycl_file_needs_sycl_pass_logs(self):
+        root, build = self.fake_repo({"a.cpp": self.BASE_CPP})
+        self.write(root, self.SYCL_REL, self.SYCL_TEXT)
+        rc, out = self.invoke(root, build)           # no logs: not preprocessed by this compiler
+        self.assertEqual(rc, 1, out)
+        self.assertIn("NEEDS SYCL PASS", out)
+        logs = []
+        for n in ("host", "device"):                 # the SYCL passes (g++ stands in for icpx)
+            rc, out = self.invoke(root, build, "--sycl-pass")
+            self.assertEqual(rc, 0, out)
+            self.assertRegex(out, r"(?m)^#RESULT ggml/src/ggml-sycl/s\.cpp ok [0-9a-f]{40}$")
+            logs.append(os.path.join(build, "sycl_%s.log" % n))
+            self.write(build, "sycl_%s.log" % n, out)
+        rc, out = self.invoke(root, build, "--sycl-log", logs[0])      # one pass is not enough
+        self.assertEqual(rc, 1, out)
+        self.assertIn("at least two", out)
+        rc, out = self.invoke(root, build, "--sycl-log", logs[0], "--sycl-log", logs[1])
+        self.assertEqual(rc, 0, out)
+        self.assertRegex(out, r"(?m)^ggml/src/ggml-sycl/s\.cpp\s+identical/new-and-empty with the switch OFF in 2 SYCL")
+        self.write(root, self.SYCL_REL, self.SYCL_TEXT + "// edited after the pass\n")   # the file moved on
+        rc, out = self.invoke(root, build, "--sycl-log", logs[0], "--sycl-log", logs[1])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("file changed since", out)
+
+    def test_sycl_log_of_another_base_or_with_differences_is_refused(self):
+        root, build = self.fake_repo({"a.cpp": self.BASE_CPP})
+        self.write(root, self.SYCL_REL, self.SYCL_TEXT)
+        rc, out = self.invoke(root, build, "--sycl-pass")
+        self.assertEqual(rc, 0, out)
+        good = out
+        self.write(build, "other.log", good.replace("#BASE ", "#BASE 0000"))
+        self.write(build, "differ.log", good.replace("0 differ", "1 differ"))
+        for name, msg in (("other.log", "other base"), ("differ.log", "1 differ")):
+            lp = os.path.join(build, name)
+            rc, out = self.invoke(root, build, "--sycl-log", lp, "--sycl-log", lp)
+            self.assertEqual(rc, 1, out)
+            self.assertIn(msg, out)
+        self.write(build, "junk.log", "nothing\n")
+        rc, out = self.invoke(root, build, "--sycl-log", os.path.join(build, "junk.log"))
+        self.assertEqual(rc, 2, out)
+
+    def test_allow_listed_file_that_gains_an_option_is_compared_with_its_pre_option_text(self):
+        root, build = self.fake_repo({"c.cpp": "int c_fn(void) { return 1; }\n"})
+        base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True).stdout.strip()
+        allow = os.path.join(root, "tools", "optimizer", "tests", "ext_unconditional.txt")
+        with open(allow, "w", encoding="utf-8") as fh:
+            fh.write("c.cpp  # test: an allowed unconditional change\n")
+        self.write(root, "c.cpp", "int c_fn(void) { return 2; }\n")                  # allowed change
+        subprocess.run(self.GIT + ["commit", "-q", "-am", "allowed change"], cwd=root, check=True)
+        pre = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True).stdout.strip()
+        guarded = "int c_fn(void) { return 2; }\n#ifdef FAKE_EXT_X\nint c_ext(void) { return 3; }\n#endif\n"
+        self.write(root, "c.cpp", guarded)                                            # now mentions the option
+        subprocess.run(self.GIT + ["commit", "-q", "-am", "add the option"], cwd=root, check=True)
+        rc, out = self.invoke(root, build, base=base)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("pre-option text (commit %s)" % pre[:9], out)
+        self.assertRegex(out, r"(?m)^c\.cpp\s+identical with the switch OFF")
+        self.write(root, "c.cpp", guarded.replace("return 2", "return 5"))            # an unguarded leak
+        rc, out = self.invoke(root, build, base=base)
+        self.assertEqual(rc, 1, out)
+        self.assertRegex(out, r"(?m)^c\.cpp\s+DIFFERS")
+
     def test_allow_list_entry_needs_a_reason(self):
         root, build = self.fake_repo({"a.cpp": self.BASE_CPP})
         allow = os.path.join(root, "tools", "optimizer", "tests", "ext_unconditional.txt")
