@@ -160,6 +160,9 @@ if (LLAMA_EXT_ZERO_COPY AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(WARNING "LLAMA_EXT_ZERO_COPY needs Linux (udmabuf, O_DIRECT): the allocator and its test compile to nothing")
 endif()
 
+# tools/ext: ext tools that are not part of upstream (the quality-suite projector llama-qsuite); default OFF = upstream
+option(LLAMA_EXT_TOOLS "tools/ext: quality-suite projector llama-qsuite and other ext tools (default OFF = upstream)" OFF)
+
 
 # Required for relocatable CMake package
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/build-info.cmake)
